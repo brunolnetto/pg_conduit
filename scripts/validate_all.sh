@@ -57,7 +57,7 @@ step() {
 
 reset_database() {
     {
-        echo "DROP SCHEMA IF EXISTS dag_semantic, dag_medallion, dag_engine CASCADE;"
+        echo "DROP SCHEMA IF EXISTS pgflow, dag_semantic, dag_medallion, dag_engine CASCADE;"
         expand_sql "$SCRIPT_DIR/setup_database.sql"
     } | run_sql
 }

@@ -1,0 +1,241 @@
+-- ==============================================================================
+-- pgflow engine — 13_public_api
+-- ==============================================================================
+-- Schema pgflow: a API pública e estável do motor. Nomes em inglês, parâmetros
+-- sem prefixo (para chamada nomeada: run_date => ...), saída silenciosa por padrão.
+--
+--   Ações:     pgflow.deploy, pgflow.run, pgflow.catchup, pgflow.clear_run, pgflow.reset_dag
+--   Consulta:  pgflow.dags, pgflow.runs, pgflow.versions, pgflow.run_status(),
+--              pgflow.validate_spec(), pgflow.mermaid(), pgflow.diff_versions()
+--
+-- dag_engine, dag_medallion e dag_semantic são internos: podem mudar entre versões.
+-- As rotinas dag_engine.proc_* continuam disponíveis por compatibilidade.
+-- ==============================================================================
+
+CREATE SCHEMA IF NOT EXISTS pgflow;
+
+-- ------------------------------------------------------------------------------
+-- Ações
+-- ------------------------------------------------------------------------------
+CREATE OR REPLACE PROCEDURE pgflow.deploy(spec JSONB, summary TEXT DEFAULT NULL)
+LANGUAGE plpgsql AS $$
+BEGIN
+    CALL dag_engine.proc_deploy_dag(spec, summary);
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE pgflow.run(
+    dag_name         TEXT,
+    run_date         DATE    DEFAULT CURRENT_DATE - 1,
+    show_progress    BOOLEAN DEFAULT FALSE,
+    raise_on_failure BOOLEAN DEFAULT TRUE
+)
+LANGUAGE plpgsql AS $$
+BEGIN
+    CALL dag_engine.proc_run_dag(dag_name, run_date, show_progress, 'INCREMENTAL', raise_on_failure);
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE pgflow.catchup(
+    dag_name      TEXT,
+    date_from     DATE,
+    date_to       DATE,
+    show_progress BOOLEAN DEFAULT FALSE,
+    version_id    INT     DEFAULT NULL
+)
+LANGUAGE plpgsql AS $$
+BEGIN
+    CALL dag_engine.proc_catchup(dag_name, date_from, date_to, show_progress, version_id);
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE pgflow.clear_run(dag_name TEXT, run_date DATE, show_progress BOOLEAN DEFAULT FALSE)
+LANGUAGE plpgsql AS $$
+BEGIN
+    CALL dag_engine.proc_clear_run(dag_name, run_date, show_progress);
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE pgflow.reset_dag(dag_name TEXT, show_progress BOOLEAN DEFAULT FALSE)
+LANGUAGE plpgsql AS $$
+BEGIN
+    CALL dag_engine.proc_reset_dag(dag_name, show_progress);
+END;
+$$;
+
+-- ------------------------------------------------------------------------------
+-- Consulta
+-- ------------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION pgflow.validate_spec(spec JSONB)
+RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+    IF jsonb_typeof(spec) IS DISTINCT FROM 'object' OR spec->>'name' IS NULL THEN
+        RAISE EXCEPTION 'Manifest Error: o manifest deve ser um objeto com o campo "name".';
+    END IF;
+    PERFORM dag_engine.fn_validate_spec(spec);
+END;
+$$;
+
+CREATE OR REPLACE VIEW pgflow.dags AS
+SELECT
+    t.dag_name,
+    v.version_tag    AS version,
+    v.version_id,
+    v.schedule,
+    v.description,
+    v.deployed_at,
+    t.task_count,
+    lr.run_date      AS last_run_date,
+    lr.status        AS last_run_status
+FROM (SELECT dag_name, COUNT(*) AS task_count
+      FROM dag_engine.tasks GROUP BY dag_name) t
+LEFT JOIN dag_engine.dag_versions v
+       ON v.dag_name = t.dag_name AND v.is_active
+LEFT JOIN LATERAL (
+    SELECT r.run_date, r.status FROM dag_engine.dag_runs r
+    WHERE r.dag_name = t.dag_name
+    ORDER BY r.run_date DESC LIMIT 1
+) lr ON TRUE;
+
+CREATE OR REPLACE VIEW pgflow.runs AS
+SELECT
+    r.run_id,
+    r.dag_name,
+    r.run_date,
+    r.run_type,
+    r.status,
+    v.version_tag                                                       AS version,
+    r.start_ts                                                          AS started_at,
+    r.end_ts                                                            AS finished_at,
+    ROUND(EXTRACT(EPOCH FROM (r.end_ts - r.start_ts)) * 1000)::BIGINT   AS duration_ms,
+    COUNT(ti.instance_id)                                               AS tasks_total,
+    COUNT(*) FILTER (WHERE ti.status = 'SUCCESS')                       AS tasks_succeeded,
+    COUNT(*) FILTER (WHERE ti.status IN ('FAILED', 'UPSTREAM_FAILED'))  AS tasks_failed,
+    COUNT(*) FILTER (WHERE ti.status IN ('PENDING', 'RUNNING'))         AS tasks_pending,
+    (array_agg(ti.task_name || ': ' || ti.error_text ORDER BY ti.end_ts)
+        FILTER (WHERE ti.status = 'FAILED'))[1]                         AS first_error
+FROM dag_engine.dag_runs r
+LEFT JOIN dag_engine.dag_versions v   ON v.version_id = r.version_id
+LEFT JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
+GROUP BY r.run_id, v.version_tag;
+
+CREATE OR REPLACE VIEW pgflow.versions AS
+SELECT
+    dag_name,
+    version_id,
+    version_tag     AS version,
+    is_active,
+    deployed_at,
+    deployed_by,
+    change_summary,
+    parent_version  AS parent_version_id,
+    schedule,
+    spec
+FROM dag_engine.dag_versions;
+
+CREATE OR REPLACE FUNCTION pgflow.run_status(dag_name TEXT, run_date DATE DEFAULT NULL)
+RETURNS TABLE (
+    run_id      INT,
+    task_name   TEXT,
+    status      TEXT,
+    attempt     INT,
+    started_at  TIMESTAMP,
+    finished_at TIMESTAMP,
+    duration_ms NUMERIC,
+    worker      TEXT,
+    error       TEXT
+)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_run_id INT;
+BEGIN
+    SELECT r.run_id INTO v_run_id
+    FROM dag_engine.dag_runs r
+    WHERE r.dag_name = run_status.dag_name
+      AND (run_status.run_date IS NULL OR r.run_date = run_status.run_date)
+    ORDER BY r.run_date DESC
+    LIMIT 1;
+
+    IF v_run_id IS NULL THEN
+        RAISE EXCEPTION 'Nenhuma run do DAG "%"%.', run_status.dag_name,
+            COALESCE(' em ' || run_status.run_date, '');
+    END IF;
+
+    RETURN QUERY
+    SELECT ti.run_id, ti.task_name::TEXT, ti.status::TEXT, ti.attempt,
+           ti.start_ts, ti.end_ts, ti.duration_ms, ti.worker_conn, ti.error_text
+    FROM dag_engine.task_instances ti
+    WHERE ti.run_id = v_run_id
+    ORDER BY ti.start_ts NULLS LAST, ti.task_name;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.mermaid(dag_name TEXT, version_id INT DEFAULT NULL)
+RETURNS TEXT LANGUAGE sql STABLE AS $$
+    SELECT dag_engine.fn_dag_to_mermaid(mermaid.dag_name, mermaid.version_id);
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.diff_versions(from_version_id INT, to_version_id INT)
+RETURNS TABLE (change_type TEXT, task_name TEXT, detail TEXT)
+LANGUAGE sql STABLE AS $$
+    SELECT * FROM dag_engine.fn_diff_versions(from_version_id, to_version_id);
+$$;
+
+-- ------------------------------------------------------------------------------
+-- Documentação (\dn+, \df+, \dv+ e ferramentas de catálogo leem estes comentários)
+-- ------------------------------------------------------------------------------
+-- Tabelas temporárias de trabalho (DROP TABLE IF EXISTS) não devem gerar NOTICE para o usuário
+ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN) SET client_min_messages = warning;
+
+COMMENT ON SCHEMA pgflow IS
+    'API pública do pgflow (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
+    'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions().';
+COMMENT ON SCHEMA dag_engine IS
+    'Interno do pgflow: metadados, execução e versionamento. Use o schema pgflow; '
+    'as rotinas proc_* daqui são mantidas por compatibilidade.';
+COMMENT ON SCHEMA dag_medallion IS
+    'Interno do pgflow: telemetria de execução em camadas Bronze/Silver/Gold (somente leitura).';
+COMMENT ON SCHEMA dag_semantic IS
+    'Interno do pgflow: relatórios operacionais e gerenciais sobre a telemetria (somente leitura).';
+
+COMMENT ON PROCEDURE pgflow.deploy(JSONB, TEXT) IS
+    'Valida e publica um manifest {name, description?, schedule?, allow_disconnected?, tasks[]}. '
+    'Cria uma nova versão (semver automático) só quando o spec muda; registra o job pg_cron se houver schedule.';
+COMMENT ON PROCEDURE pgflow.run(TEXT, DATE, BOOLEAN, BOOLEAN) IS
+    'Executa o DAG para run_date (padrão: ontem). Falha com ERROR se o DAG não existe, se a run '
+    'já existe (use clear_run) ou se a run termina FAILED/DEADLOCK (raise_on_failure => false só reporta). '
+    'Faz COMMIT interno: não chame dentro de BEGIN/COMMIT.';
+COMMENT ON PROCEDURE pgflow.catchup(TEXT, DATE, DATE, BOOLEAN, INT) IS
+    'Backfill de date_from a date_to (inclusivos). Pula dias com SUCCESS, refaz os demais e, '
+    'ao final, falha com ERROR listando os dias que não terminaram em SUCCESS. '
+    'version_id fixa uma versão histórica durante o backfill. Não chame dentro de BEGIN/COMMIT.';
+COMMENT ON PROCEDURE pgflow.clear_run(TEXT, DATE, BOOLEAN) IS
+    'Remove a run (e sua telemetria) de um dia para permitir reprocessá-lo. '
+    'Não desfaz dados de negócio: tasks devem ser idempotentes.';
+COMMENT ON PROCEDURE pgflow.reset_dag(TEXT, BOOLEAN) IS
+    'Remove todo o estado de um DAG (runs, versões, tasks, telemetria, alertas, job pg_cron). '
+    'Outros DAGs e as tabelas de negócio não são afetados.';
+COMMENT ON FUNCTION pgflow.validate_spec(JSONB) IS
+    'Dry-run: valida um manifest sem gravar nada. Retorna sem erro se pgflow.deploy aceitaria o spec.';
+COMMENT ON FUNCTION pgflow.run_status(TEXT, DATE) IS
+    'Tasks de uma run (padrão: a mais recente do DAG) com status, tentativa, tempos, worker e erro.';
+COMMENT ON FUNCTION pgflow.mermaid(TEXT, INT) IS
+    'Diagrama Mermaid (flowchart) do DAG; version_id renderiza uma versão histórica.';
+COMMENT ON FUNCTION pgflow.diff_versions(INT, INT) IS
+    'Diferenças entre duas versões de um DAG: tasks adicionadas, removidas e alteradas.';
+COMMENT ON VIEW pgflow.dags IS
+    'Um registro por DAG deployado: versão ativa, schedule, número de tasks e última run.';
+COMMENT ON VIEW pgflow.runs IS
+    'Um registro por run: status, versão, duração, contagem de tasks por estado e primeiro erro.';
+COMMENT ON VIEW pgflow.versions IS
+    'Histórico de versões de todos os DAGs, com o spec publicado e a versão pai.';
+
+COMMENT ON TABLE dag_engine.tasks          IS 'Interno: tasks da versão ativa de cada DAG (task_name é único no motor).';
+COMMENT ON TABLE dag_engine.dag_runs       IS 'Interno: uma linha por (DAG, data). Consulte pgflow.runs.';
+COMMENT ON TABLE dag_engine.task_instances IS 'Interno: execução de cada task em cada run. Consulte pgflow.run_status().';
+COMMENT ON TABLE dag_engine.dag_versions   IS 'Interno: versões publicadas. Consulte pgflow.versions.';
+COMMENT ON PROCEDURE dag_engine.proc_deploy_dag(JSONB, TEXT)                      IS 'Compatibilidade: prefira pgflow.deploy.';
+COMMENT ON PROCEDURE dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN, VARCHAR, BOOLEAN) IS 'Compatibilidade: prefira pgflow.run.';
+COMMENT ON PROCEDURE dag_engine.proc_catchup(TEXT, DATE, DATE, BOOLEAN, INT)      IS 'Compatibilidade: prefira pgflow.catchup.';
+COMMENT ON PROCEDURE dag_engine.proc_clear_run(TEXT, DATE, BOOLEAN)               IS 'Compatibilidade: prefira pgflow.clear_run.';
+COMMENT ON PROCEDURE dag_engine.proc_reset_dag(TEXT, BOOLEAN)                     IS 'Compatibilidade: prefira pgflow.reset_dag.';

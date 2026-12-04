@@ -505,7 +505,7 @@ BEGIN
              FOR VALUES FROM (%L) TO (%L)',
             v_part_name, v_start, v_end
         );
-        RAISE NOTICE '📦 Partição % criada (% → %)', v_part_name, v_start, v_end;
+        RAISE DEBUG '📦 Partição % criada (% → %)', v_part_name, v_start, v_end;
     END IF;
 END;
 $$;
