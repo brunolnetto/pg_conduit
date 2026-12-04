@@ -311,9 +311,10 @@ BEGIN
                    elem->>'procedure_call' AS proc_call,
                    elem->>'medallion_layer' AS medallion_layer,
                    ARRAY(SELECT jsonb_array_elements_text(elem->'dependencies')) AS deps
-            FROM dag_engine.dag_versions,
-                 jsonb_array_elements(COALESCE(spec->'tasks', spec)) AS elem
-            WHERE version_id = p_version_id
+            FROM dag_engine.dag_versions v,
+                 dag_engine.fn_normalize_spec(v.spec) AS n(spec),
+                 jsonb_array_elements(COALESCE(n.spec->'tasks', n.spec)) AS elem
+            WHERE v.version_id = p_version_id
         ),
         topo AS (
             SELECT task_name, medallion_layer, call_fn, proc_call, deps, 0 AS lvl

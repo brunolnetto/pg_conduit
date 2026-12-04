@@ -1,8 +1,9 @@
 -- ==============================================================================
 -- Domínio varejo — dags.sql: deploy dos DAGs
 -- ==============================================================================
---   varejo_dimensoes    snapshot_clientes ─┐
---                       upsert_clientes_scd1 ┴→ upsert_clientes_scd2
+--   varejo_dimensoes    snapshot_clientes ────┐
+--                       upsert_clientes_scd2 ─┴→ reconciliar_scd2
+--                       upsert_clientes_scd1
 --                       upsert_produtos_scd3
 --   varejo_vendas       ingestao_fato_vendas → acumular_atividade
 --                       → acumular_vendas_mes → ingestao_gold_diaria
@@ -14,7 +15,7 @@
 --       disparar_engajamento ──────────────────┴→ reconciliar_clientes_ativos
 --
 -- Os DAGs filhos são deployados antes do orquestrador: o deploy recusa
--- pgflow.trigger_dag apontando para um DAG que não existe.
+-- "trigger" apontando para um DAG que não existe.
 --
 -- Pré-requisitos: pgflow_engine.sql, setup.sql, procedures*.sql
 -- ==============================================================================
@@ -26,8 +27,11 @@ CALL pgflow.reset_dag('varejo_dimensoes');
 CALL pgflow.reset_dag('varejo_vendas');
 CALL pgflow.reset_dag('varejo_engajamento');
 
--- Dimensões: SCD1, SCD2 (a partir do snapshot diário) e SCD3. A SCD3 de produtos é
--- independente das de clientes, por isso o grafo tem duas componentes.
+-- Dimensões: SCD1 e SCD2 a partir do OLTP, snapshot diário e SCD3. A SCD2 tem duas
+-- derivações: incremental do OLTP (dim_cliente_type2) e gap-and-island dos snapshots
+-- (view_reconstrucao_scd2); reconciliar_scd2 exige que concordem na data da run.
+-- As tasks independentes não têm dependência entre si (allow_disconnected): só a
+-- reconciliação espera o snapshot e a SCD2.
 CALL pgflow.deploy('{
     "name": "varejo_dimensoes",
     "description": "Dimensões de clientes (SCD1/SCD2) e produtos (SCD3) do varejo",
@@ -38,7 +42,9 @@ CALL pgflow.deploy('{
     {"task_name": "upsert_clientes_scd1", "call_fn": "varejo.proc_upsert_clientes_scd1",
      "call_args": [], "medallion_layer": "BRONZE"},
     {"task_name": "upsert_clientes_scd2", "call_fn": "varejo.proc_upsert_clientes_scd2",
-     "medallion_layer": "SILVER", "dependencies": ["snapshot_clientes", "upsert_clientes_scd1"]},
+     "medallion_layer": "SILVER"},
+    {"task_name": "reconciliar_scd2", "call_fn": "varejo.proc_reconciliar_scd2",
+     "medallion_layer": "SILVER", "dependencies": ["snapshot_clientes", "upsert_clientes_scd2"]},
     {"task_name": "upsert_produtos_scd3", "call_fn": "varejo.proc_upsert_produtos_scd3",
      "medallion_layer": "SILVER"}
     ]
@@ -85,12 +91,9 @@ CALL pgflow.deploy('{
     "description": "Orquestra o dia do varejo: dimensões → vendas, engajamento e reconciliação",
     "schedule": "0 2 * * *",
     "tasks": [
-    {"task_name": "disparar_dimensoes", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "varejo_dimensoes"}, "$1"]},
-    {"task_name": "disparar_vendas", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "varejo_vendas"}, "$1"], "dependencies": ["disparar_dimensoes"]},
-    {"task_name": "disparar_engajamento", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "varejo_engajamento"}, "$1"]},
+    {"task_name": "disparar_dimensoes", "trigger": "varejo_dimensoes"},
+    {"task_name": "disparar_vendas", "trigger": "varejo_vendas", "dependencies": ["disparar_dimensoes"]},
+    {"task_name": "disparar_engajamento", "trigger": "varejo_engajamento"},
     {"task_name": "reconciliar_clientes_ativos", "call_fn": "varejo.proc_reconciliar_clientes_ativos",
      "medallion_layer": "GOLD", "dependencies": ["disparar_vendas", "disparar_engajamento"]}
     ]

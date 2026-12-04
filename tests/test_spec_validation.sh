@@ -120,16 +120,26 @@ expect_value "chunk hash recebe o predicado do bucket (hash mascarado, nunca neg
 expect_value "último chunk range termina no último microssegundo do dia" "CALL t.window('2024-01-05', '2024-01-05 18:00:00', '2024-01-05 23:59:59.999999')" \
     "SELECT dag_engine.fn_build_call_sql('t.window', '[\"\$1\", \"\$range_start\", \"\$range_end\"]', '2024-01-05', 3,
                                          '{\"column\": \"ts\", \"buckets\": 4}')"
-expect_value "fn_build_chunk_ranges divide o dia em faixas contíguas" "4|2024-01-05 00:00:00|2024-01-05 23:59:59.999999" \
-    "SELECT COUNT(*) || '|' || MIN(range_start) || '|' || MAX(range_end)
-     FROM dag_engine.fn_build_chunk_ranges('t', 'x', 'ts', '2024-01-05', 4)"
-expect_value "faixas range são contíguas: fim + 1µs = início da próxima" "t" \
-    "SELECT bool_and(nxt IS NULL OR range_end::timestamp + interval '1 microsecond' = nxt)
-     FROM (SELECT range_end, lead(range_start::timestamp) OVER (ORDER BY chunk_index) AS nxt
-           FROM dag_engine.fn_build_chunk_ranges('t', 'x', 'ts', '2024-01-05', 3)) r"
-expect_value "fn_expand_chunk_tasks (hash) gera N sub-tasks com as deps do pai" "x_chunk_0,x_chunk_1|{a}" \
-    "SELECT string_agg(task_name, ',' ORDER BY task_name) || '|' || MIN(dependencies::text)
-     FROM dag_engine.fn_expand_chunk_tasks('x', NULL, ARRAY['a']::varchar[], '{\"column\":\"id\",\"method\":\"hash\",\"buckets\":2}', '2024-01-05')"
+expect_value "faixas range cobrem o dia e são contíguas: fim + 1µs = início da próxima" "2024-01-05 00:00:00|2024-01-05 23:59:59.999999|true" \
+    "SELECT MIN(s) || '|' || MAX(e) || '|' || bool_and(nxt IS NULL OR e::timestamp + interval '1 microsecond' = nxt)
+     FROM (SELECT m[1] AS s, m[2] AS e, lead(m[1]::timestamp) OVER (ORDER BY i) AS nxt
+           FROM generate_series(0, 2) i,
+                regexp_match(dag_engine.fn_build_call_sql('t.window', '[\"\$1\", \"\$range_start\", \"\$range_end\"]',
+                                                          '2024-01-05', i, '{\"column\": \"ts\", \"buckets\": 3}'),
+                             '''([^'']+)'', ''([^'']+)''\)$') m) r"
+
+section "fn_spec_task_rows (topologia executável de um spec)"
+CHSPEC='{"name":"x","tasks":[{"task_name":"a","call_fn":"t.ok"},
+  {"task_name":"x","call_fn":"t.with_filter","call_args":["$1","$chunk_filter"],"dependencies":["a"],"chunk_config":{"column":"id","method":"hash","buckets":2}},
+  {"task_name":"z","trigger":"outro","dependencies":["x","a"]}]}'
+expect_value "chunk_config expande em N sub-tasks com as deps do pai; dependentes passam a esperar todos os chunks" \
+    "1:a:{}:t.ok:|2:x_chunk_0:{a}:t.with_filter:x/0|3:x_chunk_1:{a}:t.with_filter:x/1|4:z:{x_chunk_0,x_chunk_1,a}:pgflow.trigger_dag:" \
+    "SELECT string_agg(task_order || ':' || task_name || ':' || dependencies::text || ':' || call_fn || ':' ||
+                       COALESCE(parent_task || '/' || chunk_index, ''), '|' ORDER BY task_order)
+     FROM dag_engine.fn_spec_task_rows('$CHSPEC')"
+expect_value "linhas com defaults explícitos (retries, call_args, chunk_config)" '0|5|["$1", "$chunk_filter"]|hash|2' \
+    "SELECT max_retries || '|' || retry_delay_seconds || '|' || call_args::text || '|' || (chunk_config->>'method') || '|' || (chunk_config->>'buckets')
+     FROM dag_engine.fn_spec_task_rows('$CHSPEC') WHERE task_name = 'x_chunk_1'"
 
 section "schedule"
 bad "schedule em texto livre é recusado" 'schedule inválido: "todo dia"' "$(spec sv_sched "[$T_OK]" '"schedule": "todo dia"')"

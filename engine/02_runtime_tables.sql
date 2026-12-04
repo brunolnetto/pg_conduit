@@ -46,6 +46,19 @@ CREATE TABLE IF NOT EXISTS dag_engine.task_instances (
 CREATE INDEX IF NOT EXISTS idx_task_instances_run_status 
 ON dag_engine.task_instances (run_id, status);
 
+-- Topologia da run, fixada quando ela começa: vem do spec da versão carimbada na run
+-- (dag_runs.version_id, via fn_spec_task_rows), não da tabela viva dag_engine.tasks.
+-- O despacho, os retries e a propagação de UPSTREAM_FAILED leem estas colunas, então
+-- um deploy (ou um catchup com versão fixada) não muda uma run em andamento.
+ALTER TABLE dag_engine.task_instances
+    ADD COLUMN IF NOT EXISTS call_fn             TEXT,
+    ADD COLUMN IF NOT EXISTS call_args           JSONB,
+    ADD COLUMN IF NOT EXISTS dependencies        VARCHAR(100)[],
+    ADD COLUMN IF NOT EXISTS chunk_config        JSONB,
+    ADD COLUMN IF NOT EXISTS max_retries         INT,
+    ADD COLUMN IF NOT EXISTS retry_delay_seconds INT,
+    ADD COLUMN IF NOT EXISTS task_order          INT;
+
 -- ==============================================================================
 -- NOVO: STATE MACHINE TRACKING (AUDIT TRAIL LOGGING)
 -- ==============================================================================

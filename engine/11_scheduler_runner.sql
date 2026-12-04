@@ -5,8 +5,9 @@
 -- advisory locks, proc_run_dag (final), limpeza de órfãos, proc_clear_run, proc_reset_dag.
 -- ==============================================================================
 
--- 8.4 proc_register_cron_job: registra schedule do DAG como job pg_cron no deploy
--- Idempotente: remove job anterior antes de recriar (redeploy seguro).
+-- 8.4 proc_register_cron_job: sincroniza o job pg_cron com o schedule da versão ativa
+-- Idempotente: remove o job anterior antes de recriar (redeploy seguro), inclusive
+-- quando o schedule sai do manifest (o DAG deixa de ser agendado).
 -- Requer pg_cron no shared_preload_libraries. Silencia graciosamente se não disponível.
 CREATE OR REPLACE PROCEDURE dag_engine.proc_register_cron_job(p_dag_name TEXT)
 LANGUAGE plpgsql AS $$
@@ -14,6 +15,7 @@ DECLARE
     v_schedule TEXT;
     v_job_name TEXT := 'dag_run_' || p_dag_name;
     v_sql      TEXT;
+    v_removed  BOOLEAN := FALSE;
 BEGIN
     -- Verifica se pg_cron está disponível
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron') THEN
@@ -25,16 +27,21 @@ BEGIN
     FROM dag_engine.dag_versions
     WHERE dag_name = p_dag_name AND is_active = TRUE;
 
-    IF v_schedule IS NULL THEN
-        RAISE NOTICE '⚠️  DAG "%" sem schedule definido. Job pg_cron não registrado.', p_dag_name;
-        RETURN;
+    -- Remove o job anterior antes de olhar o schedule: sem isso, tirar o schedule
+    -- num redeploy deixaria o job da versão anterior disparando.
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = v_job_name) THEN
+        PERFORM cron.unschedule(v_job_name);
+        v_removed := TRUE;
     END IF;
 
-    -- Remove job anterior (redeploy idempotente)
-    BEGIN
-        PERFORM cron.unschedule(v_job_name);
-    EXCEPTION WHEN OTHERS THEN NULL;
-    END;
+    IF v_schedule IS NULL THEN
+        IF v_removed THEN
+            RAISE NOTICE '🗑️  DAG "%" sem schedule: job pg_cron "%" removido.', p_dag_name, v_job_name;
+        ELSE
+            RAISE NOTICE '⚠️  DAG "%" sem schedule definido. Job pg_cron não registrado.', p_dag_name;
+        END IF;
+        RETURN;
+    END IF;
 
     -- Agenda: schedule do manifest é literalmente a cron expression
     -- Convenção D-1: passa CURRENT_DATE - 1 para processar o dia anterior
@@ -183,12 +190,12 @@ BEGIN
         WHERE run_id = p_run_id AND task_name = v_worker.task_name AND status = 'RUNNING';
 
         WITH RECURSIVE fail_cascade AS (
-            SELECT t.task_name, 1 AS depth FROM dag_engine.tasks t
-            WHERE v_worker.task_name = ANY(t.dependencies)
+            SELECT t.task_name, 1 AS depth FROM dag_engine.task_instances t
+            WHERE t.run_id = p_run_id AND v_worker.task_name = ANY(t.dependencies)
             UNION ALL
-            SELECT t.task_name, fc.depth + 1 FROM dag_engine.tasks t
+            SELECT t.task_name, fc.depth + 1 FROM dag_engine.task_instances t
             JOIN fail_cascade fc ON fc.task_name = ANY(t.dependencies)
-            WHERE fc.depth < 100
+            WHERE t.run_id = p_run_id AND fc.depth < 100
         )
         UPDATE dag_engine.task_instances
         SET status     = 'UPSTREAM_FAILED',
@@ -229,8 +236,11 @@ DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN, VARCHAR, B
 -- p_raise_on_failure: run FAILED/DEADLOCK termina com ERROR (exit != 0 no psql, falha
 -- visível em CI/cron). O estado da run e a telemetria são commitados antes do erro.
 -- proc_catchup passa FALSE e agrega as falhas do intervalo.
--- p_version_id: versão registrada na run (NULL = ativa). proc_catchup com versão
--- fixada carrega o spec histórico e passa o id, para a run ser atribuída a ela.
+-- p_version_id: versão que a run executa (NULL = ativa). A topologia da run (tasks,
+-- call_fn/call_args, dependências, chunks, retries) é fixada em task_instances a partir
+-- do spec dessa versão quando a run começa: deploys durante a run e catchups com versão
+-- fixada (proc_catchup passa o id) não tocam nela, e a run fica carimbada com a versão
+-- que de fato executou.
 CREATE OR REPLACE PROCEDURE dag_engine.proc_run_dag(
     p_dag_name         TEXT,
     p_data             DATE,
@@ -253,13 +263,24 @@ DECLARE
     v_sleep         NUMERIC := 0.005;
     v_status        TEXT;
     v_error         TEXT;
+    v_version_id    INT;
+    v_spec          JSONB;
 BEGIN
     PERFORM dag_engine.fn_assert_not_in_transaction('proc_run_dag');
 
-    IF NOT EXISTS (SELECT 1 FROM dag_engine.tasks WHERE dag_name = p_dag_name) THEN
+    SELECT v.version_id, v.spec INTO v_version_id, v_spec
+    FROM dag_engine.dag_versions v
+    WHERE v.dag_name = p_dag_name
+      AND (v.version_id = p_version_id OR (p_version_id IS NULL AND v.is_active));
+    IF NOT FOUND THEN
+        IF p_version_id IS NOT NULL
+           AND EXISTS (SELECT 1 FROM dag_engine.dag_versions v WHERE v.dag_name = p_dag_name) THEN
+            RAISE EXCEPTION 'Versão % não encontrada para o DAG "%" em dag_versions.', p_version_id, p_dag_name;
+        END IF;
         RAISE EXCEPTION 'DAG "%" não encontrado: nenhuma task deployada com esse nome.', p_dag_name
             USING HINT = COALESCE('DAGs disponíveis: ' || (
-                SELECT string_agg(DISTINCT dag_name, ', ') FROM dag_engine.tasks), 'nenhum DAG deployado.');
+                SELECT string_agg(DISTINCT dag_name, ', ') FROM dag_engine.dag_versions WHERE is_active),
+                'nenhum DAG deployado.');
     END IF;
 
     IF p_verbose THEN
@@ -269,18 +290,22 @@ BEGIN
 
     BEGIN
         INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id)
-        VALUES (p_dag_name, p_data, p_run_type, COALESCE(p_version_id, (
-            SELECT version_id FROM dag_engine.dag_versions
-            WHERE dag_name = p_dag_name AND is_active = TRUE
-        )))
+        VALUES (p_dag_name, p_data, p_run_type, v_version_id)
         RETURNING run_id INTO v_run_id;
     EXCEPTION WHEN unique_violation THEN
         RAISE EXCEPTION 'Run já existe para "%" em %.', p_dag_name, p_data
             USING HINT = format('Para reprocessar: CALL dag_engine.proc_clear_run(%L, %L);', p_dag_name, p_data);
     END;
 
-    INSERT INTO dag_engine.task_instances (run_id, task_name)
-    SELECT v_run_id, task_name FROM dag_engine.tasks WHERE dag_name = p_dag_name;
+    -- Topologia da run: o spec da versão carimbada, fixado nas instâncias
+    INSERT INTO dag_engine.task_instances (
+        run_id, task_name, call_fn, call_args, dependencies, chunk_config,
+        max_retries, retry_delay_seconds, task_order, is_chunk, chunk_index, parent_task)
+    SELECT v_run_id, r.task_name, r.call_fn, r.call_args, r.dependencies, r.chunk_config,
+           r.max_retries, r.retry_delay_seconds, r.task_order,
+           r.chunk_index IS NOT NULL, r.chunk_index, r.parent_task
+    FROM dag_engine.fn_spec_task_rows(v_spec) r
+    ORDER BY r.task_order;
     COMMIT;
 
     LOOP
@@ -329,16 +354,15 @@ BEGIN
         -- (deps são SUCCESS pois workers terminados foram coletados na FASE 1)
         v_dispatched := 0;
         FOR v_task IN
-            SELECT ti.task_name, t.call_fn, t.call_args, t.chunk_config
+            SELECT ti.task_name, ti.call_fn, ti.call_args, ti.chunk_config, ti.chunk_index
             FROM dag_engine.task_instances ti
-            JOIN dag_engine.tasks t ON ti.task_name = t.task_name
             WHERE ti.run_id = v_run_id
               AND ti.status = 'PENDING'
               AND (ti.retry_after_ts IS NULL OR ti.retry_after_ts <= clock_timestamp())
               -- Toda dependência precisa ter instância SUCCESS NESTA run. Uma dependência
               -- sem instância (task fora do DAG) nunca libera a task → DEADLOCK explícito.
               AND NOT EXISTS (
-                  SELECT 1 FROM unnest(t.dependencies) AS dep
+                  SELECT 1 FROM unnest(ti.dependencies) AS dep
                   WHERE NOT EXISTS (
                       SELECT 1 FROM dag_engine.task_instances dep_ti
                       WHERE dep_ti.run_id = v_run_id
@@ -346,17 +370,11 @@ BEGIN
                         AND dep_ti.status = 'SUCCESS')
               )
               AND dag_engine.fn_try_acquire_task(v_run_id, ti.task_name)
-            ORDER BY t.task_id
+            ORDER BY ti.task_order
             FOR UPDATE OF ti SKIP LOCKED
         LOOP
-            -- Deriva chunk_index do sufixo _chunk_N no task_name (se aplicável)
             v_sql := dag_engine.fn_build_call_sql(
-                v_task.call_fn, v_task.call_args, p_data,
-                CASE WHEN v_task.task_name ~ '_chunk_\d+$'
-                     THEN (regexp_match(v_task.task_name, '_chunk_(\d+)$'))[1]::INT
-                     ELSE NULL END,
-                v_task.chunk_config
-            );
+                v_task.call_fn, v_task.call_args, p_data, v_task.chunk_index, v_task.chunk_config);
             IF p_verbose THEN
                 RAISE NOTICE '  --> 📤 Despachando: [%]', v_task.task_name;
             END IF;

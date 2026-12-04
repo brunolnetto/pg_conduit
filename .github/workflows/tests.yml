@@ -39,3 +39,32 @@ jobs:
         run: |
           grep -B1 -A8 "❌" validation_log.txt | head -n 200
           tail -n 60 validation_log.txt
+
+  # Agendamento com pg_cron: a imagem oficial do job "validate" não traz a extensão.
+  # Usa a imagem do Dockerfile, com o pg_cron apontado para o banco de teste
+  # (cron.database_name), e roda só tests/test_cron.sh: na suíte completa o job
+  # dag_alert_check (a cada 5 min) poderia disparar no meio de outros testes.
+  cron:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL with pg_cron
+        run: |
+          docker build -t pgflow-postgres .
+          docker run -d --name pgflow_postgres \
+            -e POSTGRES_USER=pgflow -e POSTGRES_PASSWORD=pgflow -e POSTGRES_DB=pgflow \
+            pgflow-postgres postgres \
+              -c shared_preload_libraries=pg_cron \
+              -c cron.database_name=pgflow_test \
+              -c max_worker_processes=16
+          for i in $(seq 1 30); do
+            docker exec pgflow_postgres pg_isready -U pgflow -d pgflow -h 127.0.0.1 && break
+            sleep 2
+          done
+      - name: Run pg_cron tests
+        env:
+          REQUIRE_PG_CRON: "1"
+        run: ./tests/run.sh tests/test_cron.sh
+      - name: Show server log on failure
+        if: failure()
+        run: docker logs pgflow_postgres | tail -n 60

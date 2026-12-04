@@ -4,8 +4,10 @@
 -- proc_catchup: backfill de um intervalo, com replay opcional de versão histórica.
 -- ==============================================================================
 
--- 8.6 proc_catchup: extende com p_version opcional para replay fiel de topologia histórica
--- NULL = current HEAD (comportamento original); INT = congela motor na versão antiga e restaura no fim
+-- 8.6 proc_catchup: backfill com p_version opcional para replay fiel de topologia histórica
+-- NULL = versão ativa; INT = cada run do intervalo executa o spec dessa versão e fica
+-- carimbada com ela. A tabela viva dag_engine.tasks não é tocada: um catchup interrompido
+-- não deixa a topologia histórica ativa, e runs concorrentes usam a versão ativa.
 DROP PROCEDURE IF EXISTS dag_engine.proc_catchup(DATE, DATE);
 DROP PROCEDURE IF EXISTS dag_engine.proc_catchup(DATE, DATE, BOOLEAN);
 -- Remove a versão 4.1 (TEXT, DATE, DATE) para evitar ambiguidade com a versão estendida abaixo
@@ -20,7 +22,6 @@ CREATE OR REPLACE PROCEDURE dag_engine.proc_catchup(
 LANGUAGE plpgsql AS $$
 DECLARE
     v_date    DATE := p_from;
-    v_spec    JSONB;
     v_status  VARCHAR(20);
     v_falhas  TEXT[] := '{}';
     v_parou   TEXT;
@@ -31,18 +32,16 @@ BEGIN
         RAISE EXCEPTION 'Intervalo de catchup inválido: % → %.', p_from, p_to
             USING HINT = 'p_from deve ser <= p_to (ambos inclusivos).';
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM dag_engine.tasks WHERE dag_name = p_dag_name) THEN
+    IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions WHERE dag_name = p_dag_name AND is_active) THEN
         RAISE EXCEPTION 'DAG "%" não encontrado: nenhuma task deployada com esse nome.', p_dag_name;
     END IF;
 
     IF p_version IS NOT NULL THEN
-        SELECT spec INTO v_spec FROM dag_engine.dag_versions
-        WHERE version_id = p_version AND dag_name = p_dag_name;
-        IF NOT FOUND THEN
+        IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions
+                       WHERE version_id = p_version AND dag_name = p_dag_name) THEN
             RAISE EXCEPTION 'Versão % não encontrada para o DAG "%" em dag_versions.', p_version, p_dag_name;
         END IF;
         RAISE NOTICE '📌 Catchup histórico de "%" fixado na versão %', p_dag_name, p_version;
-        CALL dag_engine.proc_load_dag_spec(v_spec);
     END IF;
 
     WHILE v_date <= p_to LOOP
@@ -75,16 +74,6 @@ BEGIN
     -- Runs BACKFILL não refazem a telemetria global a cada dia: uma vez, aqui, cobre
     -- também as runs filhas disparadas via pgflow.trigger_dag (que herdam BACKFILL).
     CALL dag_medallion.proc_refresh_global_telemetry();
-    COMMIT;
-
-    IF p_version IS NOT NULL THEN
-        SELECT spec INTO v_spec FROM dag_engine.dag_versions
-        WHERE dag_name = p_dag_name AND is_active = TRUE;
-        IF FOUND THEN
-            CALL dag_engine.proc_load_dag_spec(v_spec);
-            RAISE NOTICE '🔄 Versão ativa de "%" restaurada após catchup histórico.', p_dag_name;
-        END IF;
-    END IF;
     COMMIT;
 
     -- Falhas são agregadas (o intervalo inteiro é processado) e reportadas como ERROR

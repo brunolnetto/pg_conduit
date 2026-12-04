@@ -64,7 +64,9 @@ BEGIN
 END;
 $$;
 
--- DAG de DAGs: usada como call_fn de uma task do orquestrador.
+-- DAG de DAGs: chamada pelas tasks do orquestrador. No manifest, o atalho
+--   {"task_name": "...", "trigger": "filho"}
+-- equivale à forma longa (fn_normalize_spec expande uma na outra):
 --   {"task_name": "...", "call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "filho"}, "$1"]}
 -- Roda o DAG filho numa sessão própria (tasks executam dentro de uma função, onde o
 -- COMMIT interno de pgflow.run não é permitido), espera o fim e falha se ele falhar.
@@ -296,7 +298,8 @@ COMMENT ON PROCEDURE pgflow.reset_dag(TEXT, BOOLEAN) IS
     'Remove todo o estado de um DAG (runs, versões, tasks, telemetria, alertas, job pg_cron). '
     'Outros DAGs e as tabelas de negócio não são afetados.';
 COMMENT ON PROCEDURE pgflow.trigger_dag(TEXT, DATE) IS
-    'DAG de DAGs: use como call_fn de uma task para executar outro DAG na mesma data. '
+    'DAG de DAGs: executa outro DAG na mesma data. No manifest: "trigger": "<dag>" '
+    '(ou call_fn pgflow.trigger_dag com call_args [{"literal": "<dag>"}, "$1"]). '
     'Espera o fim e falha se ele falhar; run filha já em SUCCESS é reaproveitada. '
     'A run filha registra parent_run_id, e clear_run do orquestrador limpa também as runs filhas.';
 COMMENT ON FUNCTION pgflow.validate_spec(JSONB) IS

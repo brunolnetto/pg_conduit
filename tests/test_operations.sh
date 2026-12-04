@@ -1,12 +1,12 @@
 #!/bin/bash
 # ==============================================================================
 # Operações: clear_run, reset_dag, catchup (skip, falhas, reprocessamento,
-# run fantasma), guarda de transação, redeploy (remoção de tasks, chunking
-# bloqueado com run RUNNING)
+# run fantasma), guarda de transação, redeploy (remoção de tasks), deploy durante uma
+# run em andamento e catchup com versão fixada (concorrência e interrupção)
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DAGS=(op_clear op_keep op_gone op_cu op_tx op_redeploy)
+DAGS=(op_clear op_keep op_gone op_cu op_tx op_redeploy op_conc op_pin)
 reset_dags "${DAGS[@]}"
 
 runs_of() { echo "SELECT string_agg(run_date || ':' || status, ',' ORDER BY run_date) FROM pgflow.runs WHERE dag_name = '$1'"; }
@@ -136,12 +136,76 @@ expect_value "histórico da task removida é preservado" "2" \
 expect_ok "próxima run usa só as tasks atuais" "CALL pgflow.run('op_redeploy', '2024-08-02')"
 expect_value "1 task na nova run" "1" \
     "SELECT tasks_total FROM pgflow.runs WHERE dag_name = 'op_redeploy' AND run_date = '2024-08-02'"
-sql "UPDATE dag_engine.dag_runs SET status = 'RUNNING' WHERE dag_name = 'op_redeploy' AND run_date = '2024-08-02'" >/dev/null
-expect_error "chunking não pode ser aplicado com run RUNNING da task" 'Chunk expansion para "op_redeploy_a" bloqueada: run RUNNING ativa' \
-    "$(deploy_sql "$(spec op_redeploy '[{"task_name":"op_redeploy_a","call_fn":"t.with_filter","call_args":["$1","$chunk_filter"],"chunk_config":{"column":"id","method":"hash","buckets":2}}]')")"
-sql "UPDATE dag_engine.dag_runs SET status = 'SUCCESS' WHERE dag_name = 'op_redeploy'" >/dev/null
-expect_value "spec recusado não altera o DAG" "op_redeploy_a|t.ok" \
-    "SELECT string_agg(task_name || '|' || call_fn, ',') FROM dag_engine.tasks WHERE dag_name = 'op_redeploy'"
+
+
+# Espera até a condição SQL valer 't' (no máximo ~15 s)
+wait_for() { local i; for i in $(seq 1 150); do [[ "$(value "$1")" == "t" ]] && return 0; sleep 0.1; done; return 1; }
+ti_of() { echo "SELECT string_agg(ti.task_name || ':' || ti.status, ',' ORDER BY ti.task_name) FROM dag_engine.task_instances ti JOIN dag_engine.dag_runs r USING (run_id) WHERE r.dag_name = '$1' AND r.run_date = '$2'"; }
+vtag_of() { echo "SELECT v.version_tag FROM dag_engine.dag_runs r JOIN dag_engine.dag_versions v USING (version_id) WHERE r.dag_name = '$1' AND r.run_date = '$2'"; }
+
+section "Deploy durante uma run em andamento (a run executa a versão em que começou)"
+deploy "$(spec op_conc '[{"task_name":"op_conc_a","call_fn":"t.sleep","call_args":["$1",1.5]},
+                         {"task_name":"op_conc_b","call_fn":"t.echo","call_args":["$1",{"literal":"op_conc_b"}],"dependencies":["op_conc_a"]}]')"
+OUT_FILE=$(mktemp)
+sql "CALL pgflow.run('op_conc', '2024-08-10')" >"$OUT_FILE" 2>&1 &
+RUN_PID=$!
+if wait_for "SELECT EXISTS (SELECT 1 FROM dag_engine.task_instances ti JOIN dag_engine.dag_runs r USING (run_id)
+              WHERE r.dag_name = 'op_conc' AND r.run_date = '2024-08-10' AND ti.task_name = 'op_conc_a' AND ti.status = 'RUNNING')"; then
+    pass "run em andamento (op_conc_a RUNNING)"
+else fail "run em andamento (op_conc_a RUNNING)"; fi
+# Nova versão: op_conc_b renomeada para op_conc_c e op_conc_a particionada em 2 chunks
+expect_ok "deploy aceito com a run RUNNING (renomeia uma task e aplica chunking)" \
+    "$(deploy_sql "$(spec op_conc '[{"task_name":"op_conc_a","call_fn":"t.with_filter","call_args":["$1","$chunk_filter"],"chunk_config":{"column":"id","method":"hash","buckets":2}},
+                                   {"task_name":"op_conc_c","call_fn":"t.echo","call_args":["$1",{"literal":"op_conc_c"}],"dependencies":["op_conc_a"]}]')")"
+wait "$RUN_PID"; RC=$?
+if [[ $RC -eq 0 ]]; then pass "a run em andamento termina sem erro"; else fail "a run em andamento termina sem erro" "$(cat "$OUT_FILE")"; fi
+rm -f "$OUT_FILE"
+expect_value "a run em andamento termina SUCCESS com a topologia original" "op_conc_a:SUCCESS,op_conc_b:SUCCESS|SUCCESS|v1.0.0" \
+    "SELECT ($(ti_of op_conc 2024-08-10)) || '|' || (SELECT status FROM pgflow.runs WHERE dag_name = 'op_conc' AND run_date = '2024-08-10') || '|' || ($(vtag_of op_conc 2024-08-10))"
+expect_value "op_conc_b rodou com os argumentos da versão original" "1" \
+    "SELECT COUNT(*) FROM t.log WHERE a = 'op_conc_b' AND run_date = '2024-08-10'"
+expect_ok "run seguinte" "CALL pgflow.run('op_conc', '2024-08-11')"
+expect_value "a run seguinte usa a nova versão (chunks e task renomeada)" "op_conc_a_chunk_0:SUCCESS,op_conc_a_chunk_1:SUCCESS,op_conc_c:SUCCESS|v2.0.0" \
+    "SELECT ($(ti_of op_conc 2024-08-11)) || '|' || ($(vtag_of op_conc 2024-08-11))"
+expect_value "a topologia fica fixada nas instâncias da run (dependências dos chunks)" "{op_conc_a_chunk_0,op_conc_a_chunk_1}" \
+    "SELECT ti.dependencies::TEXT FROM dag_engine.task_instances ti JOIN dag_engine.dag_runs r USING (run_id)
+     WHERE r.dag_name = 'op_conc' AND r.run_date = '2024-08-11' AND ti.task_name = 'op_conc_c'"
+
+section "Catchup com version_id (a versão fixada não vaza para dag_engine.tasks)"
+deploy "$(spec op_pin '[{"task_name":"op_pin_a","call_fn":"t.sleep","call_args":["$1",0.8]}]')"
+VPIN1=$(value "SELECT version_id FROM dag_engine.dag_versions WHERE dag_name = 'op_pin' AND is_active")
+deploy "$(spec op_pin '[{"task_name":"op_pin_a","call_fn":"t.sleep","call_args":["$1",0.8]},{"task_name":"op_pin_b","call_fn":"t.ok","dependencies":["op_pin_a"]}]')"
+OUT_FILE=$(mktemp)
+sql "CALL pgflow.catchup('op_pin', '2024-09-01', '2024-09-03', version_id => $VPIN1)" >"$OUT_FILE" 2>&1 &
+CU_PID=$!
+wait_for "SELECT EXISTS (SELECT 1 FROM dag_engine.dag_runs WHERE dag_name = 'op_pin' AND status = 'RUNNING')" >/dev/null
+expect_value "durante o catchup fixado, dag_engine.tasks continua com a versão ativa" "op_pin_a,op_pin_b" \
+    "SELECT string_agg(task_name, ',' ORDER BY task_name) FROM dag_engine.tasks WHERE dag_name = 'op_pin'"
+expect_ok "run concorrente de outra data durante o catchup fixado" "CALL pgflow.run('op_pin', '2024-09-10')"
+expect_value "a run concorrente executa a versão ativa" "op_pin_a:SUCCESS,op_pin_b:SUCCESS|v2.0.0" \
+    "SELECT ($(ti_of op_pin 2024-09-10)) || '|' || ($(vtag_of op_pin 2024-09-10))"
+wait "$CU_PID"; RC=$?
+if [[ $RC -eq 0 ]]; then pass "catchup fixado conclui"; else fail "catchup fixado conclui" "$(cat "$OUT_FILE")"; fi
+rm -f "$OUT_FILE"
+expect_value "runs do catchup executam e ficam carimbadas com a versão fixada" "3|1|v1.0.0" \
+    "SELECT COUNT(*) || '|' || MAX((SELECT COUNT(*) FROM dag_engine.task_instances ti WHERE ti.run_id = r.run_id)) || '|' || MIN(v.version_tag)
+     FROM dag_engine.dag_runs r JOIN dag_engine.dag_versions v USING (version_id)
+     WHERE r.dag_name = 'op_pin' AND r.run_date BETWEEN '2024-09-01' AND '2024-09-03' AND r.status = 'SUCCESS'"
+
+OUT=$(PGOPTIONS='-c statement_timeout=1500' value "CALL pgflow.catchup('op_pin', '2024-09-20', '2024-09-25', version_id => $VPIN1)")
+if grep -q 'canceling statement due to statement timeout' <<<"$OUT"; then pass "catchup fixado interrompido no meio (statement_timeout)"
+else fail "catchup fixado interrompido no meio (statement_timeout)" "$OUT"; fi
+expect_value "catchup interrompido não deixa a topologia histórica ativa" "op_pin_a,op_pin_b|v2.0.0" \
+    "SELECT string_agg(task_name, ',' ORDER BY task_name) || '|' || (SELECT version FROM pgflow.dags WHERE dag_name = 'op_pin')
+     FROM dag_engine.tasks WHERE dag_name = 'op_pin'"
+expect_ok "próxima run depois do catchup interrompido" "CALL pgflow.run('op_pin', '2024-09-30')"
+expect_value "a próxima run executa a versão ativa e fica carimbada com ela" "op_pin_a:SUCCESS,op_pin_b:SUCCESS|v2.0.0" \
+    "SELECT ($(ti_of op_pin 2024-09-30)) || '|' || ($(vtag_of op_pin 2024-09-30))"
+expect_error "catchup com versão de outro DAG é recusado" 'Versão [0-9]+ não encontrada para o DAG "op_redeploy"' \
+    "CALL pgflow.catchup('op_redeploy', '2024-09-01', '2024-09-01', version_id => $VPIN1)"
+# A run interrompida ficou RUNNING; o worker dela termina sozinho em segundos
+wait_for "SELECT NOT EXISTS (SELECT 1 FROM dag_engine.task_instances ti JOIN dag_engine.dag_runs r USING (run_id)
+          WHERE r.dag_name = 'op_pin' AND ti.status = 'RUNNING')" >/dev/null
 
 reset_dags "${DAGS[@]}" op_nunca_existiu
 finish

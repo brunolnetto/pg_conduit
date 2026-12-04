@@ -1,8 +1,8 @@
 -- ==============================================================================
 -- pgflow engine — 10_async_workers
 -- ==============================================================================
--- Colunas de rastreio assíncrono, async_workers, fn_bgw_task, chunking
--- (fn_build_chunk_ranges, fn_expand_chunk_tasks) e proc_load_dag_spec.
+-- Colunas de rastreio assíncrono, async_workers, fn_bgw_task, topologia executável
+-- de um spec (fn_spec_task_rows, com chunking) e proc_load_dag_spec.
 -- ==============================================================================
 
 -- ==============================================================================
@@ -91,10 +91,11 @@ BEGIN
 EXCEPTION WHEN OTHERS THEN
     v_err := SQLERRM;
 
-    SELECT ti.attempt, t.retry_delay_seconds, t.max_retries
+    -- Retries e cascata vêm da topologia fixada na run (task_instances), não de
+    -- dag_engine.tasks: um deploy no meio da run não muda o que ela executa.
+    SELECT ti.attempt, COALESCE(ti.retry_delay_seconds, 5), COALESCE(ti.max_retries, 0)
     INTO v_cur_att, v_retry_delay, v_max_retries
     FROM dag_engine.task_instances ti
-    JOIN dag_engine.tasks t ON t.task_name = ti.task_name
     WHERE ti.run_id = p_run_id AND ti.task_name = p_task_name;
 
     IF v_cur_att < v_max_retries + 1 THEN
@@ -115,12 +116,12 @@ EXCEPTION WHEN OTHERS THEN
         WHERE run_id = p_run_id AND task_name = p_task_name;
 
         WITH RECURSIVE fail_cascade AS (
-            SELECT t.task_name, 1 AS depth FROM dag_engine.tasks t
-            WHERE p_task_name = ANY(t.dependencies)
+            SELECT t.task_name, 1 AS depth FROM dag_engine.task_instances t
+            WHERE t.run_id = p_run_id AND p_task_name = ANY(t.dependencies)
             UNION ALL
-            SELECT t.task_name, fc.depth + 1 FROM dag_engine.tasks t
+            SELECT t.task_name, fc.depth + 1 FROM dag_engine.task_instances t
             JOIN fail_cascade fc ON fc.task_name = ANY(t.dependencies)
-            WHERE fc.depth < 100
+            WHERE t.run_id = p_run_id AND fc.depth < 100
         )
         UPDATE dag_engine.task_instances
         SET status     = 'UPSTREAM_FAILED',
@@ -136,105 +137,92 @@ $$;
 -- fn_exec_task (wrapper legado) foi removida: não era usada pelo motor.
 DROP FUNCTION IF EXISTS dag_engine.fn_exec_task(TEXT);
 
--- 9.5 fn_build_chunk_ranges: divide um dia em N buckets de tempo uniformes (method=range)
--- Retorna ranges [range_start, range_end] prontos para injeção na procedure_call
-CREATE OR REPLACE FUNCTION dag_engine.fn_build_chunk_ranges(
-    p_schema  TEXT,
-    p_table   TEXT,
-    p_column  TEXT,
-    p_date    DATE,
-    p_buckets INT
-) RETURNS TABLE (
-    chunk_index INT,
-    range_start TEXT,
-    range_end   TEXT
-) LANGUAGE plpgsql AS $$
-DECLARE
-    v_min  TIMESTAMP := p_date::TIMESTAMP;
-    v_step INTERVAL  := INTERVAL '1 day' / p_buckets;
-    i      INT;
-BEGIN
-    -- Mesmas janelas de fn_build_call_sql: contíguas, inclusivas, resolução de 1µs
-    FOR i IN 0..(p_buckets - 1) LOOP
-        chunk_index := i;
-        range_start := (v_min + (v_step * i))::TEXT;
-        range_end   := (CASE WHEN i = p_buckets - 1 THEN v_min + INTERVAL '1 day'
-                             ELSE v_min + (v_step * (i + 1)) END - INTERVAL '1 microsecond')::TEXT;
-        RETURN NEXT;
-    END LOOP;
-END;
+-- 9.5 fn_spec_task_rows: topologia executável de um spec — as linhas de task que o
+-- deploy grava em dag_engine.tasks e que cada run fixa em task_instances. Lê o spec
+-- normalizado (fn_normalize_spec) e expande chunk_config em N sub-tasks "<task>_chunk_<i>"
+-- (mesmos call_fn/call_args/chunk_config; o índice sai do sufixo em fn_build_call_sql);
+-- uma dependência de uma task particionada vira dependência de todos os seus chunks.
+-- Única expansão do motor: deploy e run produzem a mesma topologia para o mesmo spec.
+DROP FUNCTION IF EXISTS dag_engine.fn_expand_chunk_tasks(VARCHAR, TEXT, VARCHAR[], JSONB, DATE);
+DROP FUNCTION IF EXISTS dag_engine.fn_build_chunk_ranges(TEXT, TEXT, TEXT, DATE, INT);
+CREATE OR REPLACE FUNCTION dag_engine.fn_spec_task_rows(p_spec JSONB)
+RETURNS TABLE (
+    task_order          INT,
+    task_name           VARCHAR(100),
+    call_fn             TEXT,
+    call_args           JSONB,
+    dependencies        VARCHAR(100)[],
+    chunk_config        JSONB,
+    max_retries         INT,
+    retry_delay_seconds INT,
+    medallion_layer     VARCHAR(25),
+    layer               TEXT,
+    sla_ms_override     BIGINT,
+    parent_task         VARCHAR(100),
+    chunk_index         INT
+) LANGUAGE sql IMMUTABLE AS $$
+    WITH normalized AS (
+        SELECT dag_engine.fn_normalize_spec(p_spec) AS s
+    ),
+    spec_tasks AS (
+        SELECT x.o, x.e
+        FROM normalized n, jsonb_array_elements(COALESCE(n.s->'tasks', n.s)) WITH ORDINALITY AS x(e, o)
+    ),
+    expanded AS (
+        SELECT st.o, st.e,
+               CASE WHEN st.e ? 'chunk_config' THEN i END AS chunk_index
+        FROM spec_tasks st
+        CROSS JOIN LATERAL generate_series(
+            0, CASE WHEN st.e ? 'chunk_config' THEN (st.e->'chunk_config'->>'buckets')::INT - 1 ELSE 0 END) AS i
+    ),
+    named AS (
+        SELECT x.*,
+               (x.e->>'task_name') || COALESCE('_chunk_' || x.chunk_index, '') AS name
+        FROM expanded x
+    ),
+    chunk_names AS (
+        SELECT e->>'task_name' AS parent, array_agg(name ORDER BY chunk_index) AS names
+        FROM named WHERE chunk_index IS NOT NULL
+        GROUP BY e->>'task_name'
+    )
+    SELECT
+        (ROW_NUMBER() OVER (ORDER BY n.o, n.chunk_index))::INT,
+        n.name::VARCHAR(100),
+        n.e->>'call_fn',
+        n.e->'call_args',
+        ARRAY(SELECT u.dep::VARCHAR(100)
+              FROM jsonb_array_elements_text(n.e->'dependencies') WITH ORDINALITY AS d(dep, k)
+              CROSS JOIN LATERAL unnest(COALESCE((SELECT c.names FROM chunk_names c WHERE c.parent = d.dep),
+                                                 ARRAY[d.dep])) WITH ORDINALITY AS u(dep, j)
+              ORDER BY d.k, u.j),
+        n.e->'chunk_config',
+        (n.e->>'max_retries')::INT,
+        (n.e->>'retry_delay_seconds')::INT,
+        (n.e->>'medallion_layer')::VARCHAR(25),
+        n.e->>'layer',
+        (n.e->>'sla_ms_override')::BIGINT,
+        CASE WHEN n.chunk_index IS NOT NULL THEN (n.e->>'task_name')::VARCHAR(100) END,
+        n.chunk_index
+    FROM named n
+    ORDER BY n.o, n.chunk_index;
 $$;
 
--- 9.6 fn_expand_chunk_tasks: expande uma task com chunk_config em N sub-tasks paralelas
--- Suporta dois métodos:
---   method=range (padrão): divide por intervalo de tempo; injeta $range_start/$range_end nos call_args.
---   method=hash:  bucketing por (hashtext(col::text) & 2147483647) % buckets; injeta $chunk_filter nos call_args.
---     Cada chunk processa exatamente 1/N dos registros por construção — variância de volume zero.
-CREATE OR REPLACE FUNCTION dag_engine.fn_expand_chunk_tasks(
-    p_task_name    VARCHAR(100),
-    p_procedure    TEXT,
-    p_dependencies VARCHAR(100)[],
-    p_chunk_config JSONB,
-    p_date         DATE
-) RETURNS TABLE (
-    task_name      VARCHAR(100),
-    procedure_call TEXT,
-    dependencies   VARCHAR(100)[]
-) LANGUAGE plpgsql AS $$
-DECLARE
-    v_column  TEXT := p_chunk_config->>'column';
-    v_buckets INT  := COALESCE((p_chunk_config->>'buckets')::INT, 4);
-    v_method  TEXT := COALESCE(p_chunk_config->>'method', 'range');
-    v_range   RECORD;
-    v_proc    TEXT;
-    i         INT;
-BEGIN
-    IF v_column IS NULL THEN
-        RAISE EXCEPTION 'chunk_config requer campo "column". Recebido: %', p_chunk_config;
-    END IF;
-
-    IF v_method = 'hash' THEN
-        -- Hash modular: WHERE (hashtext(col::text) & 2147483647) % buckets = i
-        -- Garante distribuição uniforme independente dos dados (sem skew de range).
-        -- Injeta o predicado como token $chunk_filter nos call_args da task.
-        FOR i IN 0..(v_buckets - 1) LOOP
-            task_name      := p_task_name || '_chunk_' || i;
-            procedure_call := NULL;   -- não usado; call_args via fn_build_call_sql
-            dependencies   := p_dependencies;
-            -- Armazena o índice do bucket; fn_build_call_sql substituirá $chunk_filter
-            -- com o predicado concreto: (hashtext(col::text) & 2147483647) % N = i
-            RETURN NEXT;
-        END LOOP;
-    ELSE
-        -- Range por tempo (comportamento original)
-        FOR v_range IN
-            SELECT * FROM dag_engine.fn_build_chunk_ranges('public', p_task_name, v_column, p_date, v_buckets)
-        LOOP
-            task_name      := p_task_name || '_chunk_' || v_range.chunk_index;
-            v_proc         := REPLACE(p_procedure, '$1',           quote_literal(p_date));
-            v_proc         := REPLACE(v_proc,      '$range_start', quote_literal(v_range.range_start));
-            v_proc         := REPLACE(v_proc,      '$range_end',   quote_literal(v_range.range_end));
-            procedure_call := v_proc;
-            dependencies   := p_dependencies;
-            RETURN NEXT;
-        END LOOP;
-    END IF;
-END;
-$$;
-
--- 9.8 proc_load_dag_spec: sobrescreve versão anterior adicionando Passo 3 — chunking automático
--- Passo 3 expande tasks com chunk_config em N sub-tasks paralelas antes de finalizar o load
+-- 9.8 proc_load_dag_spec: grava em dag_engine.tasks a topologia da versão ativa
+-- (fn_spec_task_rows: chunks expandidos). dag_engine.tasks é só a vista da versão ativa
+-- (diagramas, telemetria, validação entre DAGs): as runs executam a topologia que fixam
+-- em task_instances a partir do spec da própria versão, então gravar aqui durante uma
+-- run em andamento não a afeta.
 CREATE OR REPLACE PROCEDURE dag_engine.proc_load_dag_spec(p_spec JSONB)
 LANGUAGE plpgsql AS $$
 DECLARE
-    v_task        JSONB;
-    v_deps        VARCHAR(100)[];
-    v_missing_dep TEXT;
-    v_expanded    RECORD;
-    v_chunk_names VARCHAR(100)[];
-    v_tasks       JSONB  := COALESCE(p_spec->'tasks', p_spec);  -- suporta manifest envelope E array legado
+    v_tasks       JSONB;
     v_dag_name    TEXT   := COALESCE(p_spec->>'name', 'default');
 BEGIN
+    -- Spec normalizado: atalho "trigger" expandido e defaults explícitos (fn_normalize_spec).
+    -- Suporta manifest envelope E array legado.
+    p_spec  := dag_engine.fn_normalize_spec(p_spec);
+    v_tasks := COALESCE(p_spec->'tasks', p_spec);
+
     IF jsonb_array_length(v_tasks) = 0 THEN
         RAISE EXCEPTION 'DAG Spec Error: spec vazio. Operação abortada.';
     END IF;
@@ -244,138 +232,36 @@ BEGIN
 
     DELETE FROM dag_engine.tasks
     WHERE dag_name = v_dag_name
-      AND task_name NOT IN (
-        SELECT t->>'task_name' FROM jsonb_array_elements(v_tasks) AS t
-    );
+      AND task_name NOT IN (SELECT r.task_name FROM dag_engine.fn_spec_task_rows(p_spec) r);
 
-    -- PASSO 1: Insere todas as tarefas sem dependências (Forward References safe)
-    FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks)
-    LOOP
-        -- task_name, call_fn (existência e aridade) e call_args já validados por fn_validate_spec
+    -- PASSO 1: tasks sem dependências (referências adiante são seguras)
+    INSERT INTO dag_engine.tasks (
+        task_name, dag_name,
+        call_fn, call_args,
+        medallion_layer, layer,
+        dependencies, max_retries, retry_delay_seconds,
+        chunk_config, sla_ms_override
+    )
+    SELECT r.task_name, v_dag_name, r.call_fn, r.call_args, r.medallion_layer, r.layer,
+           '{}', r.max_retries, r.retry_delay_seconds, r.chunk_config, r.sla_ms_override
+    FROM dag_engine.fn_spec_task_rows(p_spec) r
+    ORDER BY r.task_order
+    ON CONFLICT (task_name) DO UPDATE SET
+        dag_name            = EXCLUDED.dag_name,
+        call_fn             = EXCLUDED.call_fn,
+        call_args           = EXCLUDED.call_args,
+        medallion_layer     = EXCLUDED.medallion_layer,
+        layer               = EXCLUDED.layer,
+        dependencies        = '{}',
+        max_retries         = EXCLUDED.max_retries,
+        retry_delay_seconds = EXCLUDED.retry_delay_seconds,
+        chunk_config        = EXCLUDED.chunk_config,
+        sla_ms_override     = EXCLUDED.sla_ms_override;
 
-        INSERT INTO dag_engine.tasks (
-            task_name, dag_name,
-            call_fn, call_args,
-            medallion_layer, layer,
-            dependencies, max_retries, retry_delay_seconds,
-            chunk_config, sla_ms_override
-        ) VALUES (
-            v_task->>'task_name',
-            v_dag_name,
-            v_task->>'call_fn',
-            COALESCE(v_task->'call_args', '["$1"]'::JSONB),
-            v_task->>'medallion_layer',
-            v_task->>'layer',
-            '{}',
-            COALESCE((v_task->>'max_retries')::INT, 0),
-            COALESCE((v_task->>'retry_delay_seconds')::INT, 5),
-            v_task->'chunk_config',
-            (v_task->>'sla_ms_override')::BIGINT
-        )
-        ON CONFLICT (task_name) DO UPDATE SET
-            dag_name            = EXCLUDED.dag_name,
-            call_fn             = EXCLUDED.call_fn,
-            call_args           = EXCLUDED.call_args,
-            medallion_layer     = EXCLUDED.medallion_layer,
-            layer               = EXCLUDED.layer,
-            dependencies        = '{}',
-            max_retries         = EXCLUDED.max_retries,
-            retry_delay_seconds = EXCLUDED.retry_delay_seconds,
-            chunk_config        = EXCLUDED.chunk_config,
-            sla_ms_override     = EXCLUDED.sla_ms_override;
-    END LOOP;
-
-    -- PASSO 2: Aplica dependências (trigger de ciclo protege a integridade)
-    FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks)
-    LOOP
-        SELECT array_agg(d::VARCHAR) INTO v_deps
-        FROM jsonb_array_elements_text(v_task->'dependencies') d;
-        v_deps := COALESCE(v_deps, '{}'::VARCHAR(100)[]);
-
-        SELECT d INTO v_missing_dep
-        FROM unnest(v_deps) AS d
-        WHERE NOT EXISTS (SELECT 1 FROM dag_engine.tasks WHERE task_name = d)
-        LIMIT 1;
-
-        IF FOUND THEN
-            RAISE EXCEPTION 'DAG Spec Error: dep "%" declarada em "%" não existe no engine.',
-                v_missing_dep, v_task->>'task_name';
-        END IF;
-
-        UPDATE dag_engine.tasks SET dependencies = v_deps WHERE task_name = v_task->>'task_name';
-    END LOOP;
-
-    -- PASSO 3 (NOVO): Expande tasks com chunk_config em sub-tasks paralelas
-    -- A task original é removida e substituída por N chunks que herdam suas dependências.
-    -- Se há task_instances históricas finalizadas ligadas à task pai, a expansão é ADITIVA
-    -- (pai coexiste com chunks, mas não é instanciada em novas runs pois não está no tasks table).
-    -- Se não há histórico, a task pai é removida e os chunks a substituem completamente.
-    -- Após expansão, atualiza deps de tasks downstream que referenciam o parent pelo nome.
-    FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks) WHERE (value->'chunk_config') IS NOT NULL
-    LOOP
-        v_chunk_names := '{}';
-        -- Só bloqueia se há uma run RUNNING agora (condição de corrida).
-        -- Runs históricas (SUCCESS/FAILED) não bloqueiam: FK foi removida em 9.1.
-        IF EXISTS (
-            SELECT 1
-            FROM dag_engine.task_instances ti
-            JOIN dag_engine.dag_runs dr ON dr.run_id = ti.run_id
-            WHERE ti.task_name = v_task->>'task_name'
-              AND dr.status    = 'RUNNING'
-            LIMIT 1
-        ) THEN
-            RAISE EXCEPTION 'Chunk expansion para "%" bloqueada: run RUNNING ativa. Aguarde ou use proc_clear_run.',
-                v_task->>'task_name';
-        END IF;
-        DELETE FROM dag_engine.tasks
-        WHERE task_name = v_task->>'task_name' AND dag_name = v_dag_name;
-
-        FOR v_expanded IN
-            -- Passa NULL para p_procedure: não usamos procedure_call herdado no novo formato.
-            -- fn_expand_chunk_tasks apenas gera os nomes e indexes dos chunks.
-            SELECT * FROM dag_engine.fn_expand_chunk_tasks(
-                v_task->>'task_name',
-                NULL,
-                ARRAY(SELECT jsonb_array_elements_text(v_task->'dependencies')),
-                v_task->'chunk_config',
-                CURRENT_DATE
-            )
-        LOOP
-            -- Usa call_fn/call_args do parent — trigger trg_sync_procedure_call deriva procedure_call.
-            -- Em runtime, fn_build_call_sql(call_fn, call_args, p_data) constrói o SQL correto.
-            INSERT INTO dag_engine.tasks (
-                task_name, dag_name,
-                call_fn, call_args, medallion_layer,
-                dependencies, max_retries, retry_delay_seconds,
-                chunk_config, sla_ms_override
-            ) VALUES (
-                v_expanded.task_name,
-                v_dag_name,
-                v_task->>'call_fn',
-                COALESCE(v_task->'call_args', '["$1"]'::JSONB),
-                v_task->>'medallion_layer',
-                v_expanded.dependencies,
-                COALESCE((v_task->>'max_retries')::INT, 0),
-                COALESCE((v_task->>'retry_delay_seconds')::INT, 5),
-                v_task->'chunk_config',
-                (v_task->>'sla_ms_override')::BIGINT
-            )
-            ON CONFLICT (task_name) DO UPDATE SET
-                call_fn         = EXCLUDED.call_fn,
-                call_args       = EXCLUDED.call_args,
-                medallion_layer = EXCLUDED.medallion_layer,
-                dependencies    = EXCLUDED.dependencies,
-                chunk_config    = EXCLUDED.chunk_config,
-                sla_ms_override = EXCLUDED.sla_ms_override;
-            v_chunk_names := v_chunk_names || v_expanded.task_name::VARCHAR(100);
-        END LOOP;
-
-        -- Substitui a referência ao parent pelo array de chunks em tasks downstream
-        UPDATE dag_engine.tasks
-        SET dependencies = array_remove(dependencies, (v_task->>'task_name')::VARCHAR(100)) || v_chunk_names
-        WHERE dag_name = v_dag_name
-          AND (v_task->>'task_name')::VARCHAR(100) = ANY(dependencies);
-    END LOOP;
+    -- PASSO 2: dependências (o trigger de ciclo protege a integridade)
+    UPDATE dag_engine.tasks t SET dependencies = r.dependencies
+    FROM dag_engine.fn_spec_task_rows(p_spec) r
+    WHERE t.task_name = r.task_name AND cardinality(r.dependencies) > 0;
 
     RAISE NOTICE '✅ DAG Spec carregada! % tasks interpretadas.', jsonb_array_length(v_tasks);
 
