@@ -406,6 +406,11 @@ KEEP_DB=1 tests/run.sh                 # keep the test database for inspection
 CI (`.github/workflows/tests.yml`) runs `validate_all.sh` — examples plus the engine suite
 and its coverage gate — on PostgreSQL 15 and 16 for every pull request.
 
+`tests/test_cron.sh` (scheduling: job registered, updated and removed with the manifest's
+`schedule`) is skipped unless `pg_cron` is installed in the test database, which requires
+`cron.database_name` to name it (`pgflow_test`). A separate CI job runs it on the
+`Dockerfile` image with `REQUIRE_PG_CRON=1`, which turns the skip into a failure.
+
 To target a server other than the compose container:
 
 ```bash
