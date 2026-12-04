@@ -9,7 +9,7 @@
 # ==============================================================================
 set -uo pipefail
 
-: "${PSQL:?defina PSQL (ex.: psql -h localhost -U aluno -d pgflow_test)}"
+: "${PSQL:?defina PSQL (ex.: psql -h localhost -U pgflow -d pgflow_test)}"
 TESTS_PASSED=0
 TESTS_FAILED=0
 FAILED_NAMES=()

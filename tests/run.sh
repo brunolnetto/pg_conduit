@@ -9,7 +9,7 @@
 #      e toda view precisa ser verificada por algum teste (exceções justificadas em
 #      tests/coverage_exclusions.txt)
 #
-#   PSQL="psql -h localhost -U aluno -d curso_modelagem" tests/run.sh
+#   PSQL="psql -h localhost -U pgflow -d pgflow" tests/run.sh
 #   tests/run.sh tests/test_execution.sh        # um arquivo (sem gate de cobertura)
 #   KEEP_DB=1 tests/run.sh                      # mantém o banco para inspeção
 #
@@ -22,8 +22,8 @@ PROJECT_ROOT="$(dirname "$TESTS_DIR")"
 # shellcheck source=../scripts/expand_sql.sh
 source "$PROJECT_ROOT/scripts/expand_sql.sh"
 
-CONTAINER_NAME="${CONTAINER_NAME:-curso_modelagem_postgres}"
-BASE_PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U aluno -d curso_modelagem}"
+CONTAINER_NAME="${CONTAINER_NAME:-pgflow_postgres}"
+BASE_PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U pgflow -d pgflow}"
 TEST_DB="${TEST_DB:-pgflow_test}"
 ENGINE_SCHEMAS="'pgflow','dag_engine','dag_medallion','dag_semantic'"
 
