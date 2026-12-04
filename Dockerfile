@@ -1,6 +1,6 @@
 # PostgreSQL 15 com pg_cron (agendador do pgflow) e dblink (workers assíncronos).
 # A imagem oficial baseada em Debian já traz o repositório apt.postgresql.org (PGDG).
-FROM postgres:15-bookworm
+FROM postgres:19-bookworm
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends "postgresql-${PG_MAJOR}-cron" \
