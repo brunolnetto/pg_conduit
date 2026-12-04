@@ -5,9 +5,9 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 ## TL;DR
 
 - **Runs DAG orchestration inside PostgreSQL** (no external Python scheduler required).
-- **Supports dependencies, retries, scheduling, async workers, and catchup/backfill**.
+- **Supports dependencies, retries, scheduling, async workers, catchup/backfill and DAGs of DAGs**.
 - **Includes observability and SLA analytics** in `dag_medallion` and `dag_semantic`.
-- **Comes with demo domains** (`varejo`, `biblioteca`, `rede_social`) and validation scripts.
+- **Comes with three example domains** (`varejo`, `saude`, `social`), each with several DAGs and an orchestrator DAG.
 
 ---
 
@@ -69,26 +69,26 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 11_scheduler_runner.sql # pg_cron registration, dblink dispatch, proc_run_dag, clear run
 │   ├── 12_proactive_observability.sql  # Queue depth, throughput, alerts
 │   └── 13_public_api.sql       # pgflow schema: the public, documented API
-├── examples/                   # One DAG per course lesson — see examples/README.md
-│   ├── <example>/
-│   │   ├── setup.sql           # Raw data: the lesson's own schema + seed
-│   │   ├── procedures.sql      # Derived layers (one procedure per task)
-│   │   ├── dag.sql             # proc_deploy_dag + run/backfill
-│   │   ├── analise.sql         # The lesson's queries/assertions on derived data
-│   │   └── run_all.sql         # setup → procedures → dag → analise
-│   ├── varejo_dw/              # Lesson 08 (+ tour/ of engine features)
-│   ├── atividade_acumulada/    # Lesson 05
-│   ├── tabelas_ponte/          # Lesson 07
-│   └── grafo_social/           # Lesson 09
+├── examples/                   # Three domains, several DAGs each — see examples/README.md
+│   ├── <domain>/
+│   │   ├── setup.sql           # Raw data: the source system's schema + seed (the only input)
+│   │   ├── procedures*.sql     # Derived layers (one procedure per task)
+│   │   ├── dags.sql            # pgflow.deploy of the child DAGs, then the orchestrator
+│   │   ├── executar.sql        # Runs and backfill through the orchestrator
+│   │   ├── analise.sql         # Queries/assertions on the derived data
+│   │   └── run_all.sql         # setup → procedures → dags → executar → analise
+│   ├── varejo/                 # Retail DW (+ tour/ of engine features)
+│   ├── saude/                  # Multi-valued fact allocation (bridge vs arrays)
+│   ├── social/                 # Social network as a graph + recommendations
+│   └── run_all.sql             # All three domains
 ├── scripts/
-│   ├── setup_database.sql      # Resets schemas; loads every example's raw + procedures
-│   ├── setup_biblioteca.sql    # Lesson 03 schema (DDL only, no DAG)
+│   ├── setup_database.sql      # Resets the public schema; loads every domain's raw + procedures
 │   ├── expand_sql.sh           # Inlines \ir includes so SQL can be piped to psql
 │   └── validate_all.sh         # End-to-end validation (reset → engine ×2 → all examples → invariants → engine tests)
 ├── tests/
 │   ├── run.sh                  # Test runner: throwaway database, all test files, coverage gate
 │   ├── lib.sh, fixtures.sql    # Assertion helpers and fixture routines
-│   └── test_*.sh               # Tests per area (spec, execution, operations, API, versioning, telemetry)
+│   └── test_*.sh               # Tests per area (spec, execution, orchestration, operations, API, versioning, telemetry)
 ├── docker/initdb/              # First-boot init scripts for the container
 ├── Dockerfile                  # postgres:15 + pg_cron (preloaded) + dblink
 └── docker-compose.yaml
@@ -117,37 +117,36 @@ docker compose up -d --build
 ```
 
 From `docker-compose.yaml`:
-- Container: `curso_modelagem_postgres`
-- Database: `curso_modelagem`
-- User: `aluno`
-- Password: `modelagem_password`
+- Container: `pgflow_postgres`
+- Database: `pgflow`
+- User: `pgflow`
+- Password: `pgflow`
 
 The repository is mounted read-only at `/pgflow`. On the **first** start (empty volume)
 the container runs `scripts/setup_database.sql` (raw data + procedures of every
-example) and then `pgflow_engine.sql`.
+domain) and then `pgflow_engine.sql`.
 To re-run initialization from scratch: `docker compose down -v && docker compose up -d --build`.
 
 ### 2) Run the examples
 
-Each example turns a lesson of the data-modelling course into a DAG: the lesson's
-raw seed is the only input, and every intermediate layer is derived by DAG tasks.
+Each domain starts from the raw data of a source system and derives every other layer
+with several DAGs, coordinated by an orchestrator DAG whose tasks trigger the others
+(`pgflow.trigger_dag`).
 
-| Example | Lesson | DAG | Raw → derived |
-|---|---|---|---|
-| `varejo_dw` | 08 Fact & dimension in practice | `daily_varejo_dw` | OLTP sales/customers → SCD1/2/3, facts, cumulative arrays/bitmaps, gold OBT |
-| `atividade_acumulada` | 05 Fact vs cumulative tables | `atividade_acumulada_diaria` | Retail sales → activity fact → cumulative table → engagement buckets |
-| `tabelas_ponte` | 07 Bridge tables | `tabelas_ponte_diaria` | Fact + bridge → allocation via bridge ∥ via arrays → reconciliation |
-| `grafo_social` | 09 Graph modelling | `grafo_social` | Social OLTP → vertices (3 parallel) → edges (5 parallel) → validation |
+| Domain | DAGs | Raw → derived |
+|---|---|---|
+| `varejo` | `varejo_dimensoes`, `varejo_vendas`, `varejo_engajamento`; orchestrator `varejo_diario` | OLTP sales/customers → SCD1/2/3, point-in-time fact, cumulative arrays/bitmaps, gold OBT, engagement; cross-DAG reconciliation |
+| `saude` | `saude_alocacao_bridge`, `saude_alocacao_array`; orchestrator `saude_diario` | Fact + bridge → allocation via bridge ∥ via arrays → reconciliation |
+| `social` | `social_grafo`, `social_recomendacoes`; orchestrator `social_diario` | Social OLTP → graph (vertices, edges, validation) → influencers, recommendations, connection suggestions |
 
 ```bash
-docker exec -i curso_modelagem_postgres \
-  psql -U aluno -d curso_modelagem -v ON_ERROR_STOP=1 -f /pgflow/examples/varejo_dw/run_all.sql
+docker exec -i pgflow_postgres \
+  psql -U pgflow -d pgflow -v ON_ERROR_STOP=1 -f /pgflow/examples/run_all.sql
 ```
 
-`run_all.sql` rebuilds the example from its raw seed. `atividade_acumulada` reads the
-retail raw data, so run `varejo_dw/setup.sql` (or `scripts/setup_database.sql`) first.
-Each `dag.sql` starts with `proc_reset_dag`, so examples can be re-run independently
-without touching other DAGs. Details: [`examples/README.md`](examples/README.md).
+`run_all.sql` rebuilds each domain from its raw seed; `examples/<domain>/run_all.sql` runs
+one. Each `dags.sql` starts with `pgflow.reset_dag` for its own DAGs, so domains can be
+re-run independently without touching other DAGs. Details: [`examples/README.md`](examples/README.md).
 
 ### 3) Validate
 
@@ -160,12 +159,9 @@ without touching other DAGs. Details: [`examples/README.md`](examples/README.md)
 `pgflow_engine.sql` and `run_all.sql` use `\ir`, so they work from any directory:
 
 ```bash
-export PGHOST=localhost PGUSER=aluno PGDATABASE=curso_modelagem
+export PGHOST=localhost PGUSER=pgflow PGDATABASE=pgflow
 psql -v ON_ERROR_STOP=1 -f pgflow_engine.sql
-psql -v ON_ERROR_STOP=1 -f examples/varejo_dw/run_all.sql
-psql -v ON_ERROR_STOP=1 -f examples/atividade_acumulada/run_all.sql
-psql -v ON_ERROR_STOP=1 -f examples/tabelas_ponte/run_all.sql
-psql -v ON_ERROR_STOP=1 -f examples/grafo_social/run_all.sql
+psql -v ON_ERROR_STOP=1 -f examples/run_all.sql
 ```
 
 ---
@@ -178,11 +174,9 @@ psql -v ON_ERROR_STOP=1 -f examples/grafo_social/run_all.sql
 - `dag_semantic`
 
 ### Example schemas
-- `varejo` (retail raw + DW — lesson 08)
-- `atividade` (cumulative activity — lesson 05)
-- `ponte` (bridge tables — lesson 07)
-- `rede_social` (social raw + graph — lesson 09)
-- `biblioteca` (library DDL — lesson 03, no DAG)
+- `varejo` (retail raw + DW) and `engajamento` (customer activity), domain `varejo`
+- `saude` (consultations, diagnoses, bridge and allocations)
+- `social` (social OLTP, graph and recommendations)
 
 ---
 
@@ -200,11 +194,12 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Backfill a range (inclusive) | `CALL pgflow.catchup(dag_name, date_from, date_to, show_progress => false, version_id => NULL)` |
 | Remove one run to reprocess it | `CALL pgflow.clear_run(dag_name, run_date)` |
 | Remove all state of one DAG | `CALL pgflow.reset_dag(dag_name)` |
+| Run another DAG from a task (DAG of DAGs) | `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "child_dag"}, "$1"]` |
 
 | Query | Returns |
 |---|---|
 | `pgflow.dags` | one row per DAG: active version, schedule, task count, last run |
-| `pgflow.runs` | one row per run: status, version, duration, tasks by state, first error |
+| `pgflow.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id` |
 | `pgflow.versions` | version history with the published spec |
 | `pgflow.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest) |
 | `pgflow.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
@@ -256,6 +251,8 @@ anything, and reject with a message naming the task and the fix:
   argument and the full call are analysed with `PREPARE`, nothing is executed;
 - dependencies that are not tasks of the same spec, duplicate task names, task names
   owned by another DAG, cycles, disconnected graphs;
+- `pgflow.trigger_dag` tasks without a literal child DAG, with a child that does not
+  exist, triggering their own DAG or closing a cycle across DAGs;
 - invalid `chunk_config`, or `call_args` without the method's token;
 - an invalid `schedule` (checked even without pg_cron).
 
@@ -272,6 +269,31 @@ so they stay queryable. `raise_on_failure => false` only records the status.
 dates. Dates already `SUCCESS` are skipped, so re-running it retries only the failures.
 
 A failed task marks every downstream task `UPSTREAM_FAILED`; independent branches go on.
+
+### DAG of DAGs
+
+A task whose `call_fn` is `pgflow.trigger_dag` runs another DAG for the same date:
+
+```sql
+CALL pgflow.deploy('{
+  "name": "daily",
+  "schedule": "0 2 * * *",
+  "tasks": [
+    {"task_name": "daily_dimensions", "call_fn": "pgflow.trigger_dag",
+     "call_args": [{"literal": "dimensions"}, "$1"]},
+    {"task_name": "daily_sales", "call_fn": "pgflow.trigger_dag",
+     "call_args": [{"literal": "sales"}, "$1"], "dependencies": ["daily_dimensions"]}
+  ]
+}');
+```
+
+- The child DAG runs in its own session; the task waits for it and fails if it fails,
+  so failures propagate (and retries apply) like any other task.
+- A child run already `SUCCESS` for that date is reused; a `FAILED` one is redone.
+- The child run inherits the `run_type` (`BACKFILL` during a catchup) and records
+  `parent_run_id`. `clear_run` on the orchestrator also clears the child runs it triggered.
+- Deploy rejects a child that does not exist, a DAG triggering itself and cycles across DAGs.
+- Only the orchestrator needs a `schedule`.
 
 ### Operations
 
@@ -291,15 +313,15 @@ for the run date).
 ## Validation / Testing
 
 ```bash
-./scripts/validate_all.sh   # examples end to end + the engine test suite
+./scripts/validate_all.sh   # example domains end to end + the engine test suite
 tests/run.sh                # engine test suite only
 ```
 
 `validate_all.sh` resets the database, applies the engine twice (idempotency check), runs
-every example from its raw seed and asserts the expected run count per DAG, all
-runs/tasks `SUCCESS`, no orphan dblink workers, at most one active version per DAG and
-every derived layer populated. Each example's `analise.sql` also runs the lesson's own
-assertions. Finally it runs the engine test suite. Logs go to `validation_log.txt`.
+every domain from its raw seed and asserts the expected run count per DAG, that every
+child run was triggered by its domain's orchestrator, all runs/tasks `SUCCESS`, no orphan
+dblink workers, at most one active version per DAG and every derived layer populated.
+Each domain's `analise.sql` also runs its own assertions. Finally it runs the engine test suite. Logs go to `validation_log.txt`.
 
 `tests/run.sh` creates a throwaway database (`TEST_DB`, default `pgflow_test`), loads the
 engine and `tests/fixtures.sql`, runs every `tests/test_*.sh`, and enforces coverage:
@@ -319,7 +341,7 @@ and its coverage gate — on PostgreSQL 15 and 16 for every pull request.
 To target a server other than the compose container:
 
 ```bash
-PSQL="psql -h localhost -p 5432 -U aluno -d curso_modelagem" ./scripts/validate_all.sh
+PSQL="psql -h localhost -p 5432 -U pgflow -d pgflow" ./scripts/validate_all.sh
 ```
 
 ---
@@ -334,7 +356,7 @@ Workers connect back to the same database over the local Unix socket
 `dag_engine.worker_dsn` GUC, e.g.:
 
 ```sql
-ALTER DATABASE curso_modelagem SET dag_engine.worker_dsn = 'host=/var/run/postgresql port=5432 dbname=curso_modelagem user=aluno';
+ALTER DATABASE pgflow SET dag_engine.worker_dsn = 'host=/var/run/postgresql port=5432 dbname=pgflow user=pgflow';
 ```
 
 If no worker connection can be opened, tasks fall back to synchronous execution
@@ -344,7 +366,7 @@ A worker running longer than `dag_engine.worker_timeout` (default `30 minutes`) 
 cancelled: its task becomes `FAILED` and its dependents `UPSTREAM_FAILED`.
 
 ```sql
-ALTER DATABASE curso_modelagem SET dag_engine.worker_timeout = '2 hours';
+ALTER DATABASE pgflow SET dag_engine.worker_timeout = '2 hours';
 ```
 
 ---

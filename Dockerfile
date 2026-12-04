@@ -9,5 +9,5 @@ RUN apt-get update \
 # pg_cron precisa ser carregado no boot e saber em qual banco criar os jobs.
 CMD ["postgres", \
      "-c", "shared_preload_libraries=pg_cron", \
-     "-c", "cron.database_name=curso_modelagem", \
+     "-c", "cron.database_name=pgflow", \
      "-c", "max_worker_processes=16"]
