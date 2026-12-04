@@ -549,14 +549,17 @@ CREATE UNIQUE INDEX ON dag_medallion.mgold_anomaly_feed (run_id, task_name);
 -- Grain: 1 linha por source_task.
 -- Enriquece gold_blast_radius (topologia) com dados reais de vitimização.
 CREATE OR REPLACE VIEW dag_semantic.vw_blast_radius_historical AS
+-- Vítimas causadas PELA task fonte: fn_bgw_task grava "Propagado de: <fonte>" em todos
+-- os descendentes (diretos e indiretos) que viraram UPSTREAM_FAILED por sua falha.
 WITH historical_victims AS (
     SELECT
-        f.task_name,
-        COUNT(*) FILTER (WHERE f.is_upstream_victim = TRUE)            AS historical_victim_count,
-        MAX(f.run_date) FILTER (WHERE f.is_upstream_victim = TRUE)     AS latest_victim_date,
-        COUNT(*) FILTER (WHERE f.final_status = 'FAILED')              AS historical_failures
+        substring(f.error_text FROM '^Propagado de: (.+)$')            AS task_name,
+        COUNT(*)                                                       AS historical_victim_count,
+        MAX(f.run_date)                                                AS latest_victim_date
     FROM dag_medallion.fato_task_exec f
-    GROUP BY f.task_name
+    WHERE f.is_upstream_victim = TRUE
+      AND f.error_text LIKE 'Propagado de: %'
+    GROUP BY 1
 )
 SELECT
     gbr.source_task,

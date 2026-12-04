@@ -110,8 +110,9 @@ WITH per_run AS (
         ROUND(SUM(f.duration_ms) / 60000.0, 4)                               AS total_task_cpu_min,
         -- Wall time real da run (do primeiro start ao último end)
         ROUND(EXTRACT(EPOCH FROM (MAX(f.end_ts) - MIN(f.start_ts))) / 60.0, 4) AS wall_min
+    -- Sem filtro de timestamps: UPSTREAM_FAILED nunca começa, mas entra nas contagens.
+    -- Somas/MIN/MAX de tempo ignoram NULL.
     FROM dag_medallion.fato_task_exec f
-    WHERE f.start_ts IS NOT NULL AND f.end_ts IS NOT NULL
     GROUP BY f.run_date
 )
 SELECT

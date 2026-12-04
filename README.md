@@ -18,8 +18,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - [Prerequisites](#prerequisites)
 - [Quick Start](#quick-start)
 - [Core Schemas](#core-schemas)
-- [Deploy and Run a DAG](#deploy-and-run-a-dag)
-- [Operations and Monitoring](#operations-and-monitoring)
+- [Public API (`pgflow` schema)](#public-api-pgflow-schema)
 - [Validation / Testing](#validation--testing)
 - [Async Execution Notes](#async-execution-notes)
 - [Important Caveats](#important-caveats)
@@ -38,7 +37,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
    - dependency graph management (cycle prevention)
    - execution state transitions (`PENDING` → `RUNNING` → `SUCCESS` / `FAILED`)
    - scheduling and execution procedures
-   - async worker dispatch (`pg_background` preferred, `dblink` fallback)
+   - async worker dispatch over `dblink` (synchronous fallback)
 
 2. **`dag_medallion`**  
    Observability model:
@@ -68,7 +67,8 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 09_catchup.sql          # Backfill
 │   ├── 10_async_workers.sql    # Worker wrapper, chunking, proc_load_dag_spec
 │   ├── 11_scheduler_runner.sql # pg_cron registration, dblink dispatch, proc_run_dag, clear run
-│   └── 12_proactive_observability.sql  # Queue depth, throughput, alerts
+│   ├── 12_proactive_observability.sql  # Queue depth, throughput, alerts
+│   └── 13_public_api.sql       # pgflow schema: the public, documented API
 ├── examples/                   # One DAG per course lesson — see examples/README.md
 │   ├── <example>/
 │   │   ├── setup.sql           # Raw data: the lesson's own schema + seed
@@ -83,7 +83,12 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 ├── scripts/
 │   ├── setup_database.sql      # Resets schemas; loads every example's raw + procedures
 │   ├── setup_biblioteca.sql    # Lesson 03 schema (DDL only, no DAG)
-│   └── validate_all.sh         # End-to-end validation (reset → engine ×2 → all examples → invariants)
+│   ├── expand_sql.sh           # Inlines \ir includes so SQL can be piped to psql
+│   └── validate_all.sh         # End-to-end validation (reset → engine ×2 → all examples → invariants → engine tests)
+├── tests/
+│   ├── run.sh                  # Test runner: throwaway database, all test files, coverage gate
+│   ├── lib.sh, fixtures.sql    # Assertion helpers and fixture routines
+│   └── test_*.sh               # Tests per area (spec, execution, operations, API, versioning, telemetry)
 ├── docker/initdb/              # First-boot init scripts for the container
 ├── Dockerfile                  # postgres:15 + pg_cron (preloaded) + dblink
 └── docker-compose.yaml
@@ -97,7 +102,6 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - PostgreSQL 15+ with:
   - `dblink` (required: async task workers)
   - `pg_cron` (optional: automatic scheduling; without it, DAGs run only when called)
-  - `pg_background` (optional, preferred async worker path; not included in the image)
 
 > `pg_cron` must be present in `shared_preload_libraries`, and `cron.database_name`
 > must point to the pgflow database. The `Dockerfile` already configures both.
@@ -182,95 +186,135 @@ psql -v ON_ERROR_STOP=1 -f examples/grafo_social/run_all.sql
 
 ---
 
-## Deploy and Run a DAG
+## Public API (`pgflow` schema)
 
-### Declarative DAG deployment
+The `pgflow` schema is the stable, documented interface (`\df+ pgflow.*` shows each
+routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are internal; the
+`dag_engine.proc_*` procedures keep working for compatibility.
+
+| Action | Call |
+|---|---|
+| Validate and publish a manifest (automatic semver) | `CALL pgflow.deploy(spec jsonb, summary text DEFAULT NULL)` |
+| Dry-run validation, writes nothing | `SELECT pgflow.validate_spec(spec jsonb)` |
+| Run one date (default: yesterday) | `CALL pgflow.run(dag_name, run_date, show_progress => false, raise_on_failure => true)` |
+| Backfill a range (inclusive) | `CALL pgflow.catchup(dag_name, date_from, date_to, show_progress => false, version_id => NULL)` |
+| Remove one run to reprocess it | `CALL pgflow.clear_run(dag_name, run_date)` |
+| Remove all state of one DAG | `CALL pgflow.reset_dag(dag_name)` |
+
+| Query | Returns |
+|---|---|
+| `pgflow.dags` | one row per DAG: active version, schedule, task count, last run |
+| `pgflow.runs` | one row per run: status, version, duration, tasks by state, first error |
+| `pgflow.versions` | version history with the published spec |
+| `pgflow.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest) |
+| `pgflow.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
+| `pgflow.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
+
+### Manifest
 
 ```sql
-CALL dag_engine.proc_deploy_dag('{
-  "name": "daily_varejo_dw",
-  "description": "Carga D-1 completa das Fatos e Dimensões do Varejo",
+CALL pgflow.deploy('{
+  "name": "daily_sales",
+  "description": "D-1 sales load",
   "schedule": "0 2 * * *",
   "tasks": [
-    {
-      "task_name": "1_snapshot_clientes",
-      "call_fn": "varejo.proc_snapshot_clientes",
-      "call_args": ["$1"],
-      "medallion_layer": "BRONZE",
-      "dependencies": [],
-      "max_retries": 0
-    }
+    {"task_name": "sales_extract", "call_fn": "sales.extract"},
+    {"task_name": "sales_load",    "call_fn": "sales.load",
+     "call_args": ["$1", {"literal": "full"}],
+     "dependencies": ["sales_extract"], "max_retries": 2, "retry_delay_seconds": 10},
+    {"task_name": "sales_by_customer", "call_fn": "sales.aggregate",
+     "call_args": ["$1", "$chunk_filter"],
+     "dependencies": ["sales_load"],
+     "chunk_config": {"column": "customer_id", "method": "hash", "buckets": 4}}
   ]
-}'::JSONB, 'Initial deploy');
+}', 'initial deploy');
+
+CALL pgflow.run('daily_sales', '2024-05-04');
+CALL pgflow.catchup('daily_sales', '2024-05-01', '2024-05-31');
+SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 ```
 
-### Run a specific execution date
+| Key | Meaning |
+|---|---|
+| `name` *(required)*, `description`, `schedule` | `schedule`: 5-field cron, `@daily`-style macro or `N seconds` |
+| `allow_disconnected` | `true` accepts independent chains in one DAG (default: a single connected graph) |
+| `tasks[].task_name`, `tasks[].call_fn` *(required)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique across the engine: prefix it with the DAG name |
+| `tasks[].call_args` | default `["$1"]` (the run date). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
+| `tasks[].dependencies` | names of tasks of the same DAG |
+| `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
+| `tasks[].medallion_layer`, `layer` | free-text labels used by the telemetry and diagrams |
+| `tasks[].chunk_config` | `{"column", "buckets" (2–64, default 4), "method": "hash" \| "range"}`. `hash` passes `$chunk_filter` (a predicate); `range` (default) passes `$range_start`/`$range_end`, contiguous inclusive windows covering the whole day |
+
+### Validation happens at deploy time
+
+`pgflow.deploy` (and `pgflow.validate_spec`) check the whole manifest before writing
+anything, and reject with a message naming the task and the fix:
+
+- unknown keys (e.g. `depends_on`), wrong types, missing `name`/`task_name`/`call_fn`;
+- a `call_fn` that does not exist, or does not accept those arguments (the hint lists its signatures);
+- `call_args` that are not valid SQL or do not match the routine's parameter types — every
+  argument and the full call are analysed with `PREPARE`, nothing is executed;
+- dependencies that are not tasks of the same spec, duplicate task names, task names
+  owned by another DAG, cycles, disconnected graphs;
+- invalid `chunk_config`, or `call_args` without the method's token;
+- an invalid `schedule` (checked even without pg_cron).
+
+A redeploy that changes nothing (or only task order / explicit defaults) creates no version.
+
+### Failures are errors
+
+`pgflow.run` raises an `ERROR` (non-zero `psql` exit code) when the DAG does not exist,
+when a run for that date already exists (use `pgflow.clear_run`), and when the run ends
+`FAILED` or `DEADLOCK`. The run state and its telemetry are committed before the error,
+so they stay queryable. `raise_on_failure => false` only records the status.
+
+`pgflow.catchup` processes the whole range, then raises one `ERROR` listing the failed
+dates. Dates already `SUCCESS` are skipped, so re-running it retries only the failures.
+
+A failed task marks every downstream task `UPSTREAM_FAILED`; independent branches go on.
+
+### Operations
 
 ```sql
-CALL dag_engine.proc_run_dag('daily_varejo_dw', '2024-05-04');
+CALL pgflow.clear_run('daily_sales', '2024-05-04');   -- then run it again
+CALL pgflow.reset_dag('daily_sales');                  -- runs, versions, tasks, telemetry, cron job
+SELECT pgflow.mermaid('daily_sales');
+SELECT * FROM pgflow.run_status('daily_sales');
+SELECT * FROM dag_engine.v_task_percentiles ORDER BY p99_ms DESC;
 ```
 
-### Run catchup/backfill
-
-```sql
-CALL dag_engine.proc_catchup('daily_varejo_dw', '2024-05-06', '2024-07-04');
-```
-
----
-
-## Operations and Monitoring
-
-Useful operational calls/queries:
-
-### Clear a run
-
-```sql
-CALL dag_engine.proc_clear_run('daily_varejo_dw', '2024-05-04');
-```
-
-### Reset a whole DAG
-
-Removes runs, versions, tasks, medallion telemetry, alerts and the pg_cron job of one
-DAG; other DAGs and the business tables written by tasks are untouched.
-
-```sql
-CALL dag_engine.proc_reset_dag('daily_varejo_dw');
-```
-
-### Render DAG dependency graph (Mermaid)
-
-```sql
-SELECT dag_engine.fn_dag_to_mermaid('daily_varejo_dw');
-```
-
-### Engine percentile performance view
-
-```sql
-SELECT *
-FROM dag_engine.v_task_percentiles
-ORDER BY p99_ms DESC;
-```
-
-### Basic task metadata check
-
-```sql
-SELECT * FROM dag_engine.tasks;
-```
+`clear_run` does not undo what tasks wrote: tasks must be idempotent (e.g. delete-then-insert
+for the run date).
 
 ---
 
 ## Validation / Testing
 
-Primary validation path:
-
 ```bash
-./scripts/validate_all.sh
+./scripts/validate_all.sh   # examples end to end + the engine test suite
+tests/run.sh                # engine test suite only
 ```
 
-It resets the database, applies the engine twice (idempotency check), runs every example from its raw seed and asserts:
-expected run count per DAG, all runs/tasks `SUCCESS`, no orphan dblink workers, at most one
-active version per DAG, and every derived layer populated. Each example's `analise.sql` also
-runs the lesson's own assertions. Logs go to `validation_log.txt`.
+`validate_all.sh` resets the database, applies the engine twice (idempotency check), runs
+every example from its raw seed and asserts the expected run count per DAG, all
+runs/tasks `SUCCESS`, no orphan dblink workers, at most one active version per DAG and
+every derived layer populated. Each example's `analise.sql` also runs the lesson's own
+assertions. Finally it runs the engine test suite. Logs go to `validation_log.txt`.
+
+`tests/run.sh` creates a throwaway database (`TEST_DB`, default `pgflow_test`), loads the
+engine and `tests/fixtures.sql`, runs every `tests/test_*.sh`, and enforces coverage:
+
+- every routine in `pgflow`, `dag_engine`, `dag_medallion` and `dag_semantic` must run
+  successfully at least once (measured with `track_functions = all`; requires a superuser);
+- every view and materialized view must be checked by a test.
+
+```bash
+tests/run.sh tests/test_execution.sh   # one file, no coverage gate
+KEEP_DB=1 tests/run.sh                 # keep the test database for inspection
+```
+
+CI (`.github/workflows/tests.yml`) runs `validate_all.sh` — examples plus the engine suite
+and its coverage gate — on PostgreSQL 15 and 16 for every pull request.
 
 To target a server other than the compose container:
 
@@ -283,8 +327,7 @@ PSQL="psql -h localhost -p 5432 -U aluno -d curso_modelagem" ./scripts/validate_
 ## Async Execution Notes
 
 Execution model:
-- Prefer **`pg_background`** when available.
-- Fallback to **`dblink`** async execution when `pg_background` is unavailable.
+- Each task runs in its own session opened with **`dblink`** (`dblink_send_query`), so independent tasks run in parallel.
 
 Workers connect back to the same database over the local Unix socket
 (`unix_socket_directories` + `port` + current database/user). To override, set the
@@ -297,13 +340,21 @@ ALTER DATABASE curso_modelagem SET dag_engine.worker_dsn = 'host=/var/run/postgr
 If no worker connection can be opened, tasks fall back to synchronous execution
 (`task_instances.worker_conn = 'SYNC_FALLBACK'`).
 
+A worker running longer than `dag_engine.worker_timeout` (default `30 minutes`) is
+cancelled: its task becomes `FAILED` and its dependents `UPSTREAM_FAILED`.
+
+```sql
+ALTER DATABASE curso_modelagem SET dag_engine.worker_timeout = '2 hours';
+```
+
 ---
 
 ## Important Caveats
 
-- Some procedures use internal `COMMIT` for orchestration/worker control.
-  - Do **not** call these inside outer transaction blocks.
-- Cycle-prevention logic is enforced by trigger (`trg_check_cycles`) to block circular dependencies.
+- `pgflow.run` and `pgflow.catchup` `COMMIT` between steps, so they cannot run inside a
+  transaction block. Inside `BEGIN ... COMMIT` they fail fast with an explanatory error;
+  `psql -c "CALL a; CALL b"` is also one implicit transaction — use one `CALL` per command.
+- Cycle-prevention logic is enforced by trigger (`trg_prevent_cycles`) to block circular dependencies.
 - Scheduling behavior depends on correct `pg_cron` environment/configuration.
 
 ---

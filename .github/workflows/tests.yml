@@ -1,0 +1,39 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "16"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: aluno
+          POSTGRES_PASSWORD: modelagem_password
+          POSTGRES_DB: curso_modelagem
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U aluno -d curso_modelagem"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      PGPASSWORD: modelagem_password
+      PSQL: psql -h localhost -p 5432 -U aluno -d curso_modelagem
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      # Examples end to end, then the engine test suite with the coverage gate.
+      # Workers reach the server through its own Unix socket inside the container.
+      - name: Validate examples and run engine tests
+        run: ./scripts/validate_all.sh
+      - name: Show log on failure
+        if: failure()
+        run: tail -n 200 validation_log.txt

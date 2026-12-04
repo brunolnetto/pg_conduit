@@ -6,6 +6,7 @@
 #   2. Aplica pgflow_engine.sql (duas vezes: valida idempotência)
 #   3. Executa cada exemplo a partir do raw (examples/*/run_all.sql)
 #   4. Checa invariantes (runs, tasks, workers, versões, camadas derivadas)
+#   5. Suíte de testes do motor com cobertura (tests/run.sh, banco próprio)
 #
 # Por padrão fala com o container do docker-compose. Para outro servidor:
 #   PSQL="psql -h localhost -p 5432 -U aluno -d curso_modelagem" ./scripts/validate_all.sh
@@ -22,20 +23,8 @@ CONTAINER_NAME="${CONTAINER_NAME:-curso_modelagem_postgres}"
 PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U aluno -d curso_modelagem}"
 LOG_FILE="${LOG_FILE:-$PROJECT_ROOT/validation_log.txt}"
 
-# Expande \ir/\i recursivamente (caminhos relativos ao arquivo que inclui).
-# Assim o SQL pode ser enviado via stdin para psql local ou dentro do container.
-expand_sql() {
-    local file=$1 dir line target
-    dir="$(cd "$(dirname "$file")" && pwd)"
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        line=${line%$'\r'}
-        if [[ "$line" =~ ^\\ir[[:space:]]+(.+)$ ]]; then
-            expand_sql "$dir/${BASH_REMATCH[1]}"
-        else
-            printf '%s\n' "$line"
-        fi
-    done < "$file"
-}
+# shellcheck source=expand_sql.sh
+source "$SCRIPT_DIR/expand_sql.sh"
 
 run_sql() {
     # Lê SQL do stdin; aborta no primeiro erro
@@ -56,13 +45,15 @@ step() {
 
 reset_database() {
     {
-        echo "DROP SCHEMA IF EXISTS dag_semantic, dag_medallion, dag_engine CASCADE;"
+        echo "DROP SCHEMA IF EXISTS pgflow, dag_semantic, dag_medallion, dag_engine CASCADE;"
         expand_sql "$SCRIPT_DIR/setup_database.sql"
     } | run_sql
 }
 
 load_engine()  { expand_sql "$PROJECT_ROOT/pgflow_engine.sql" | run_sql; }
 run_example()  { expand_sql "$EXAMPLES_DIR/$1/run_all.sql" | run_sql; }
+
+run_engine_tests() { PSQL="$PSQL" "$PROJECT_ROOT/tests/run.sh" >> "$LOG_FILE" 2>&1; }
 
 check_invariants() {
     run_sql <<'SQL'
@@ -138,6 +129,7 @@ for ex in "${EXAMPLES[@]}"; do
     step "Exemplo $ex (raw → DAG → análise)" run_example "$ex"
 done
 step "Invariantes"                            check_invariants
+step "Testes do motor + cobertura"           run_engine_tests
 
 grep -E "NOTICE:  dag=" "$LOG_FILE" | sed 's/.*NOTICE:  /  📊 /'
 echo ""

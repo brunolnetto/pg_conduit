@@ -24,3 +24,4 @@
 \ir engine/10_async_workers.sql
 \ir engine/11_scheduler_runner.sql
 \ir engine/12_proactive_observability.sql
+\ir engine/13_public_api.sql

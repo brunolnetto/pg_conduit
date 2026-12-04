@@ -8,26 +8,17 @@
 -- ==============================================================================
 -- 9. BACKLOG: ASYNC EXECUTION (Non-Blocking dblink Dispatch + Chunking Temporal)
 -- ==============================================================================
--- Elimina poll-blocking de conexão sem infraestrutura externa.
---   Estratégia 1: fire-and-forget via pg_background_launch — workers nativos do
---                 processo principal, sem TCP, autenticação ou handshake.
---   Estratégia 4: chunking temporal automático — tasks com chunk_config no spec
---                 são expandidas em sub-tasks paralelas por janela de tempo.
+-- Execução paralela sem infraestrutura externa:
+--   - dispatch fire-and-forget via dblink_send_query (proc_dispatch_task); cada task
+--     roda numa sessão própria e fn_bgw_task grava o resultado. Sem conexão dblink
+--     disponível, a task roda de forma síncrona (worker_conn = 'SYNC_FALLBACK');
+--   - chunking: tasks com chunk_config são expandidas em sub-tasks paralelas.
 -- ==============================================================================
-
--- Habilita pg_background (requer max_worker_processes ≥ número de tasks paralelas)
--- Fallback: compatibilidade mantida com dblink (extensao já carregada na abertura)
-DO $$
-BEGIN
-    CREATE EXTENSION IF NOT EXISTS pg_background;
-EXCEPTION WHEN OTHERS THEN
-    RAISE NOTICE '⚠️  pg_background não disponível (%). Fallback dblink inativo — use engine síncrona.', SQLERRM;
-END $$;
 
 -- 9.1 Colunas de rastreio assíncrono em task_instances
 ALTER TABLE dag_engine.task_instances
     ADD COLUMN IF NOT EXISTS worker_conn TEXT,          -- nome da conexão dblink ativa (legado)
-    ADD COLUMN IF NOT EXISTS bgw_pid     INT,           -- PID do background worker (pg_background)
+    ADD COLUMN IF NOT EXISTS bgw_pid     INT,           -- legado (não usado pelo dispatch via dblink)
     ADD COLUMN IF NOT EXISTS is_chunk    BOOLEAN DEFAULT FALSE,  -- é sub-task de chunking?
     ADD COLUMN IF NOT EXISTS chunk_index INT,           -- índice do bucket (0-based)
     ADD COLUMN IF NOT EXISTS parent_task VARCHAR(100);  -- task original que gerou este chunk
@@ -52,7 +43,7 @@ CREATE TABLE IF NOT EXISTS dag_engine.async_workers (
     launched_at TIMESTAMP DEFAULT clock_timestamp()
 );
 
--- 9.4 fn_bgw_task: wrapper executado no background worker (pg_background)
+-- 9.4 fn_bgw_task: wrapper executado na sessão do worker (dblink) ou inline (fallback síncrono)
 -- Executa o SQL, persiste SUCCESS/PENDING(retry)/FAILED e cascade UPSTREAM_FAILED.
 CREATE OR REPLACE FUNCTION dag_engine.fn_bgw_task(
     p_run_id    INT,
@@ -73,9 +64,8 @@ BEGIN
         duration_ms = EXTRACT(EPOCH FROM (clock_timestamp() - start_ts)) * 1000,
         bgw_pid     = NULL
     WHERE run_id = p_run_id AND task_name = p_task_name;
-
-    DELETE FROM dag_engine.async_workers
-    WHERE conn_name = p_run_id::TEXT || '_' || replace(p_task_name, '.', '_');
+    -- async_workers pertence ao coordenador (proc_run_dag): ele drena o resultado,
+    -- desconecta e só então remove a linha. O worker não a apaga.
 
 EXCEPTION WHEN OTHERS THEN
     v_err := SQLERRM;
@@ -119,24 +109,11 @@ EXCEPTION WHEN OTHERS THEN
           AND task_name IN (SELECT task_name FROM fail_cascade)
           AND status = 'PENDING';
     END IF;
-
-    DELETE FROM dag_engine.async_workers
-    WHERE conn_name = p_run_id::TEXT || '_' || replace(p_task_name, '.', '_');
 END;
 $$;
 
--- 9.4b fn_exec_task: wrapper legado compatível com dblink (mantém retrocompatibilidade)
--- Retorna NULL (sucesso) ou SQLERRM (falha) como TEXT
-DROP FUNCTION IF EXISTS dag_engine.fn_exec_task(TEXT, BOOLEAN);
-CREATE OR REPLACE FUNCTION dag_engine.fn_exec_task(p_sql TEXT)
-RETURNS TEXT LANGUAGE plpgsql AS $$
-BEGIN
-    EXECUTE p_sql;
-    RETURN NULL;
-EXCEPTION WHEN OTHERS THEN
-    RETURN SQLERRM;
-END;
-$$;
+-- fn_exec_task (wrapper legado) foi removida: não era usada pelo motor.
+DROP FUNCTION IF EXISTS dag_engine.fn_exec_task(TEXT);
 
 -- 9.5 fn_build_chunk_ranges: divide um dia em N buckets de tempo uniformes (method=range)
 -- Retorna ranges [range_start, range_end] prontos para injeção na procedure_call
@@ -153,17 +130,15 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_build_chunk_ranges(
 ) LANGUAGE plpgsql AS $$
 DECLARE
     v_min  TIMESTAMP := p_date::TIMESTAMP;
-    v_max  TIMESTAMP := p_date::TIMESTAMP + INTERVAL '1 day' - INTERVAL '1 second';
-    v_step INTERVAL  := (v_max - v_min) / p_buckets;
+    v_step INTERVAL  := INTERVAL '1 day' / p_buckets;
     i      INT;
 BEGIN
+    -- Mesmas janelas de fn_build_call_sql: contíguas, inclusivas, resolução de 1µs
     FOR i IN 0..(p_buckets - 1) LOOP
         chunk_index := i;
         range_start := (v_min + (v_step * i))::TEXT;
-        range_end   := CASE
-            WHEN i = p_buckets - 1 THEN v_max::TEXT
-            ELSE (v_min + (v_step * (i + 1)) - INTERVAL '1 second')::TEXT
-        END;
+        range_end   := (CASE WHEN i = p_buckets - 1 THEN v_min + INTERVAL '1 day'
+                             ELSE v_min + (v_step * (i + 1)) END - INTERVAL '1 microsecond')::TEXT;
         RETURN NEXT;
     END LOOP;
 END;
@@ -172,7 +147,7 @@ $$;
 -- 9.6 fn_expand_chunk_tasks: expande uma task com chunk_config em N sub-tasks paralelas
 -- Suporta dois métodos:
 --   method=range (padrão): divide por intervalo de tempo; injeta $range_start/$range_end nos call_args.
---   method=hash:  bucketing por hashtext(col::text) % buckets; injeta $chunk_filter nos call_args.
+--   method=hash:  bucketing por (hashtext(col::text) & 2147483647) % buckets; injeta $chunk_filter nos call_args.
 --     Cada chunk processa exatamente 1/N dos registros por construção — variância de volume zero.
 CREATE OR REPLACE FUNCTION dag_engine.fn_expand_chunk_tasks(
     p_task_name    VARCHAR(100),
@@ -198,7 +173,7 @@ BEGIN
     END IF;
 
     IF v_method = 'hash' THEN
-        -- Hash modular: WHERE hashtext(col::text) % buckets = i
+        -- Hash modular: WHERE (hashtext(col::text) & 2147483647) % buckets = i
         -- Garante distribuição uniforme independente dos dados (sem skew de range).
         -- Injeta o predicado como token $chunk_filter nos call_args da task.
         FOR i IN 0..(v_buckets - 1) LOOP
@@ -206,7 +181,7 @@ BEGIN
             procedure_call := NULL;   -- não usado; call_args via fn_build_call_sql
             dependencies   := p_dependencies;
             -- Armazena o índice do bucket; fn_build_call_sql substituirá $chunk_filter
-            -- com o predicado concreto: hashtext(col::text) % N = i
+            -- com o predicado concreto: (hashtext(col::text) & 2147483647) % N = i
             RETURN NEXT;
         END LOOP;
     ELSE
@@ -243,8 +218,8 @@ BEGIN
         RAISE EXCEPTION 'DAG Spec Error: spec vazio. Operação abortada.';
     END IF;
 
-    -- ── GUARDA L0: Grafo único ─────────────────────────────────────────────
-    PERFORM dag_engine.fn_validate_single_graph(p_spec);
+    -- ── GUARDA L0: spec válido (dependências, chunking, nomes, grafo único) ──
+    PERFORM dag_engine.fn_validate_spec(p_spec);
 
     DELETE FROM dag_engine.tasks
     WHERE dag_name = v_dag_name
@@ -255,28 +230,7 @@ BEGIN
     -- PASSO 1: Insere todas as tarefas sem dependências (Forward References safe)
     FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks)
     LOOP
-        IF v_task->>'task_name' IS NULL OR v_task->>'call_fn' IS NULL THEN
-            RAISE EXCEPTION 'DAG Spec Error: "task_name" e "call_fn" são obrigatórios. Payload: %', v_task;
-        END IF;
-
-        -- ── GUARDA C0: call_fn deve existir no catálogo pg_proc ──────────────────
-        -- Resolve por (schema, name, nargs) para suportar sobrecargas.
-        -- Aceita pronargs >= n_args (parâmetros extras podem ter DEFAULT),
-        -- desde que os obrigatórios (pronargs - pronargdefaults) <= n_args.
-        IF NOT EXISTS (
-            SELECT 1 FROM pg_catalog.pg_proc
-            WHERE proname = split_part(v_task->>'call_fn', '.', 2)
-              AND pronamespace = (SELECT oid FROM pg_namespace
-                                  WHERE nspname = split_part(v_task->>'call_fn', '.', 1))
-              AND pronargs >= jsonb_array_length(
-                    COALESCE(v_task->'call_args', '["$1"]'::JSONB))
-              AND (pronargs - pronargdefaults) <= jsonb_array_length(
-                    COALESCE(v_task->'call_args', '["$1"]'::JSONB))
-        ) THEN
-            RAISE EXCEPTION 'DAG Spec Error: call_fn "%" com % args não existe no catálogo pg_proc.',
-                v_task->>'call_fn',
-                jsonb_array_length(COALESCE(v_task->'call_args', '["$1"]'::JSONB));
-        END IF;
+        -- task_name, call_fn (existência e aridade) e call_args já validados por fn_validate_spec
 
         INSERT INTO dag_engine.tasks (
             task_name, dag_name,

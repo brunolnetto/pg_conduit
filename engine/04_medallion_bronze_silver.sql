@@ -322,26 +322,20 @@ CREATE TABLE IF NOT EXISTS dag_medallion.dim_dependency_edge (
     PRIMARY KEY  (parent_task, child_task, version_id)
 );
 
+-- Arestas de cada DAG com sua própria versão ativa (antes: só o DAG deployado por último)
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_populate_dim_dependency_edge()
 LANGUAGE plpgsql AS $$
-DECLARE
-    v_version_id INT;
-    v_dag_name   VARCHAR(100);
 BEGIN
-    SELECT version_id, dag_name INTO v_version_id, v_dag_name
-    FROM dag_engine.dag_versions WHERE is_active = TRUE
-    ORDER BY version_id DESC LIMIT 1;
-    IF v_version_id IS NULL THEN RETURN; END IF;
-
     INSERT INTO dag_medallion.dim_dependency_edge (parent_task, child_task, dag_name, version_id)
     SELECT
-        dep         AS parent_task,
-        t.task_name AS child_task,
-        v_dag_name,
-        v_version_id
-    FROM dag_engine.tasks t
+        dep          AS parent_task,
+        t.task_name  AS child_task,
+        v.dag_name,
+        v.version_id
+    FROM dag_engine.dag_versions v
+    JOIN dag_engine.tasks t ON t.dag_name = v.dag_name
     CROSS JOIN LATERAL UNNEST(t.dependencies) AS dep
-    WHERE t.dag_name = v_dag_name
+    WHERE v.is_active
       AND array_length(t.dependencies, 1) > 0
     ON CONFLICT (parent_task, child_task, version_id) DO NOTHING;
 END;

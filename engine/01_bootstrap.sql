@@ -100,8 +100,11 @@ DECLARE
     v_kind        CHAR;
     v_args        TEXT;
     v_chunk_filter TEXT := '';
+    v_range_start  TEXT := '';
+    v_range_end    TEXT := '';
     v_column       TEXT;
     v_buckets      INT;
+    v_step         INTERVAL;
 BEGIN
     SELECT prokind INTO v_kind
     FROM pg_catalog.pg_proc
@@ -125,15 +128,29 @@ BEGIN
     THEN
         v_column  := p_chunk_config->>'column';
         v_buckets := (p_chunk_config->>'buckets')::INT;
-        v_chunk_filter := format('hashtext(%I::text) %% %s = %s', v_column, v_buckets, p_chunk_index);
+        -- hashtext() tem sinal: sem a máscara, restos negativos não caem em nenhum bucket
+        v_chunk_filter := format('(hashtext(%I::text) & 2147483647) %% %s = %s', v_column, v_buckets, p_chunk_index);
+    END IF;
+
+    -- Janela de tempo do chunk se method=range (padrão): divide o dia em N faixas
+    -- [range_start, range_end] contíguas e inclusivas — cada uma termina 1 microssegundo
+    -- antes da seguinte, então "ts BETWEEN $range_start AND $range_end" cobre o dia
+    -- inteiro sem lacunas nem sobreposição.
+    IF p_chunk_index IS NOT NULL
+       AND p_chunk_config IS NOT NULL
+       AND COALESCE(p_chunk_config->>'method', 'range') = 'range'
+    THEN
+        v_buckets     := COALESCE((p_chunk_config->>'buckets')::INT, 4);
+        v_step        := INTERVAL '1 day' / v_buckets;
+        v_range_start := (p_date::TIMESTAMP + v_step * p_chunk_index)::TEXT;
+        v_range_end   := (CASE WHEN p_chunk_index = v_buckets - 1 THEN p_date::TIMESTAMP + INTERVAL '1 day'
+                               ELSE p_date::TIMESTAMP + v_step * (p_chunk_index + 1)
+                          END - INTERVAL '1 microsecond')::TEXT;
     END IF;
 
     v_args := COALESCE(
         (SELECT string_agg(
-            REPLACE(
-                REPLACE(arg #>> '{}', '$1', quote_literal(p_date)),
-                '$chunk_filter', quote_literal(v_chunk_filter)
-            ),
+            dag_engine.fn_render_call_arg(arg, p_date, v_chunk_filter, v_range_start, v_range_end),
             ', '
             ORDER BY ordinality
         )

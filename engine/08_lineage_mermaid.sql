@@ -11,25 +11,17 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_extract_tables_from_proc(
     p_proc_name TEXT
 ) RETURNS TABLE (table_schema TEXT, table_name TEXT)
 LANGUAGE plpgsql AS $$
-DECLARE
-    v_body TEXT;
 BEGIN
-    SELECT pg_get_functiondef(oid) INTO v_body
-    FROM pg_proc WHERE oid = p_proc_name::regproc;
-
-    IF v_body IS NULL THEN
+    IF to_regproc(p_proc_name) IS NULL THEN
         RAISE WARNING 'Procedure % não encontrada no catálogo.', p_proc_name;
         RETURN;
     END IF;
 
+    -- Tabelas existentes lidas ou escritas pela rotina (mesma análise de fn_table_lineage)
     RETURN QUERY
-    SELECT DISTINCT
-        CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 1) ELSE 'public' END AS table_schema,
-        CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 2) ELSE m[1]     END AS table_name
-    FROM regexp_matches(v_body,
-        '\b([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)\s+(?:WHERE|SET|FROM|INTO|JOIN)',
-        'gi') AS m
-    WHERE m[1] NOT LIKE 'pg_%' AND m[1] NOT IN ('public', 'information_schema');
+    SELECT DISTINCT tl.table_schema, tl.table_name
+    FROM dag_engine.fn_table_lineage(p_proc_name) tl
+    ORDER BY 1, 2;
 END;
 $$;
 
@@ -42,13 +34,9 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_body TEXT;
 BEGIN
-    BEGIN
-        SELECT pg_get_functiondef(oid) INTO v_body
-        FROM pg_proc WHERE oid = p_proc_name::regproc;
-    EXCEPTION WHEN OTHERS THEN
-        RAISE NOTICE 'fn_table_lineage: não foi possível resolver "%".', p_proc_name;
-        RETURN;
-    END;
+    -- to_regproc: NULL para rotina inexistente ou nome ambíguo (sobrecarga)
+    SELECT pg_get_functiondef(oid) INTO v_body
+    FROM pg_proc WHERE oid = to_regproc(p_proc_name);
 
     IF v_body IS NULL THEN
         RAISE NOTICE 'fn_table_lineage: "%" não encontrada no catálogo.', p_proc_name;
@@ -125,6 +113,9 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_resolve_task_layer(
         WHEN 'Bronze' IN (
             SELECT r.layer FROM dag_engine.table_layer_registry r
             JOIN writes w USING (table_schema, table_name)) THEN 'Bronze'
+        WHEN 'Semantic' IN (
+            SELECT r.layer FROM dag_engine.table_layer_registry r
+            JOIN writes w USING (table_schema, table_name)) THEN 'Semantic'
         ELSE NULL
     END;
 $$;
@@ -313,9 +304,10 @@ BEGIN
         FROM dag_engine.vw_topological_sort v
         WHERE v.dag_name = p_dag_name;
     ELSE
-        INSERT INTO _dag_mermaid_topo (task_name, layer, sem_layer, proc_call, deps)
+        INSERT INTO _dag_mermaid_topo (task_name, layer, sem_layer, call_fn, proc_call, deps)
         WITH RECURSIVE spec_tasks AS (
             SELECT elem->>'task_name'      AS task_name,
+                   elem->>'call_fn'        AS call_fn,
                    elem->>'procedure_call' AS proc_call,
                    elem->>'medallion_layer' AS medallion_layer,
                    ARRAY(SELECT jsonb_array_elements_text(elem->'dependencies')) AS deps
@@ -324,18 +316,18 @@ BEGIN
             WHERE version_id = p_version_id
         ),
         topo AS (
-            SELECT task_name, medallion_layer, proc_call, deps, 0 AS lvl
+            SELECT task_name, medallion_layer, call_fn, proc_call, deps, 0 AS lvl
             FROM spec_tasks
             WHERE array_length(deps, 1) IS NULL OR array_length(deps, 1) = 0
             UNION ALL
-            SELECT t.task_name, t.medallion_layer, t.proc_call, t.deps, ts.lvl + 1
+            SELECT t.task_name, t.medallion_layer, t.call_fn, t.proc_call, t.deps, ts.lvl + 1
             FROM spec_tasks t
             JOIN topo ts ON ts.task_name = ANY(t.deps)
             WHERE ts.lvl < 100
         )
-        SELECT task_name, MAX(lvl) AS layer, COALESCE(medallion_layer, 'ORCHESTRATION'), proc_call, deps
+        SELECT task_name, MAX(lvl) AS layer, COALESCE(medallion_layer, 'ORCHESTRATION'), call_fn, proc_call, deps
         FROM topo
-        GROUP BY task_name, medallion_layer, proc_call, deps;
+        GROUP BY task_name, medallion_layer, call_fn, proc_call, deps;
     END IF;
 
     SELECT MAX(layer) INTO v_max_layer FROM _dag_mermaid_topo;
@@ -372,21 +364,30 @@ BEGIN
                replace(tl.table_schema || '_' || tl.table_name, '.', '_'),
                t.sem_layer
         FROM _dag_mermaid_topo t
-        CROSS JOIN LATERAL dag_engine.fn_table_lineage(
-            regexp_replace(t.proc_call, '^\s*(?:CALL|call)\s+([^\s(]+)\s*\(.*$', '\1', 'i')
-        ) tl
-        WHERE t.proc_call ~* '^\s*CALL\s+';
+        CROSS JOIN LATERAL dag_engine.fn_table_lineage(COALESCE(
+            t.call_fn,
+            regexp_replace(t.proc_call, '^\s*(?:CALL|SELECT)\s+([^\s(]+)\s*\(.*$', '\1', 'i'))
+        ) tl;
 
-        FOR v_layer_rec IN SELECT DISTINCT sem_layer FROM _dag_mermaid_lineage WHERE sem_layer IS NOT NULL ORDER BY sem_layer LOOP
+        -- Cada tabela é declarada uma única vez: na camada da task que a escreve
+        -- (ou, se só é lida, na primeira camada que a lê)
+        DROP TABLE IF EXISTS _dag_mermaid_tbl;
+        CREATE TEMP TABLE _dag_mermaid_tbl ON COMMIT DROP AS
+        SELECT DISTINCT ON (tbl_nid) tbl_nid, tbl_fqn, sem_layer
+        FROM _dag_mermaid_lineage
+        WHERE sem_layer IS NOT NULL
+        ORDER BY tbl_nid, (direction = 'WRITE') DESC, sem_layer;
+
+        FOR v_layer_rec IN SELECT DISTINCT sem_layer FROM _dag_mermaid_tbl ORDER BY sem_layer LOOP
             v_lines := array_append(v_lines, '');
             v_lines := array_append(v_lines, '    subgraph ART_' || v_layer_rec.sem_layer || '["🥈 ' || v_layer_rec.sem_layer || '"]');
-            FOR v_tbl_rec IN SELECT tbl_nid, tbl_fqn FROM _dag_mermaid_lineage WHERE sem_layer = v_layer_rec.sem_layer LOOP
+            FOR v_tbl_rec IN SELECT tbl_nid, tbl_fqn FROM _dag_mermaid_tbl WHERE sem_layer = v_layer_rec.sem_layer ORDER BY tbl_nid LOOP
                 v_lines := array_append(v_lines, '        ' || v_tbl_rec.tbl_nid || '[["' || v_tbl_rec.tbl_fqn || '"]]');
             END LOOP;
             v_lines := array_append(v_lines, '    end');
         END LOOP;
-        
-        FOR v_rec IN SELECT task_name, tbl_nid, direction FROM _dag_mermaid_lineage LOOP
+
+        FOR v_rec IN SELECT DISTINCT task_name, tbl_nid, direction FROM _dag_mermaid_lineage ORDER BY 1, 2, 3 LOOP
             v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
             IF v_rec.direction = 'WRITE' THEN
                 v_lines := array_append(v_lines, '    ' || v_node_id || ' -.-> ' || v_rec.tbl_nid);
@@ -398,26 +399,30 @@ BEGIN
 
     IF p_show_lineage AND NOT p_show_tables THEN
 
+        -- Papel de cada tabela: escrita por alguma task → destino; só lida → fonte.
+        -- Assim cada tabela vira um único nó.
+        DROP TABLE IF EXISTS _dag_mermaid_role;
+        CREATE TEMP TABLE _dag_mermaid_role ON COMMIT DROP AS
+        SELECT tl.table_schema,
+               tl.table_schema || '.' || tl.table_name                     AS fqn,
+               replace(tl.table_schema || '_' || tl.table_name, '.', '_')  AS nid,
+               CASE WHEN bool_or(tl.direction = 'WRITE') THEN 'TGT' ELSE 'SRC' END AS role
+        FROM _dag_mermaid_topo tp
+        CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
+        GROUP BY tl.table_schema, tl.table_name;
+
         -- Subgraphs de fontes agrupadas por schema
         FOR v_layer_rec IN
-            SELECT DISTINCT tl.table_schema,
-                   'SRC_' || upper(tl.table_schema) AS sg_id
-            FROM _dag_mermaid_topo tp
-            CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
-            WHERE tl.direction = 'READ'
-            ORDER BY tl.table_schema
+            SELECT DISTINCT table_schema, 'SRC_' || upper(table_schema) AS sg_id
+            FROM _dag_mermaid_role WHERE role = 'SRC'
+            ORDER BY table_schema
         LOOP
             v_lines := array_append(v_lines,
                 '    subgraph ' || v_layer_rec.sg_id ||
-                '["\U0001f4e5 ' || v_layer_rec.table_schema || '"]');
+                '["📥 ' || v_layer_rec.table_schema || '"]');
             FOR v_tbl_rec IN
-                SELECT DISTINCT
-                    tl.table_schema || '.' || tl.table_name AS fqn,
-                    replace(tl.table_schema || '_' || tl.table_name, '.', '_') AS nid
-                FROM _dag_mermaid_topo tp
-                CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
-                WHERE tl.direction = 'READ'
-                  AND tl.table_schema = v_layer_rec.table_schema
+                SELECT fqn, nid FROM _dag_mermaid_role
+                WHERE role = 'SRC' AND table_schema = v_layer_rec.table_schema
                 ORDER BY fqn
             LOOP
                 v_lines := array_append(v_lines,
@@ -429,24 +434,16 @@ BEGIN
 
         -- Subgraphs de destinos agrupados por schema
         FOR v_layer_rec IN
-            SELECT DISTINCT tl.table_schema,
-                   'TGT_' || upper(tl.table_schema) AS sg_id
-            FROM _dag_mermaid_topo tp
-            CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
-            WHERE tl.direction = 'WRITE'
-            ORDER BY tl.table_schema
+            SELECT DISTINCT table_schema, 'TGT_' || upper(table_schema) AS sg_id
+            FROM _dag_mermaid_role WHERE role = 'TGT'
+            ORDER BY table_schema
         LOOP
             v_lines := array_append(v_lines,
                 '    subgraph ' || v_layer_rec.sg_id ||
-                '["\U0001f4e4 ' || v_layer_rec.table_schema || '"]');
+                '["📤 ' || v_layer_rec.table_schema || '"]');
             FOR v_tbl_rec IN
-                SELECT DISTINCT
-                    tl.table_schema || '.' || tl.table_name AS fqn,
-                    replace(tl.table_schema || '_' || tl.table_name, '.', '_') AS nid
-                FROM _dag_mermaid_topo tp
-                CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
-                WHERE tl.direction = 'WRITE'
-                  AND tl.table_schema = v_layer_rec.table_schema
+                SELECT fqn, nid FROM _dag_mermaid_role
+                WHERE role = 'TGT' AND table_schema = v_layer_rec.table_schema
                 ORDER BY fqn
             LOOP
                 v_lines := array_append(v_lines,
@@ -481,6 +478,10 @@ BEGIN
             '    classDef src_tbl fill:#f8f9fa,stroke:#6c757d,color:#555,stroke-dasharray:4');
         v_lines := array_append(v_lines,
             '    classDef tgt_tbl fill:#e8f5e9,stroke:#4caf50,color:#1b5e20,stroke-width:2px');
+        SELECT string_agg(nid, ',' ORDER BY nid) INTO v_class_list FROM _dag_mermaid_role WHERE role = 'SRC';
+        IF v_class_list IS NOT NULL THEN v_lines := array_append(v_lines, '    class ' || v_class_list || ' src_tbl'); END IF;
+        SELECT string_agg(nid, ',' ORDER BY nid) INTO v_class_list FROM _dag_mermaid_role WHERE role = 'TGT';
+        IF v_class_list IS NOT NULL THEN v_lines := array_append(v_lines, '    class ' || v_class_list || ' tgt_tbl'); END IF;
 
     END IF;
 
