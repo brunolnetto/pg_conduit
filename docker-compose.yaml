@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: pgflow
       POSTGRES_DB: pgflow
     ports:
-      - "5432:5432"
+      - "${PGFLOW_PORT:-5432}:5432"
     volumes:
       - pgflow_data:/var/lib/postgresql/data
       # Repositório inteiro (engine/, examples/, scripts/) disponível em /pgflow

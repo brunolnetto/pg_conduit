@@ -121,6 +121,8 @@ From `docker-compose.yaml`:
 - Database: `pgflow`
 - User: `pgflow`
 - Password: `pgflow`
+- Host port: `5432` (set `PGFLOW_PORT` to use another one, e.g. `PGFLOW_PORT=55432 docker compose up -d --build`
+  when a local PostgreSQL already listens on 5432)
 
 The repository is mounted read-only at `/pgflow`. On the **first** start (empty volume)
 the container runs `scripts/setup_database.sql` (raw data + procedures of every
@@ -132,7 +134,8 @@ To re-run initialization from scratch: `docker compose down -v && docker compose
 
 Older checkouts created the container `curso_modelagem_postgres` (database
 `curso_modelagem`, user `aluno`) on the volume `<project>_postgres_data`. The volume is
-now `pgflow_data`, so a plain `docker compose up -d --build` replaces the container and
+now `<project>_pgflow_data` (`<project>` is the compose project name, by default the
+checkout directory), so a plain `docker compose up -d --build` replaces the container and
 initializes a **fresh** database; `validate_all.sh` explains what to do if it still finds
 the old names.
 

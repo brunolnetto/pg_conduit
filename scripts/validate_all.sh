@@ -63,11 +63,11 @@ check_connection() {
     echo "$out" | head -3 | sed 's/^/     │ /'
     if grep -qE 'role "pgflow" does not exist|database "pgflow" does not exist' <<<"$out"; then
         echo "     → O volume foi criado com os nomes antigos (usuário aluno, banco curso_modelagem)."
-        echo "       Recrie o ambiente: docker compose down && docker compose up -d --build"
+        echo "       Recrie o ambiente: docker compose up -d --build (veja "Upgrading" no README)"
     elif grep -q 'No such container' <<<"$out" \
          && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx curso_modelagem_postgres; then
         echo "     → Container antigo (curso_modelagem_postgres) encontrado; o atual é pgflow_postgres."
-        echo "       Recrie o ambiente: docker compose down && docker compose up -d --build"
+        echo "       Recrie o ambiente: docker compose up -d --build (veja "Upgrading" no README)"
     elif grep -qiE 'docker API|docker daemon|response from daemon|Cannot connect' <<<"$out"; then
         echo "     → O Docker não está rodando. Inicie-o ou aponte PSQL para outro servidor."
     else
