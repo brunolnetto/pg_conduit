@@ -1,76 +1,85 @@
-# Exemplos: aulas de modelagem de dados orquestradas pelo pgflow
+# Exemplos: três domínios orquestrados pelo pgflow
 
-Cada exemplo reproduz a lógica de uma aula do curso de modelagem de dados como um DAG.
+Cada domínio parte de um *raw* (o sistema de origem) e deriva tudo o mais com vários
+DAGs, coordenados por um orquestrador: um **DAG de DAGs** cujas tasks disparam os
+outros DAGs com `pgflow.trigger_dag`.
 
-**Regra:** o único dado de entrada é o *raw* da aula (schema + seed em `setup.sql`).
-Toda camada intermediária é **derivada** por tasks do DAG — nenhum dado é inventado
-no meio do caminho.
+**Regra:** o único dado de entrada é o raw (`setup.sql`). Toda camada intermediária é
+**derivada** por tasks — nenhum dado é inventado no meio do caminho.
 
-## Estrutura de cada exemplo
+## Estrutura de cada domínio
 
 | Arquivo | Papel |
 |---|---|
-| `setup.sql` | Raw: schema e seed da aula (recria o schema do exemplo) |
-| `procedures.sql` | Tabelas derivadas + uma procedure idempotente por task |
-| `dag.sql` | `proc_reset_dag` → `proc_deploy_dag` (spec JSONB) → execução/backfill |
-| `analise.sql` | Consultas e assertions da aula sobre os dados derivados |
-| `run_all.sql` | `setup` → `procedures` → `dag` → `analise` |
+| `setup.sql` | Raw: schema e seed (recria o schema do domínio) |
+| `procedures*.sql` | Tabelas derivadas + uma procedure idempotente por task |
+| `dags.sql` | Deploy dos DAGs: primeiro os filhos, depois o orquestrador |
+| `executar.sql` | Runs e backfill, sempre pelo orquestrador |
+| `analise.sql` | Consultas e assertions sobre os dados derivados |
+| `run_all.sql` | Tudo acima, na ordem |
 
 Pré-requisito comum: o motor (`pgflow_engine.sql`). Execute fora de transação:
 
 ```bash
-psql -v ON_ERROR_STOP=1 -f examples/<exemplo>/run_all.sql
+psql -v ON_ERROR_STOP=1 -f examples/run_all.sql            # os três domínios
+psql -v ON_ERROR_STOP=1 -f examples/<domínio>/run_all.sql   # um domínio
 ```
 
-## Mapa aula → exemplo
+## DAG de DAGs
 
-### `varejo_dw` — Aula 08 (Fato e Dimensão na Prática)
+Uma task do orquestrador dispara outro DAG na mesma data:
 
-- **Raw:** `origem_cliente`, `origem_produto`, `origem_venda` (seed do curso).
-- **DAG `daily_varejo_dw`:** snapshot de clientes, SCD1/SCD2/SCD3, fato de vendas
-  point-in-time, atividade acumulada (array + bitmap 32d), vendas mensais em array
-  posicional, gold diária (OBT).
-- **Execução:** 2024-05-04, mudança no OLTP (SCD), 2024-05-05, backfill até 2024-07-04.
-- Substitui o orquestrador manual da aula (`proc_executar_pipeline_diario` +
-  `proc_run_fast_forward`) e sua telemetria manual.
-- `tour/` mostra recursos do motor sobre esse DAG: observabilidade, versionamento,
+```json
+{"task_name": "disparar_vendas", "call_fn": "pgflow.trigger_dag",
+ "call_args": [{"literal": "varejo_vendas"}, "$1"], "dependencies": ["disparar_dimensoes"]}
+```
+
+- O DAG filho roda numa sessão própria; a task espera o fim e **falha se ele falhar**
+  (a falha propaga no orquestrador como em qualquer task, com retries se configurados).
+- Run filha já em `SUCCESS` no dia é reaproveitada; `FAILED` é refeita.
+- A run filha herda o `run_type` (`BACKFILL` num catchup) e guarda `parent_run_id`
+  (coluna de `pgflow.runs`). `pgflow.clear_run` no orquestrador limpa também as runs filhas.
+- O deploy recusa filho inexistente, autodisparo e ciclos entre DAGs.
+- Só o orquestrador precisa de `schedule`: os filhos rodam quando ele os dispara.
+
+## Domínios
+
+### `varejo` — data warehouse de um varejo
+
+- **Raw:** `origem_cliente`, `origem_produto`, `origem_venda`.
+- **`varejo_dimensoes`:** snapshot diário de clientes, SCD1, SCD2 (gap-and-island a partir
+  dos snapshots) e SCD3 de produtos. Duas componentes independentes
+  (`"allow_disconnected": true`).
+- **`varejo_vendas`:** fato de vendas com SK resolvida *point-in-time* na SCD2, atividade
+  acumulada (array + bitmap de 32 dias), vendas mensais em array posicional e uma OBT diária.
+- **`varejo_engajamento`:** fato de atividade (cliente × dia com compra) e tabela cumulativa
+  *Yesterday + Today*, com a distribuição de engajamento por segmento.
+- **`varejo_diario` (orquestrador):** `disparar_dimensoes → disparar_vendas`, em paralelo
+  com `disparar_engajamento`, e `reconciliar_clientes_ativos`, que exige que a fato de
+  vendas e a fato de atividade enxerguem os mesmos clientes no dia.
+- **Execução:** 2024-05-04, mudança no OLTP (SCD), 2024-05-05 e backfill até 2024-07-04.
+- `tour/` mostra recursos do motor sobre esses DAGs: observabilidade, versionamento,
   execução assíncrona, alertas, chunking e camada semântica.
 
-### `atividade_acumulada` — Aula 05 (Fatos vs. Tabelas Cumulativas)
+### `saude` — alocação de uma fato multi-valorada
 
-- **Raw:** o do varejo (`origem_cliente`, `origem_venda`). A aula usa `usuarios_dim` e
-  `usuarios_atividade_fato`, que nenhum setup do curso cria; aqui elas são **derivadas**:
-  usuário = cliente, atividade = dia com compra.
-- **DAG `atividade_acumulada_diaria`:**
-  `derivar_atividade_fato → acumular_atividade_usuario` (padrão *Yesterday + Today*) e
-  `derivar_usuarios_dim`, ambos alimentando `engajamento_por_segmento` (query V3 da aula
-  materializada).
-- **Execução:** backfill do primeiro ao último dia de vendas. O "PASSO 1" da aula (carga
-  histórica separada) é desnecessário: backfill = fast-forward da mesma procedure.
-- `analise.sql` prova que a acumulada (O(1)) bate com o scan da fato (O(N)) para todos
-  os usuários.
+- **Raw:** `dim_diagnostico`, `bridge_grupo_diagnostico` (com pesos) e `fato_consulta`:
+  uma consulta envolve vários diagnósticos.
+- **`saude_alocacao_bridge`:** valida que os pesos de cada grupo somam 1 e aloca o valor
+  das consultas via bridge (Kimball).
+- **`saude_alocacao_array`:** desnormaliza diagnósticos e pesos em arrays na própria fato
+  e aloca com `UNNEST`, sem JOIN.
+- **`saude_diario` (orquestrador):** as duas alocações em paralelo e
+  `reconciliar_alocacao`, que exige resultados iguais e sem inflar o valor da fato.
 
-### `tabelas_ponte` — Aula 07 (Bridge Tables vs. Array Metrics)
+### `social` — rede social de leitores como grafo
 
-- **Raw:** `dim_diagnostico`, `bridge_grupo_diagnostico` (com pesos) e `fato_consulta`.
-- **DAG `tabelas_ponte_diaria`:** duas modelagens em paralelo — alocação via bridge
-  (Kimball) e via arrays (`fato_consulta_bigdata`, derivada da fato + bridge, com
-  `UNNEST`) — e uma task de qualidade que exige resultados iguais e sem inflar o total.
-- O "Modelo 2" da aula (conta × titulares) não tem dados no curso e não entra aqui.
-
-### `grafo_social` — Aula 09 (Modelagem de Grafos)
-
-- **Raw:** OLTP da rede social de leitores (pessoas, livros, gêneros, conexões,
-  leituras, preferências).
-- **DAG `grafo_social`:** wave 0 com 3 tipos de vértice em paralelo; wave 1 com 5 tipos
-  de aresta em paralelo (cada uma depende só dos vértices que liga; `RECOMENDOU` é
-  derivada de notas ≥ 4); wave 2 valida o grafo contra contagens derivadas do raw.
-- `analise.sql` traz os traversals Q1–Q6 e as assertions da aula. A assertion original
-  esperava 71 arestas; o seed do curso gera 68 (11 `livro_genero`, 13 `pessoa_preferencia`),
-  e o valor foi corrigido.
-
-## Aulas sem exemplo
-
-As aulas 01–04 e 06 são conceituais ou só de DDL (ERD, star × snowflake, taxonomia de
-dimensões), sem dados para orquestrar. O schema da Aula 03 continua em
-`scripts/setup_biblioteca.sql`.
+- **Raw:** OLTP de pessoas, livros, gêneros, conexões, leituras e preferências.
+- **`social_grafo`:** 3 tipos de vértice em paralelo, 5 tipos de aresta em paralelo (cada
+  uma depende só dos vértices que liga; `RECOMENDOU` é derivada de notas ≥ 4) e a
+  validação do grafo contra contagens derivadas do raw.
+- **`social_recomendacoes`:** lê o grafo e materializa influenciadores, livros
+  recomendados por quem cada leitor segue (sem os já lidos) e sugestões de conexão por
+  gênero em comum, com uma task final de invariantes.
+- **`social_diario` (orquestrador):** `disparar_grafo → disparar_recomendacoes`.
+- `analise.sql` traz os traversals Q1–Q6 e confere as tabelas materializadas contra eles.

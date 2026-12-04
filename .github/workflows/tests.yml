@@ -16,16 +16,16 @@ jobs:
       postgres:
         image: postgres:${{ matrix.postgres }}
         env:
-          POSTGRES_USER: aluno
-          POSTGRES_PASSWORD: modelagem_password
-          POSTGRES_DB: curso_modelagem
+          POSTGRES_USER: pgflow
+          POSTGRES_PASSWORD: pgflow
+          POSTGRES_DB: pgflow
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U aluno -d curso_modelagem"
+          --health-cmd "pg_isready -U pgflow -d pgflow"
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      PGPASSWORD: modelagem_password
-      PSQL: psql -h localhost -p 5432 -U aluno -d curso_modelagem
+      PGPASSWORD: pgflow
+      PSQL: psql -h localhost -p 5432 -U pgflow -d pgflow
     steps:
       - uses: actions/checkout@v4
       - name: Install psql client
@@ -36,4 +36,6 @@ jobs:
         run: ./scripts/validate_all.sh
       - name: Show log on failure
         if: failure()
-        run: tail -n 200 validation_log.txt
+        run: |
+          grep -B1 -A8 "❌" validation_log.txt | head -n 200
+          tail -n 60 validation_log.txt

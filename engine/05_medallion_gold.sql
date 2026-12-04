@@ -62,7 +62,9 @@ CREATE OR REPLACE VIEW dag_medallion.gold_sla_breach AS
 WITH sla_calc AS (
     SELECT
         task_name,
-        ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)::NUMERIC, 2) AS sla_p95_ms
+        -- Sem arredondar: o alvo arredondado para baixo faria a duração logo abaixo
+        -- do p95 contar como breach. O arredondamento é só na saída (sla_target_ms).
+        PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)::NUMERIC AS sla_p95_ms
     FROM dag_medallion.fato_task_exec
     WHERE final_status = 'SUCCESS'
     GROUP BY task_name
@@ -81,7 +83,7 @@ SELECT
     f.run_date,
     f.task_name,
     f.duration_ms           AS actual_ms,
-    sf.sla_limit_ms         AS sla_target_ms,
+    CASE WHEN sf.is_manual THEN sf.sla_limit_ms ELSE ROUND(sf.sla_limit_ms, 2) END AS sla_target_ms,
     sf.is_manual            AS is_manual_sla,
     ROUND(f.duration_ms - sf.sla_limit_ms, 2)              AS breach_ms,
     ROUND((f.duration_ms / NULLIF(sf.sla_limit_ms, 0) - 1) * 100, 2) AS breach_pct,
@@ -495,6 +497,9 @@ DECLARE
     v_end        DATE := (DATE_TRUNC('month', p_date) + INTERVAL '1 month')::DATE;
     v_part_name  TEXT := 'fato_task_exec_' || TO_CHAR(p_date, 'YYYY_MM');
 BEGIN
+    -- Runs que terminam juntas (DAGs concorrentes, pgflow.trigger_dag) criariam a mesma
+    -- partição ao mesmo tempo ("already exists"): serializa a verificação + criação.
+    PERFORM pg_advisory_xact_lock(hashtext('dag_medallion.proc_ensure_partition'));
     IF NOT EXISTS (
         SELECT 1 FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -517,8 +522,9 @@ CREATE OR REPLACE PROCEDURE dag_medallion.proc_run_medallion(p_run_id INT)
 LANGUAGE plpgsql AS $$
 DECLARE
     v_run_date DATE;
+    v_run_type TEXT;
 BEGIN
-    SELECT run_date INTO v_run_date FROM dag_engine.dag_runs WHERE run_id = p_run_id;
+    SELECT run_date, run_type INTO v_run_date, v_run_type FROM dag_engine.dag_runs WHERE run_id = p_run_id;
 
     -- Melhoria 4: garante partição do mês antes de qualquer escrita
     CALL dag_medallion.proc_ensure_partition(v_run_date);
@@ -528,9 +534,26 @@ BEGIN
     CALL dag_medallion.proc_upsert_health_cumulative(p_run_id);  -- NOVO (DATINT)
     CALL dag_medallion.proc_upsert_health_array(p_run_id);       -- NOVO (DATINT)
     CALL dag_medallion.proc_upsert_dim_run(p_run_id);             -- dim_run Silver
-    CALL dag_medallion.proc_populate_dim_dependency_edge();       -- dim_dependency_edge Silver
-    CALL dag_medallion.proc_refresh_gold_views();                -- Melhoria 6: refresh mat views
-    CALL dag_semantic.proc_refresh_dashboard_config();           -- Semantic: atualiza config do dashboard
+
+    -- Backfill: as partes globais (arestas, views gold sobre todo o histórico, dashboard)
+    -- são refeitas uma vez no fim do catchup (proc_refresh_global_telemetry), não a cada
+    -- dia; o relatório de plantão não se aplica a dias históricos.
+    IF v_run_type = 'BACKFILL' THEN
+        RETURN;
+    END IF;
+    CALL dag_medallion.proc_refresh_global_telemetry();
     CALL dag_semantic.proc_emit_reports(p_run_id);               -- Semantic: emite relatório oncall
+END;
+$$;
+
+-- Partes da telemetria que não dependem de uma run: arestas de dependência, views gold
+-- materializadas e datas do dashboard. Chamada por proc_run_medallion (runs não-BACKFILL)
+-- e uma vez no fim de proc_catchup.
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_refresh_global_telemetry()
+LANGUAGE plpgsql AS $$
+BEGIN
+    CALL dag_medallion.proc_populate_dim_dependency_edge();       -- dim_dependency_edge Silver
+    CALL dag_medallion.proc_refresh_gold_views();                -- refresh das mat views gold
+    CALL dag_semantic.proc_refresh_dashboard_config();           -- datas do dashboard
 END;
 $$;

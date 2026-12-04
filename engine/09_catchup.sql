@@ -72,6 +72,11 @@ BEGIN
         COMMIT;
     END LOOP;
 
+    -- Runs BACKFILL não refazem a telemetria global a cada dia: uma vez, aqui, cobre
+    -- também as runs filhas disparadas via pgflow.trigger_dag (que herdam BACKFILL).
+    CALL dag_medallion.proc_refresh_global_telemetry();
+    COMMIT;
+
     IF p_version IS NOT NULL THEN
         SELECT spec INTO v_spec FROM dag_engine.dag_versions
         WHERE dag_name = p_dag_name AND is_active = TRUE;

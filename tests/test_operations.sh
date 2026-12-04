@@ -59,6 +59,14 @@ deploy "$(spec op_cu '[{"task_name":"op_cu_a","call_fn":"t.fail_on","call_args":
 expect_ok "catchup sem falhas" "CALL pgflow.catchup('op_cu', '2024-06-01', '2024-06-02')"
 expect_value "uma run BACKFILL por dia" "BACKFILL,BACKFILL" \
     "SELECT string_agg(run_type, ',' ORDER BY run_date) FROM pgflow.runs WHERE dag_name = 'op_cu'"
+expect_value "runs BACKFILL não refazem a telemetria global; o catchup a refaz uma vez no fim" "0|0|0|true" \
+    "SELECT (SELECT COUNT(*) FROM ((SELECT * FROM dag_medallion.mgold_pipeline_health EXCEPT SELECT * FROM dag_medallion.gold_pipeline_health)
+                                   UNION ALL (SELECT * FROM dag_medallion.gold_pipeline_health EXCEPT SELECT * FROM dag_medallion.mgold_pipeline_health)) d) || '|' ||
+            (SELECT COUNT(*) FROM ((SELECT run_id, task_name FROM dag_medallion.mgold_anomaly_feed EXCEPT SELECT run_id, task_name FROM dag_semantic.vw_anomaly_feed)
+                                   UNION ALL (SELECT run_id, task_name FROM dag_semantic.vw_anomaly_feed EXCEPT SELECT run_id, task_name FROM dag_medallion.mgold_anomaly_feed)) d) || '|' ||
+            (SELECT COUNT(*) FROM pgflow.runs r WHERE r.dag_name = 'op_cu'
+               AND NOT EXISTS (SELECT 1 FROM dag_medallion.mgold_pipeline_health h WHERE h.task_name = 'op_cu_a')) || '|' ||
+            ((SELECT value FROM dag_semantic.dashboard_config WHERE key = 'latest_run_date') = (SELECT MAX(run_date)::TEXT FROM dag_engine.dag_runs))"
 ids_before=$(value "SELECT string_agg(run_id::text, ',' ORDER BY run_date) FROM pgflow.runs WHERE dag_name = 'op_cu'")
 expect_error "catchup com um dia falhando lista o dia e processa o resto" '1 dia\(s\) com falha: 2024-06-03 \(FAILED\)' \
     "CALL pgflow.catchup('op_cu', '2024-06-01', '2024-06-05')"

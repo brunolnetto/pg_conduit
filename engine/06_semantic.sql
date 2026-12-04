@@ -712,13 +712,15 @@ CREATE TABLE IF NOT EXISTS dag_semantic.dashboard_config (
 INSERT INTO dag_semantic.dashboard_config (key, value) VALUES
     ('latest_run_date',  (SELECT MAX(run_date)::TEXT FROM dag_engine.dag_runs)),
     ('oldest_run_date',  (SELECT MIN(run_date)::TEXT FROM dag_engine.dag_runs)),
-    ('default_dag_name', 'daily_varejo_dw'),
+    ('default_dag_name', NULL),
     ('sla_min_runs',     '10'),
     ('health_threshold', '70'),
     ('calibration_runs', '10')
+-- Reaplicar o motor só recalcula as datas: parâmetros ajustados pelo usuário ficam.
 ON CONFLICT (key) DO UPDATE SET
     value      = EXCLUDED.value,
-    updated_at = clock_timestamp();
+    updated_at = clock_timestamp()
+WHERE dag_semantic.dashboard_config.key IN ('latest_run_date', 'oldest_run_date');
 
 CREATE OR REPLACE PROCEDURE dag_semantic.proc_refresh_dashboard_config()
 LANGUAGE plpgsql AS $$

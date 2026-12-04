@@ -46,6 +46,18 @@ BEGIN
 END;
 $$;
 
+-- fn_worker_dsn: DSN das sessões de worker (dispatch de tasks e pgflow.trigger_dag).
+-- Configurável: ALTER DATABASE ... SET dag_engine.worker_dsn = 'host=... dbname=... user=...';
+-- Sem configuração, usa o socket Unix local (caminho explícito: a libpq no processo
+-- servidor não usa o default de socket).
+CREATE OR REPLACE FUNCTION dag_engine.fn_worker_dsn()
+RETURNS TEXT LANGUAGE sql STABLE AS $$
+    SELECT COALESCE(NULLIF(current_setting('dag_engine.worker_dsn', true), ''),
+                    format('host=%s port=%s dbname=%s user=%s',
+                           split_part(current_setting('unix_socket_directories'), ',', 1),
+                           current_setting('port'), current_database(), current_user));
+$$;
+
 -- 9.9 proc_dispatch_task: fire-and-forget via dblink quando disponível, fallback síncrono caso contrário.
 -- Tenta abrir conexão dblink real (DSN configurável via dag_engine.worker_dsn).
 -- Se o DSN não é acessível, executa inline e registra worker_conn='SYNC_FALLBACK' para auditoria.
@@ -69,14 +81,7 @@ BEGIN
     -- DSN configurável: SET dag_engine.worker_dsn = 'host=... dbname=... user=...';
     -- Se não configurado, constrói DSN via socket Unix local (caminho explícito
     -- necessário pois libpq no processo servidor não usa o default de socket).
-    v_dsn := current_setting('dag_engine.worker_dsn', true);
-    IF v_dsn IS NULL OR v_dsn = '' THEN
-        v_dsn := format('host=%s port=%s dbname=%s user=%s',
-            split_part(current_setting('unix_socket_directories'), ',', 1),
-            current_setting('port'),
-            current_database(),
-            current_user);
-    END IF;
+    v_dsn := dag_engine.fn_worker_dsn();
 
     -- Tenta abrir conexão dblink real.
     -- COMMIT não pode estar dentro de um bloco EXCEPTION (viola "invalid transaction
@@ -243,6 +248,9 @@ DECLARE
     v_pending_count INT;
     v_dispatched    INT;
     v_collected     INT;
+    -- Polling adaptativo: 5 ms logo após uma mudança, dobrando até 50 ms enquanto
+    -- nada termina (waves de tasks curtas não esperam 50 ms cada).
+    v_sleep         NUMERIC := 0.005;
     v_status        TEXT;
     v_error         TEXT;
 BEGIN
@@ -304,7 +312,7 @@ BEGIN
                 END IF;
             END IF;
         END LOOP;
-        IF v_collected > 0 THEN COMMIT; END IF;
+        IF v_collected > 0 THEN COMMIT; v_sleep := 0.005; END IF;
 
         -- FASE 2: Há workers ainda em voo mas nenhum terminou — cancela os que
         -- excederam dag_engine.worker_timeout e aguarda 50ms
@@ -312,7 +320,8 @@ BEGIN
             SELECT 1 FROM dag_engine.async_workers WHERE run_id = v_run_id
         ) THEN
             CALL dag_engine.proc_collect_workers(v_run_id, p_verbose);
-            PERFORM pg_sleep(0.05);
+            PERFORM pg_sleep(v_sleep);
+            v_sleep := LEAST(v_sleep * 2, 0.05);
             CONTINUE;
         END IF;
 
@@ -357,13 +366,15 @@ BEGIN
 
         IF v_dispatched > 0 THEN
             COMMIT;
+            v_sleep := 0.005;
             CONTINUE;
         END IF;
 
         -- FASE 4: Nada coletado, nada despachado — avalia estado final
         IF EXISTS (SELECT 1 FROM dag_engine.async_workers WHERE run_id = v_run_id) THEN
             -- Workers ainda em voo (busy); aguarda próxima iteração
-            PERFORM pg_sleep(0.05);
+            PERFORM pg_sleep(v_sleep);
+            v_sleep := LEAST(v_sleep * 2, 0.05);
             CONTINUE;
         END IF;
 
@@ -446,7 +457,9 @@ DROP PROCEDURE IF EXISTS dag_engine.proc_clear_run(DATE);
 DROP PROCEDURE IF EXISTS dag_engine.proc_clear_run(DATE, BOOLEAN);
 CREATE OR REPLACE PROCEDURE dag_engine.proc_clear_run(p_dag_name TEXT, p_date DATE, p_verbose BOOLEAN DEFAULT TRUE)
 LANGUAGE plpgsql AS $$
-DECLARE v_run_id INT;
+DECLARE
+    v_run_id INT;
+    v_child  RECORD;
 BEGIN
     SELECT run_id INTO v_run_id FROM dag_engine.dag_runs
     WHERE dag_name = p_dag_name AND run_date = p_date;
@@ -457,6 +470,11 @@ BEGIN
     IF EXISTS (SELECT 1 FROM dag_engine.dag_runs WHERE run_id = v_run_id AND status = 'RUNNING') THEN
         RAISE EXCEPTION '🚫 Run de % está RUNNING. Interrompa o worker antes de limpar.', p_date;
     END IF;
+
+    -- DAG de DAGs: limpar a run de um orquestrador limpa também as runs que ele disparou
+    FOR v_child IN SELECT dag_name, run_date FROM dag_engine.dag_runs WHERE parent_run_id = v_run_id LOOP
+        CALL dag_engine.proc_clear_run(v_child.dag_name, v_child.run_date, p_verbose);
+    END LOOP;
 
     -- Fecha conexões dblink órfãs antes de deletar metadados
     CALL dag_engine.proc_cleanup_orphan_workers(v_run_id);

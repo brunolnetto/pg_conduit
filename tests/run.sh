@@ -9,7 +9,7 @@
 #      e toda view precisa ser verificada por algum teste (exceções justificadas em
 #      tests/coverage_exclusions.txt)
 #
-#   PSQL="psql -h localhost -U aluno -d curso_modelagem" tests/run.sh
+#   PSQL="psql -h localhost -U pgflow -d pgflow" tests/run.sh
 #   tests/run.sh tests/test_execution.sh        # um arquivo (sem gate de cobertura)
 #   KEEP_DB=1 tests/run.sh                      # mantém o banco para inspeção
 #
@@ -22,8 +22,8 @@ PROJECT_ROOT="$(dirname "$TESTS_DIR")"
 # shellcheck source=../scripts/expand_sql.sh
 source "$PROJECT_ROOT/scripts/expand_sql.sh"
 
-CONTAINER_NAME="${CONTAINER_NAME:-curso_modelagem_postgres}"
-BASE_PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U aluno -d curso_modelagem}"
+CONTAINER_NAME="${CONTAINER_NAME:-pgflow_postgres}"
+BASE_PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U pgflow -d pgflow}"
 TEST_DB="${TEST_DB:-pgflow_test}"
 ENGINE_SCHEMAS="'pgflow','dag_engine','dag_medallion','dag_semantic'"
 
@@ -47,7 +47,7 @@ if ! expand_sql "$PROJECT_ROOT/pgflow_engine.sql" | tdb >/dev/null 2>"$TESTS_DIR
     echo "❌ falha ao carregar o motor:"; grep -E "ERROR|LINE" "$TESTS_DIR/.engine_load.log" | head; exit 1
 fi
 rm -f "$TESTS_DIR/.engine_load.log"
-tdb -f "$TESTS_DIR/fixtures.sql" >/dev/null 2>&1 || { echo "❌ falha ao carregar fixtures"; exit 1; }
+tdb < "$TESTS_DIR/fixtures.sql" >/dev/null 2>&1 || { echo "❌ falha ao carregar fixtures"; exit 1; }
 
 if [[ $# -gt 0 ]]; then FILES=("$@"); FULL_RUN=0
 else mapfile -t FILES < <(ls "$TESTS_DIR"/test_*.sh | sort); FULL_RUN=1; fi

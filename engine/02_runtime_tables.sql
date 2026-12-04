@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS dag_engine.dag_runs (
 );
 -- Migração: garante dag_name e atualiza constraint UNIQUE em tabelas pré-existentes
 ALTER TABLE dag_engine.dag_runs ADD COLUMN IF NOT EXISTS dag_name VARCHAR(100);
+-- DAG de DAGs: run do orquestrador que disparou esta run (pgflow.trigger_dag)
+ALTER TABLE dag_engine.dag_runs ADD COLUMN IF NOT EXISTS parent_run_id INT;
 DO $$ BEGIN
     ALTER TABLE dag_engine.dag_runs DROP CONSTRAINT IF EXISTS dag_runs_run_date_key;
 EXCEPTION WHEN OTHERS THEN NULL; END $$;
