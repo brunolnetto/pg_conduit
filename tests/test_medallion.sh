@@ -543,16 +543,16 @@ expect_true "mgold_version_regression = gold_version_regression (md_slow)" \
 expect_value "mgold_cross_run_correlation = gold_cross_run_correlation" "t" \
     "SELECT (SELECT COUNT(*) FROM dag_medallion.mgold_cross_run_correlation) = (SELECT COUNT(*) FROM dag_medallion.gold_cross_run_correlation)
         AND (SELECT shared_runs FROM dag_medallion.mgold_cross_run_correlation WHERE task_a = 'md_extract' AND task_b = 'md_slow') = 30"
-# Anomalia = run SUCCESS com z-score > 1 dentro da task (recalculado de task_instances).
-# Sem ruído de máquina, são exatamente as 5 runs da v2 de md_slow (z ≈ +2.2).
-expect_value "mgold_anomaly_feed: runs do md_fan com z > 1 (recalculado), com versão e flag" "0|true" \
-    "WITH s AS (SELECT ti.run_id, ti.task_name, (ti.duration_ms - AVG(ti.duration_ms) OVER w) / NULLIF(STDDEV(ti.duration_ms) OVER w, 0) z
-                FROM dag_engine.task_instances ti WHERE ti.status = 'SUCCESS' WINDOW w AS (PARTITION BY ti.task_name)),
-          e AS (SELECT run_id, task_name FROM s WHERE ROUND(z, 2) > 1 AND run_id IN $FAN_RUNS),
+# Anomalia = run SUCCESS com z-score > 1 dentro da task (v_task_health). Durações de tasks
+# rápidas têm ruído de máquina, então não se recalcula o z aqui: a materialized view, após
+# o refresh, tem de ser idêntica à view de origem, e as runs lentas de md_slow aparecem.
+sql "CALL dag_medallion.proc_refresh_gold_views()" >/dev/null
+expect_value "mgold_anomaly_feed = vw_anomaly_feed (runs do md_fan), com versão e flag coerentes" "0|true" \
+    "WITH e AS (SELECT run_id, task_name FROM dag_semantic.vw_anomaly_feed WHERE run_id IN $FAN_RUNS),
           a AS (SELECT run_id, task_name FROM dag_medallion.mgold_anomaly_feed WHERE run_id IN $FAN_RUNS)
      SELECT (SELECT COUNT(*) FROM ((SELECT * FROM e EXCEPT SELECT * FROM a) UNION ALL (SELECT * FROM a EXCEPT SELECT * FROM e)) d)
             || '|' || (SELECT bool_and(version_tag IN ('v1.0.0', '$V2TAG') AND health_flag IN ('🔴 ANOMALIA ESTATISTICA (Lento)', '🟡 DEGRADACAO LENTA')
-                                       AND (z_score > 2) = (health_flag = '🔴 ANOMALIA ESTATISTICA (Lento)'))
+                                       AND z_score > 1 AND (z_score > 2) = (health_flag = '🔴 ANOMALIA ESTATISTICA (Lento)'))
                        FROM dag_medallion.mgold_anomaly_feed WHERE run_id IN $FAN_RUNS)"
 expect_value "mgold_anomaly_feed: z_score > 1 e dag_name preenchido" "t" \
     "SELECT bool_and(z_score > 1 AND dag_name = 'md_fan') FROM dag_medallion.mgold_anomaly_feed WHERE task_name = 'md_slow'"
