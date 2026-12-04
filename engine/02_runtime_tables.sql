@@ -1,0 +1,165 @@
+-- ==============================================================================
+-- pgflow engine — 02_runtime_tables
+-- ==============================================================================
+-- dag_runs, task_instances, state_transitions (+ triggers de auditoria),
+-- dag_versions e o carimbo de versão em dag_runs.
+-- ==============================================================================
+
+-- 3. TABELAS DE METADADOS E TELEMETRIA DE EXECUÇÃO
+CREATE TABLE IF NOT EXISTS dag_engine.dag_runs (
+    run_id   SERIAL PRIMARY KEY,
+    dag_name VARCHAR(100),           -- nome do DAG que gerou esta run
+    run_date DATE NOT NULL,
+    status   VARCHAR(20) DEFAULT 'RUNNING',
+    run_type VARCHAR(20) DEFAULT 'INCREMENTAL', -- NOVO: Diferencia BACKFILL de rotina diária
+    start_ts TIMESTAMP DEFAULT clock_timestamp(),
+    end_ts   TIMESTAMP,
+    UNIQUE(dag_name, run_date)        -- permite múltiplos DAGs rodarem na mesma data
+);
+-- Migração: garante dag_name e atualiza constraint UNIQUE em tabelas pré-existentes
+ALTER TABLE dag_engine.dag_runs ADD COLUMN IF NOT EXISTS dag_name VARCHAR(100);
+DO $$ BEGIN
+    ALTER TABLE dag_engine.dag_runs DROP CONSTRAINT IF EXISTS dag_runs_run_date_key;
+EXCEPTION WHEN OTHERS THEN NULL; END $$;
+DO $$ BEGIN
+    ALTER TABLE dag_engine.dag_runs
+        ADD CONSTRAINT dag_runs_dag_name_run_date_key UNIQUE(dag_name, run_date);
+EXCEPTION WHEN duplicate_table THEN NULL; END $$;
+
+CREATE TABLE IF NOT EXISTS dag_engine.task_instances (
+    instance_id SERIAL PRIMARY KEY,
+    run_id INT REFERENCES dag_engine.dag_runs(run_id),
+    task_name VARCHAR(100) REFERENCES dag_engine.tasks(task_name),
+    status VARCHAR(20) DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'RUNNING', 'SUCCESS', 'FAILED', 'UPSTREAM_FAILED', 'SKIPPED')),
+    attempt INT DEFAULT 1,
+    start_ts TIMESTAMP,
+    end_ts TIMESTAMP,
+    retry_after_ts TIMESTAMP,
+    duration_ms NUMERIC,
+    rows_processed BIGINT DEFAULT NULL,       -- NOVO: Telemetria de volume (row-level)
+    error_text TEXT,
+    UNIQUE(run_id, task_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_instances_run_status 
+ON dag_engine.task_instances (run_id, status);
+
+-- ==============================================================================
+-- NOVO: STATE MACHINE TRACKING (AUDIT TRAIL LOGGING)
+-- ==============================================================================
+-- Uma máquina de estados real precisa de histórico de transições para MLOps e Observabilidade.
+CREATE TABLE IF NOT EXISTS dag_engine.state_transitions (
+    transition_id SERIAL PRIMARY KEY,
+    run_id INT REFERENCES dag_engine.dag_runs(run_id),
+    task_name VARCHAR(100), -- NULL if indicating a DAG-level transition
+    old_state VARCHAR(20),
+    new_state VARCHAR(20),
+    transition_ts TIMESTAMP DEFAULT clock_timestamp()
+);
+
+-- Trigger Function para registrar qualquer mudança de STATE das tarefas
+CREATE OR REPLACE FUNCTION dag_engine.log_task_state_transition()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF (TG_OP = 'INSERT') OR (NEW.status IS DISTINCT FROM OLD.status) THEN
+        INSERT INTO dag_engine.state_transitions (run_id, task_name, old_state, new_state)
+        VALUES (
+            NEW.run_id,
+            NEW.task_name,
+            CASE WHEN TG_OP = 'INSERT' THEN 'NONE' ELSE OLD.status END,
+            NEW.status
+        );
+        
+        -- Canal existente: eventos MLOps assíncronos em tempo real
+        PERFORM pg_notify(
+            'dag_events',
+            json_build_object(
+                'run_id',    NEW.run_id,
+                'task',      NEW.task_name,
+                'old_state', CASE WHEN TG_OP = 'INSERT' THEN 'NONE' ELSE OLD.status END,
+                'new_state', NEW.status,
+                'ts',        clock_timestamp()
+            )::text
+        );
+
+        -- NOVO: canal de wake-up para o loop do motor (Melhoria 2: LISTEN/NOTIFY)
+        IF NEW.status IN ('SUCCESS', 'FAILED', 'UPSTREAM_FAILED') THEN
+            PERFORM pg_notify(
+                'dag_task_done',
+                json_build_object('run_id', NEW.run_id, 'task', NEW.task_name)::text
+            );
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Trigger Function para registrar mudanças do STATE da DAG
+CREATE OR REPLACE FUNCTION dag_engine.log_dag_state_transition()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF (TG_OP = 'INSERT') OR (NEW.status IS DISTINCT FROM OLD.status) THEN
+        INSERT INTO dag_engine.state_transitions (run_id, task_name, old_state, new_state)
+        VALUES (
+            NEW.run_id,
+            NULL, -- DAG level tem task_name NULL
+            CASE WHEN TG_OP = 'INSERT' THEN 'NONE' ELSE OLD.status END,
+            NEW.status
+        );
+        
+        -- BROADCAST DE EVENTOS DA DAG EM REAL-TIME
+        PERFORM pg_notify(
+            'dag_events',
+            json_build_object(
+                'run_id',    NEW.run_id,
+                'task',      NULL,
+                'old_state', CASE WHEN TG_OP = 'INSERT' THEN 'NONE' ELSE OLD.status END,
+                'new_state', NEW.status,
+                'ts',        clock_timestamp()
+            )::text
+        );
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Anexa as Triggers nas Tabelas Centrais!
+DROP TRIGGER IF EXISTS trg_task_status_change ON dag_engine.task_instances;
+CREATE TRIGGER trg_task_status_change
+AFTER INSERT OR UPDATE OF status ON dag_engine.task_instances
+FOR EACH ROW EXECUTE PROCEDURE dag_engine.log_task_state_transition();
+
+DROP TRIGGER IF EXISTS trg_dag_status_change ON dag_engine.dag_runs;
+CREATE TRIGGER trg_dag_status_change
+AFTER INSERT OR UPDATE OF status ON dag_engine.dag_runs
+FOR EACH ROW EXECUTE PROCEDURE dag_engine.log_dag_state_transition();
+
+-- 8.1 Tabela de versões do spec (snapshot imutável de cada deploy)
+CREATE TABLE IF NOT EXISTS dag_engine.dag_versions (
+    version_id      SERIAL PRIMARY KEY,
+    dag_name        VARCHAR(100) NOT NULL,   -- extraído do campo "name" do manifest
+    description     TEXT,                    -- extraído do campo "description" do manifest
+    schedule        TEXT,                    -- extraído do campo "schedule" do manifest (cron expr)
+    version_tag     VARCHAR(50) NOT NULL,
+    spec            JSONB NOT NULL,          -- o manifest completo (inclui "tasks")
+    spec_hash       TEXT GENERATED ALWAYS AS (md5(spec::text)) STORED,
+    deployed_at     TIMESTAMP DEFAULT clock_timestamp(),
+    deployed_by     TEXT DEFAULT current_user,
+    is_active       BOOLEAN DEFAULT FALSE,
+    change_summary  TEXT,
+    parent_version  INT REFERENCES dag_engine.dag_versions(version_id)
+);
+
+-- Uma versão ativa por DAG (índice parcial por dag_name — suporta múltiplos DAGs)
+-- Migração: garante novas colunas e recria índice com a assinatura correta
+ALTER TABLE dag_engine.dag_versions ADD COLUMN IF NOT EXISTS dag_name    VARCHAR(100);
+ALTER TABLE dag_engine.dag_versions ADD COLUMN IF NOT EXISTS description TEXT;
+ALTER TABLE dag_engine.dag_versions ADD COLUMN IF NOT EXISTS schedule    TEXT;
+DROP INDEX IF EXISTS idx_dag_one_active;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dag_one_active
+ON dag_engine.dag_versions(dag_name, is_active)
+WHERE is_active = TRUE;
+
+-- 8.2 Carimba cada run com a versão que a gerou (rastreabilidade de proveniência)
+ALTER TABLE dag_engine.dag_runs
+    ADD COLUMN IF NOT EXISTS version_id INT REFERENCES dag_engine.dag_versions(version_id);

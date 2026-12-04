@@ -1,0 +1,505 @@
+-- ==============================================================================
+-- pgflow engine — 08_lineage_mermaid
+-- ==============================================================================
+-- Linhagem de tabelas via catálogo, fn_resolve_task_layer, vw_topological_sort,
+-- rpt_historical_incidents e fn_dag_to_mermaid.
+-- ==============================================================================
+
+-- 8.5.0 Utilitários de Linhagem para o Mermaid
+-- Extrai tabelas referenciadas por uma procedure
+CREATE OR REPLACE FUNCTION dag_engine.fn_extract_tables_from_proc(
+    p_proc_name TEXT
+) RETURNS TABLE (table_schema TEXT, table_name TEXT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_body TEXT;
+BEGIN
+    SELECT pg_get_functiondef(oid) INTO v_body
+    FROM pg_proc WHERE oid = p_proc_name::regproc;
+
+    IF v_body IS NULL THEN
+        RAISE WARNING 'Procedure % não encontrada no catálogo.', p_proc_name;
+        RETURN;
+    END IF;
+
+    RETURN QUERY
+    SELECT DISTINCT
+        CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 1) ELSE 'public' END AS table_schema,
+        CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 2) ELSE m[1]     END AS table_name
+    FROM regexp_matches(v_body,
+        '\b([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)\s+(?:WHERE|SET|FROM|INTO|JOIN)',
+        'gi') AS m
+    WHERE m[1] NOT LIKE 'pg_%' AND m[1] NOT IN ('public', 'information_schema');
+END;
+$$;
+
+-- Mapeia linhagem e classifica direção (READ/WRITE) com validação contra pg_class
+DROP FUNCTION IF EXISTS dag_engine.fn_table_lineage(TEXT);
+CREATE OR REPLACE FUNCTION dag_engine.fn_table_lineage(
+    p_proc_name TEXT
+) RETURNS TABLE (direction TEXT, table_schema TEXT, table_name TEXT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_body TEXT;
+BEGIN
+    BEGIN
+        SELECT pg_get_functiondef(oid) INTO v_body
+        FROM pg_proc WHERE oid = p_proc_name::regproc;
+    EXCEPTION WHEN OTHERS THEN
+        RAISE NOTICE 'fn_table_lineage: não foi possível resolver "%".', p_proc_name;
+        RETURN;
+    END;
+
+    IF v_body IS NULL THEN
+        RAISE NOTICE 'fn_table_lineage: "%" não encontrada no catálogo.', p_proc_name;
+        RETURN;
+    END IF;
+
+    -- WRITE: INSERT INTO, UPDATE, DELETE FROM, TRUNCATE
+    RETURN QUERY
+    WITH candidates AS (
+        SELECT DISTINCT
+            CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 1) ELSE 'public' END AS s,
+            CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 2) ELSE m[1]     END AS t
+        FROM regexp_matches(v_body,
+            '(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)',
+            'gi') AS m
+    )
+    SELECT 'WRITE'::TEXT, c.s, c.t
+    FROM candidates c
+    WHERE EXISTS (
+        SELECT 1 FROM pg_class pc
+        JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+        WHERE pn.nspname = c.s
+          AND pc.relname = c.t
+          AND pc.relkind IN ('r','p','v','m')
+    );
+
+    -- READ: FROM, JOIN
+    RETURN QUERY
+    WITH candidates AS (
+        SELECT DISTINCT
+            CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 1) ELSE 'public' END AS s,
+            CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 2) ELSE m[1]     END AS t
+        FROM regexp_matches(v_body,
+            '(?:FROM|JOIN)\s+([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)',
+            'gi') AS m
+        WHERE m[1] NOT ILIKE 'pg_%'
+          AND lower(m[1]) NOT IN (
+              'public', 'information_schema', 'lateral', 'unnest',
+              'jsonb_array_elements', 'jsonb_array_elements_text',
+              'generate_series', 'regexp_matches', 'unnest'
+          )
+    )
+    SELECT 'READ'::TEXT, c.s, c.t
+    FROM candidates c
+    WHERE EXISTS (
+        SELECT 1 FROM pg_class pc
+        JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+        WHERE pn.nspname = c.s
+          AND pc.relname = c.t
+          AND pc.relkind IN ('r','p','v','m')
+    );
+END;
+$$;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- fn_resolve_task_layer: infere a camada medallion pelo alvo de escrita (WRITE)
+-- Hierarquia: Gold > Silver > Bronze > Semantic
+-- ─────────────────────────────────────────────────────────────────────────────
+CREATE OR REPLACE FUNCTION dag_engine.fn_resolve_task_layer(
+    p_call_fn TEXT
+) RETURNS TEXT LANGUAGE sql AS $$
+    WITH writes AS (
+        SELECT tl.table_schema, tl.table_name
+        FROM dag_engine.fn_table_lineage(p_call_fn) tl
+        WHERE tl.direction = 'WRITE'
+    )
+    SELECT CASE
+        WHEN 'Gold'   IN (
+            SELECT r.layer FROM dag_engine.table_layer_registry r
+            JOIN writes w USING (table_schema, table_name)) THEN 'Gold'
+        WHEN 'Silver' IN (
+            SELECT r.layer FROM dag_engine.table_layer_registry r
+            JOIN writes w USING (table_schema, table_name)) THEN 'Silver'
+        WHEN 'Bronze' IN (
+            SELECT r.layer FROM dag_engine.table_layer_registry r
+            JOIN writes w USING (table_schema, table_name)) THEN 'Bronze'
+        ELSE NULL
+    END;
+$$;
+
+-- 8.5.2 vw_topological_sort: versão final com resolução automática de layer
+DROP VIEW IF EXISTS dag_engine.vw_topological_sort CASCADE;
+CREATE OR REPLACE VIEW dag_engine.vw_topological_sort AS
+WITH RECURSIVE topo_sort AS (
+    SELECT task_name, dag_name, call_fn, call_args, procedure_call,
+           dependencies, layer, 0 AS execution_level
+    FROM dag_engine.tasks
+    WHERE array_length(dependencies, 1) IS NULL OR array_length(dependencies, 1) = 0
+    UNION ALL
+    SELECT t.task_name, t.dag_name, t.call_fn, t.call_args, t.procedure_call,
+           t.dependencies, t.layer, ts.execution_level + 1
+    FROM dag_engine.tasks t
+    JOIN topo_sort ts ON ts.task_name = ANY(t.dependencies)
+    WHERE ts.execution_level < 100
+)
+SELECT
+    task_name,
+    dag_name,
+    call_fn,
+    call_args,
+    procedure_call,
+    dependencies,
+    -- Override manual no spec tem precedência; fallback via WRITE target
+    COALESCE(
+        layer,
+        dag_engine.fn_resolve_task_layer(call_fn)
+    ) AS layer,
+    MAX(execution_level) AS topological_layer
+FROM topo_sort
+GROUP BY task_name, dag_name, call_fn, call_args, procedure_call, dependencies, layer
+ORDER BY dag_name, topological_layer, task_name;
+
+-- ============================================================
+-- SEMANTIC 7b: rpt_historical_incidents — Classificação de Incidentes Históricos
+-- ============================================================
+-- Grain: 1 linha por (run_date, dag_name) onde ≥2 tasks ultrapassaram z_score > 2.
+-- Classifica o tipo de incidente com base na topologia de dependências:
+--   CASCADE       → tasks afetadas compartilham uma cadeia de dependência
+--   INFRASTRUCTURE → tasks afetadas são paralelas (sem dependência entre si)
+--   MIXED         → combinação de ambos os padrões
+-- Uso: post-mortem, análise de padrão de incidentes, planejamento de capacidade.
+DROP VIEW IF EXISTS dag_semantic.rpt_historical_incidents;
+CREATE OR REPLACE VIEW dag_semantic.rpt_historical_incidents AS
+WITH incident_days AS (
+    SELECT
+        run_date,
+        dag_name,
+        ARRAY_AGG(DISTINCT task_name ORDER BY task_name)               AS affected_task_arr,
+        STRING_AGG(DISTINCT task_name, ', ' ORDER BY task_name)        AS affected_tasks,
+        COUNT(DISTINCT task_name)                                      AS task_count,
+        ROUND(MAX(z_score)::NUMERIC, 2)                                AS max_z_score,
+        MAX(version_tag)                                               AS version_tag
+    FROM dag_semantic.vw_anomaly_feed
+    WHERE z_score > 2
+    GROUP BY run_date, dag_name
+    HAVING COUNT(DISTINCT task_name) >= 2
+),
+topo_data AS (
+    SELECT dag_name, task_name, topological_layer, dependencies
+    FROM dag_engine.vw_topological_sort
+),
+incident_enriched AS (
+    SELECT
+        id.run_date,
+        id.dag_name,
+        id.affected_task_arr,
+        id.affected_tasks,
+        id.task_count,
+        id.max_z_score,
+        id.version_tag,
+        -- CASCADE: pelo menos uma task afetada depende de outra task afetada na mesma cadeia
+        EXISTS (
+            SELECT 1
+            FROM topo_data t1
+            WHERE t1.dag_name = id.dag_name
+              AND t1.task_name = ANY(id.affected_task_arr)
+              AND EXISTS (
+                  SELECT 1 FROM topo_data t2
+                  WHERE t2.dag_name = t1.dag_name
+                    AND t2.task_name = ANY(id.affected_task_arr)
+                    AND t2.task_name != t1.task_name
+                    AND t2.task_name = ANY(t1.dependencies)
+              )
+        )                                                              AS has_chain,
+        (
+            SELECT COUNT(DISTINCT t.topological_layer)
+            FROM topo_data t
+            WHERE t.dag_name = id.dag_name
+              AND t.task_name = ANY(id.affected_task_arr)
+        )                                                              AS distinct_levels
+    FROM incident_days id
+)
+SELECT
+    run_date,
+    dag_name,
+    version_tag,
+    task_count,
+    max_z_score,
+    affected_tasks,
+    CASE
+        WHEN has_chain AND distinct_levels > 1 THEN 'CASCADE'
+        WHEN distinct_levels <= 1              THEN 'INFRASTRUCTURE'
+        ELSE                                        'MIXED'
+    END                                                                AS incident_type,
+    CASE
+        WHEN has_chain AND distinct_levels > 1
+            THEN 'Identificar task raiz; bloquear propagação; checar dependências upstream'
+        WHEN distinct_levels <= 1
+            THEN 'Verificar recursos compartilhados: memória, I/O, conexões de banco'
+        ELSE
+            'Investigar task mais lenta; revisar fila de execução e resource contention'
+    END                                                                AS recommended_action
+FROM incident_enriched
+ORDER BY run_date DESC, max_z_score DESC;
+
+-- 8.5.1 fn_dag_to_mermaid: gera representação Mermaid da topologia de um DAG
+DROP FUNCTION IF EXISTS dag_engine.fn_dag_to_mermaid(TEXT);
+DROP FUNCTION IF EXISTS dag_engine.fn_dag_to_mermaid(TEXT, INT);
+DROP FUNCTION IF EXISTS dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN);
+DROP FUNCTION IF EXISTS dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN);
+DROP FUNCTION IF EXISTS dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN);
+
+CREATE OR REPLACE FUNCTION dag_engine.fn_dag_to_mermaid(
+    p_dag_name     TEXT,
+    p_version_id   INT     DEFAULT NULL,
+    p_show_health  BOOLEAN DEFAULT TRUE,
+    p_show_tables  BOOLEAN DEFAULT FALSE,   -- modo lineage puro (comportamento anterior)
+    p_show_lineage BOOLEAN DEFAULT FALSE    -- NOVO: overlay de lineage sobre topologia
+) RETURNS TEXT
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_lines       TEXT[] := '{}';
+    v_layer       INT;
+    v_max_layer   INT;
+    v_dep         TEXT;
+    v_node_id     TEXT;
+    v_dep_id      TEXT;
+    v_class_list  TEXT;
+    v_version_tag TEXT;
+    v_title       TEXT;
+    v_rec         RECORD;
+    v_tbl_rec     RECORD;
+    v_layer_rec   RECORD;
+    v_lin_rec     RECORD;
+    v_colors TEXT[] := ARRAY[
+        'fill:#4a90d9,stroke:#2c6ea5,color:#fff',
+        'fill:#7db87d,stroke:#4a8c4a,color:#fff',
+        'fill:#d4af37,stroke:#b8960e,color:#000',
+        'fill:#e07b54,stroke:#b85a34,color:#fff',
+        'fill:#9b59b6,stroke:#7d3c98,color:#fff',
+        'fill:#a8a9ad,stroke:#7a7b7f,color:#000'
+    ];
+BEGIN
+    IF p_version_id IS NOT NULL THEN
+        SELECT version_tag INTO v_version_tag FROM dag_engine.dag_versions WHERE version_id = p_version_id;
+        v_title := p_dag_name || ' · ' || COALESCE(v_version_tag, 'v?') || ' (snapshot)';
+    ELSE
+        SELECT version_tag INTO v_version_tag FROM dag_engine.dag_versions WHERE dag_name = p_dag_name AND is_active = TRUE;
+        v_title := p_dag_name || ' · ' || COALESCE(v_version_tag, 'live');
+    END IF;
+
+    v_lines := array_append(v_lines, '%%{init: {"theme": "base"}}%%');
+    v_lines := array_append(v_lines, 'graph LR');
+    v_lines := array_append(v_lines, '    %% ' || v_title);
+
+    DROP TABLE IF EXISTS _dag_mermaid_topo;
+    CREATE TEMP TABLE _dag_mermaid_topo (
+        task_name TEXT,
+        layer     INT,
+        sem_layer TEXT,
+        call_fn   TEXT,
+        proc_call TEXT,
+        deps      TEXT[]
+    ) ON COMMIT DROP;
+
+    IF p_version_id IS NULL THEN
+        INSERT INTO _dag_mermaid_topo (task_name, layer, sem_layer, call_fn, proc_call, deps)
+        SELECT v.task_name, v.topological_layer,
+               COALESCE(v.layer, 'ORCHESTRATION'),
+               v.call_fn,
+               v.procedure_call, v.dependencies
+        FROM dag_engine.vw_topological_sort v
+        WHERE v.dag_name = p_dag_name;
+    ELSE
+        INSERT INTO _dag_mermaid_topo (task_name, layer, sem_layer, proc_call, deps)
+        WITH RECURSIVE spec_tasks AS (
+            SELECT elem->>'task_name'      AS task_name,
+                   elem->>'procedure_call' AS proc_call,
+                   elem->>'medallion_layer' AS medallion_layer,
+                   ARRAY(SELECT jsonb_array_elements_text(elem->'dependencies')) AS deps
+            FROM dag_engine.dag_versions,
+                 jsonb_array_elements(COALESCE(spec->'tasks', spec)) AS elem
+            WHERE version_id = p_version_id
+        ),
+        topo AS (
+            SELECT task_name, medallion_layer, proc_call, deps, 0 AS lvl
+            FROM spec_tasks
+            WHERE array_length(deps, 1) IS NULL OR array_length(deps, 1) = 0
+            UNION ALL
+            SELECT t.task_name, t.medallion_layer, t.proc_call, t.deps, ts.lvl + 1
+            FROM spec_tasks t
+            JOIN topo ts ON ts.task_name = ANY(t.deps)
+            WHERE ts.lvl < 100
+        )
+        SELECT task_name, MAX(lvl) AS layer, COALESCE(medallion_layer, 'ORCHESTRATION'), proc_call, deps
+        FROM topo
+        GROUP BY task_name, medallion_layer, proc_call, deps;
+    END IF;
+
+    SELECT MAX(layer) INTO v_max_layer FROM _dag_mermaid_topo;
+    IF v_max_layer IS NULL THEN
+        RETURN '-- Nenhuma tarefa encontrada para o DAG "' || p_dag_name || '"';
+    END IF;
+
+    FOR v_layer IN 0..v_max_layer LOOP
+        v_lines := array_append(v_lines, '    subgraph WAVE_' || v_layer || '["⚡ Wave ' || v_layer || CASE WHEN v_layer = 0 THEN ' · Roots"' ELSE '"' END || ']');
+        FOR v_rec IN SELECT task_name FROM _dag_mermaid_topo WHERE layer = v_layer ORDER BY task_name LOOP
+            v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
+            v_lines := array_append(v_lines, '        ' || v_node_id || '["' || v_rec.task_name || '"]');
+        END LOOP;
+        v_lines := array_append(v_lines, '    end');
+    END LOOP;
+
+    FOR v_rec IN SELECT task_name, deps FROM _dag_mermaid_topo WHERE array_length(deps, 1) > 0 ORDER BY task_name LOOP
+        v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
+        FOREACH v_dep IN ARRAY v_rec.deps LOOP
+            v_dep_id := replace(replace(v_dep, '-', '_'), '.', '_');
+            v_lines := array_append(v_lines, '    ' || v_dep_id || ' --> ' || v_node_id);
+        END LOOP;
+    END LOOP;
+
+    IF p_show_tables THEN
+        DROP TABLE IF EXISTS _dag_mermaid_lineage;
+        CREATE TEMP TABLE _dag_mermaid_lineage (
+            task_name TEXT, direction TEXT, tbl_fqn TEXT, tbl_nid TEXT, sem_layer TEXT
+        ) ON COMMIT DROP;
+
+        INSERT INTO _dag_mermaid_lineage (task_name, direction, tbl_fqn, tbl_nid, sem_layer)
+        SELECT t.task_name, tl.direction,
+               tl.table_schema || '.' || tl.table_name,
+               replace(tl.table_schema || '_' || tl.table_name, '.', '_'),
+               t.sem_layer
+        FROM _dag_mermaid_topo t
+        CROSS JOIN LATERAL dag_engine.fn_table_lineage(
+            regexp_replace(t.proc_call, '^\s*(?:CALL|call)\s+([^\s(]+)\s*\(.*$', '\1', 'i')
+        ) tl
+        WHERE t.proc_call ~* '^\s*CALL\s+';
+
+        FOR v_layer_rec IN SELECT DISTINCT sem_layer FROM _dag_mermaid_lineage WHERE sem_layer IS NOT NULL ORDER BY sem_layer LOOP
+            v_lines := array_append(v_lines, '');
+            v_lines := array_append(v_lines, '    subgraph ART_' || v_layer_rec.sem_layer || '["🥈 ' || v_layer_rec.sem_layer || '"]');
+            FOR v_tbl_rec IN SELECT tbl_nid, tbl_fqn FROM _dag_mermaid_lineage WHERE sem_layer = v_layer_rec.sem_layer LOOP
+                v_lines := array_append(v_lines, '        ' || v_tbl_rec.tbl_nid || '[["' || v_tbl_rec.tbl_fqn || '"]]');
+            END LOOP;
+            v_lines := array_append(v_lines, '    end');
+        END LOOP;
+        
+        FOR v_rec IN SELECT task_name, tbl_nid, direction FROM _dag_mermaid_lineage LOOP
+            v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
+            IF v_rec.direction = 'WRITE' THEN
+                v_lines := array_append(v_lines, '    ' || v_node_id || ' -.-> ' || v_rec.tbl_nid);
+            ELSE
+                v_lines := array_append(v_lines, '    ' || v_rec.tbl_nid || ' -.-> ' || v_node_id);
+            END IF;
+        END LOOP;
+    END IF;
+
+    IF p_show_lineage AND NOT p_show_tables THEN
+
+        -- Subgraphs de fontes agrupadas por schema
+        FOR v_layer_rec IN
+            SELECT DISTINCT tl.table_schema,
+                   'SRC_' || upper(tl.table_schema) AS sg_id
+            FROM _dag_mermaid_topo tp
+            CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
+            WHERE tl.direction = 'READ'
+            ORDER BY tl.table_schema
+        LOOP
+            v_lines := array_append(v_lines,
+                '    subgraph ' || v_layer_rec.sg_id ||
+                '["\U0001f4e5 ' || v_layer_rec.table_schema || '"]');
+            FOR v_tbl_rec IN
+                SELECT DISTINCT
+                    tl.table_schema || '.' || tl.table_name AS fqn,
+                    replace(tl.table_schema || '_' || tl.table_name, '.', '_') AS nid
+                FROM _dag_mermaid_topo tp
+                CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
+                WHERE tl.direction = 'READ'
+                  AND tl.table_schema = v_layer_rec.table_schema
+                ORDER BY fqn
+            LOOP
+                v_lines := array_append(v_lines,
+                    '        ' || v_tbl_rec.nid || '[("' || v_tbl_rec.fqn || '")]');
+            END LOOP;
+            v_lines := array_append(v_lines, '    end');
+            v_lines := array_append(v_lines, '');
+        END LOOP;
+
+        -- Subgraphs de destinos agrupados por schema
+        FOR v_layer_rec IN
+            SELECT DISTINCT tl.table_schema,
+                   'TGT_' || upper(tl.table_schema) AS sg_id
+            FROM _dag_mermaid_topo tp
+            CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
+            WHERE tl.direction = 'WRITE'
+            ORDER BY tl.table_schema
+        LOOP
+            v_lines := array_append(v_lines,
+                '    subgraph ' || v_layer_rec.sg_id ||
+                '["\U0001f4e4 ' || v_layer_rec.table_schema || '"]');
+            FOR v_tbl_rec IN
+                SELECT DISTINCT
+                    tl.table_schema || '.' || tl.table_name AS fqn,
+                    replace(tl.table_schema || '_' || tl.table_name, '.', '_') AS nid
+                FROM _dag_mermaid_topo tp
+                CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
+                WHERE tl.direction = 'WRITE'
+                  AND tl.table_schema = v_layer_rec.table_schema
+                ORDER BY fqn
+            LOOP
+                v_lines := array_append(v_lines,
+                    '        ' || v_tbl_rec.nid || '[["' || v_tbl_rec.fqn || '"]]');
+            END LOOP;
+            v_lines := array_append(v_lines, '    end');
+            v_lines := array_append(v_lines, '');
+        END LOOP;
+
+        -- Arestas pontilhadas de lineage
+        v_lines := array_append(v_lines, '    %% Lineage edges');
+        FOR v_lin_rec IN
+            SELECT DISTINCT
+                replace(tl.table_schema || '_' || tl.table_name, '.', '_') AS tbl_nid,
+                replace(replace(tp.task_name, '-', '_'), '.', '_')          AS task_nid,
+                tl.direction
+            FROM _dag_mermaid_topo tp
+            CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
+            ORDER BY tl.direction, task_nid, tbl_nid
+        LOOP
+            IF v_lin_rec.direction = 'READ' THEN
+                v_lines := array_append(v_lines,
+                    '    ' || v_lin_rec.tbl_nid || ' -. r .-> ' || v_lin_rec.task_nid);
+            ELSE
+                v_lines := array_append(v_lines,
+                    '    ' || v_lin_rec.task_nid || ' -. w .-> ' || v_lin_rec.tbl_nid);
+            END IF;
+        END LOOP;
+
+        -- Estilos dos nós de tabela
+        v_lines := array_append(v_lines,
+            '    classDef src_tbl fill:#f8f9fa,stroke:#6c757d,color:#555,stroke-dasharray:4');
+        v_lines := array_append(v_lines,
+            '    classDef tgt_tbl fill:#e8f5e9,stroke:#4caf50,color:#1b5e20,stroke-width:2px');
+
+    END IF;
+
+    FOR v_layer IN 0..v_max_layer LOOP
+        v_lines := array_append(v_lines, '    classDef wave' || v_layer || ' ' || v_colors[LEAST(v_layer + 1, array_length(v_colors, 1))]);
+        SELECT string_agg(replace(replace(task_name, '-', '_'), '.', '_'), ',') INTO v_class_list FROM _dag_mermaid_topo WHERE layer = v_layer;
+        IF v_class_list IS NOT NULL THEN v_lines := array_append(v_lines, '    class ' || v_class_list || ' wave' || v_layer); END IF;
+    END LOOP;
+
+    IF p_show_health THEN
+        v_lines := array_append(v_lines, '    classDef health_ok fill:#2ecc71,stroke:#27ae60,color:#000');
+        v_lines := array_append(v_lines, '    classDef health_warn fill:#f39c12,stroke:#d68910,color:#000');
+        v_lines := array_append(v_lines, '    classDef health_critical fill:#e74c3c,stroke:#cb4335,color:#fff');
+        FOR v_rec IN SELECT t.task_name, g.health_label FROM _dag_mermaid_topo t JOIN dag_medallion.gold_pipeline_health g ON g.task_name = t.task_name LOOP
+            v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
+            v_lines := array_append(v_lines, '    class ' || v_node_id || ' ' || CASE WHEN v_rec.health_label LIKE '%ANOMALIA%' THEN 'health_critical' WHEN v_rec.health_label LIKE '%MODERADO%' THEN 'health_warn' ELSE 'health_ok' END);
+        END LOOP;
+    END IF;
+
+    RETURN array_to_string(v_lines, E'\n');
+END;
+$$;

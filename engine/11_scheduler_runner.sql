@@ -1,0 +1,471 @@
+-- ==============================================================================
+-- pgflow engine — 11_scheduler_runner
+-- ==============================================================================
+-- proc_register_cron_job, proc_dispatch_task (dblink), coleta de workers,
+-- advisory locks, proc_run_dag (final), limpeza de órfãos, proc_clear_run.
+-- ==============================================================================
+
+-- 8.4 proc_register_cron_job: registra schedule do DAG como job pg_cron no deploy
+-- Idempotente: remove job anterior antes de recriar (redeploy seguro).
+-- Requer pg_cron no shared_preload_libraries. Silencia graciosamente se não disponível.
+CREATE OR REPLACE PROCEDURE dag_engine.proc_register_cron_job(p_dag_name TEXT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_schedule TEXT;
+    v_job_name TEXT := 'dag_run_' || p_dag_name;
+    v_sql      TEXT;
+BEGIN
+    -- Verifica se pg_cron está disponível
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron') THEN
+        RAISE NOTICE '⚠️  pg_cron não disponível. Job "dag_run_%" não agendado.', p_dag_name;
+        RETURN;
+    END IF;
+
+    SELECT schedule INTO v_schedule
+    FROM dag_engine.dag_versions
+    WHERE dag_name = p_dag_name AND is_active = TRUE;
+
+    IF v_schedule IS NULL THEN
+        RAISE NOTICE '⚠️  DAG "%" sem schedule definido. Job pg_cron não registrado.', p_dag_name;
+        RETURN;
+    END IF;
+
+    -- Remove job anterior (redeploy idempotente)
+    BEGIN
+        PERFORM cron.unschedule(v_job_name);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+
+    -- Agenda: schedule do manifest é literalmente a cron expression
+    -- Convenção D-1: passa CURRENT_DATE - 1 para processar o dia anterior
+    -- Aspas simples duplicadas (''''%s'''') porque format() processa %s dentro de uma
+    -- string delimitada por aspas simples. Não usar dollar-quoting aqui (fecharia o corpo).
+    v_sql := format(
+        'CALL dag_engine.proc_run_dag(''%s'', CURRENT_DATE - 1)',
+        p_dag_name
+    );
+
+    PERFORM cron.schedule(v_job_name, v_schedule, v_sql);
+
+    RAISE NOTICE '⏰ pg_cron job "%" registrado: %', v_job_name, v_schedule;
+END;
+$$;
+
+-- 9.9 proc_dispatch_task: fire-and-forget via dblink quando disponível, fallback síncrono caso contrário.
+-- Tenta abrir conexão dblink real (DSN configurável via dag_engine.worker_dsn).
+-- Se o DSN não é acessível, executa inline e registra worker_conn='SYNC_FALLBACK' para auditoria.
+DROP PROCEDURE IF EXISTS dag_engine.proc_dispatch_task(INT, TEXT, TEXT);
+DROP PROCEDURE IF EXISTS dag_engine.proc_dispatch_task(INT, TEXT, TEXT, BOOLEAN);
+DROP PROCEDURE IF EXISTS dag_engine.proc_dispatch_task(INT, VARCHAR, TEXT);
+DROP PROCEDURE IF EXISTS dag_engine.proc_dispatch_task(INT, VARCHAR, TEXT, BOOLEAN);
+CREATE OR REPLACE PROCEDURE dag_engine.proc_dispatch_task(
+    p_run_id    INT,
+    p_task_name VARCHAR(100),
+    p_sql       TEXT
+)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_conn_name    TEXT := 'dag_worker_' || p_run_id || '_'
+                           || replace(p_task_name, '.', '_');
+    v_dsn          TEXT;
+    v_sync_fallback BOOLEAN := FALSE;
+    v_final_status TEXT;
+BEGIN
+    -- DSN configurável: SET dag_engine.worker_dsn = 'host=... dbname=... user=...';
+    -- Se não configurado, constrói DSN via socket Unix local (caminho explícito
+    -- necessário pois libpq no processo servidor não usa o default de socket).
+    v_dsn := current_setting('dag_engine.worker_dsn', true);
+    IF v_dsn IS NULL OR v_dsn = '' THEN
+        v_dsn := format('host=%s port=%s dbname=%s user=%s',
+            split_part(current_setting('unix_socket_directories'), ',', 1),
+            current_setting('port'),
+            current_database(),
+            current_user);
+    END IF;
+
+    -- Tenta abrir conexão dblink real.
+    -- COMMIT não pode estar dentro de um bloco EXCEPTION (viola "invalid transaction
+    -- termination"), por isso usamos flag e tratamos o fallback fora do handler.
+    BEGIN
+        PERFORM dblink_connect(v_conn_name, v_dsn);
+    EXCEPTION WHEN OTHERS THEN
+        RAISE NOTICE '⚠️  dblink indisponível (%). Executando [%] de forma síncrona.',
+            SQLERRM, p_task_name;
+        v_sync_fallback := TRUE;
+    END;
+
+    -- Fallback síncrono: COMMIT aqui é legal porque estamos fora do bloco EXCEPTION.
+    IF v_sync_fallback THEN
+        UPDATE dag_engine.task_instances
+        SET status      = 'RUNNING',
+            start_ts    = clock_timestamp(),
+            worker_conn = 'SYNC_FALLBACK'
+        WHERE run_id = p_run_id AND task_name = p_task_name;
+        COMMIT;
+
+        PERFORM dag_engine.fn_bgw_task(p_run_id, p_task_name, p_sql);
+
+        SELECT status INTO v_final_status
+        FROM dag_engine.task_instances
+        WHERE run_id = p_run_id AND task_name = p_task_name;
+        IF v_final_status = 'SUCCESS' THEN
+            RAISE NOTICE '  ✅ [%] concluído (sync).', p_task_name;
+        ELSE
+            RAISE WARNING '  ❌ [%] falhou (sync): %', p_task_name,
+                (SELECT error_text FROM dag_engine.task_instances
+                 WHERE run_id = p_run_id AND task_name = p_task_name);
+        END IF;
+        RETURN;
+    END IF;
+
+    -- dblink disponível: fire-and-forget real
+    PERFORM dblink_send_query(v_conn_name,
+        format('SELECT dag_engine.fn_bgw_task(%s, %L, %L)', p_run_id, p_task_name, p_sql));
+
+    UPDATE dag_engine.task_instances
+    SET status      = 'RUNNING',
+        start_ts    = clock_timestamp(),
+        worker_conn = v_conn_name
+    WHERE run_id = p_run_id AND task_name = p_task_name;
+
+    INSERT INTO dag_engine.async_workers (conn_name, run_id, task_name)
+    VALUES (v_conn_name, p_run_id, p_task_name)
+    ON CONFLICT (conn_name) DO UPDATE SET launched_at = clock_timestamp();
+END;
+$$;
+
+-- 9.10 proc_collect_workers: crash-recovery de workers dblink (timeout > 30min)
+-- A coleta normal acontece inline no loop de proc_run_dag (FASE 1).
+-- Este procedimento só intervém em workers que excederam o timeout — cancela a
+-- query remota, drena o resultado e propaga UPSTREAM_FAILED para dependentes.
+CREATE OR REPLACE PROCEDURE dag_engine.proc_collect_workers(
+    p_run_id  INT,
+    p_verbose BOOLEAN DEFAULT FALSE
+)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_worker RECORD;
+BEGIN
+    FOR v_worker IN
+        SELECT aw.conn_name, aw.task_name, ti.start_ts
+        FROM dag_engine.async_workers aw
+        JOIN dag_engine.task_instances ti
+          ON ti.run_id = aw.run_id AND ti.task_name = aw.task_name
+        WHERE aw.run_id = p_run_id
+    LOOP
+        -- Apenas intervém em workers com timeout (> 30 min)
+        CONTINUE WHEN (clock_timestamp() - v_worker.start_ts) <= INTERVAL '30 minutes';
+
+        IF p_verbose THEN
+            RAISE WARNING '⚠️ Worker [%] timeout (>30min). Cancelando e aplicando FAILED.', v_worker.task_name;
+        END IF;
+
+        BEGIN
+            PERFORM dblink_cancel_query(v_worker.conn_name);
+            PERFORM dblink_get_result(v_worker.conn_name);
+            PERFORM dblink_disconnect(v_worker.conn_name);
+        EXCEPTION WHEN OTHERS THEN NULL; END;
+
+        DELETE FROM dag_engine.async_workers WHERE conn_name = v_worker.conn_name;
+
+        UPDATE dag_engine.task_instances
+        SET status      = 'FAILED',
+            end_ts      = clock_timestamp(),
+            worker_conn = NULL,
+            error_text  = 'Worker timeout: cancelado após 30min'
+        WHERE run_id = p_run_id AND task_name = v_worker.task_name AND status = 'RUNNING';
+
+        WITH RECURSIVE fail_cascade AS (
+            SELECT t.task_name, 1 AS depth FROM dag_engine.tasks t
+            WHERE v_worker.task_name = ANY(t.dependencies)
+            UNION ALL
+            SELECT t.task_name, fc.depth + 1 FROM dag_engine.tasks t
+            JOIN fail_cascade fc ON fc.task_name = ANY(t.dependencies)
+            WHERE fc.depth < 100
+        )
+        UPDATE dag_engine.task_instances
+        SET status     = 'UPSTREAM_FAILED',
+            end_ts     = clock_timestamp(),
+            error_text = 'Propagado de: ' || v_worker.task_name
+        WHERE run_id = p_run_id
+          AND task_name IN (SELECT task_name FROM fail_cascade)
+          AND status = 'PENDING';
+
+        COMMIT;
+    END LOOP;
+END;
+$$;
+
+-- 9.10b fn_wait_for_task_done: substitui pg_sleep(0.5) com LISTEN/NOTIFY + polling compacto
+-- LISTEN registra o canal para monitors externos (libpq, pgAdmin, ferramentas MLOps).
+-- Internamente usa 100ms de granularidade em vez de 500ms para maior responsividade.
+CREATE OR REPLACE FUNCTION dag_engine.fn_wait_for_task_done(
+    p_run_id     INT,
+    p_timeout_ms INT DEFAULT 2000
+) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE
+    v_deadline TIMESTAMP := clock_timestamp() + (p_timeout_ms || 'ms')::INTERVAL;
+BEGIN
+    -- Registra no canal dag_task_done: monitors externos recebem push quando task termina
+    EXECUTE 'LISTEN dag_task_done';
+
+    LOOP
+        -- Sai se não há mais tasks RUNNING no run (todas terminaram ou estão em backoff)
+        IF NOT EXISTS (
+            SELECT 1 FROM dag_engine.task_instances
+            WHERE run_id = p_run_id AND status = 'RUNNING' AND bgw_pid IS NOT NULL
+        ) THEN
+            EXECUTE 'UNLISTEN dag_task_done';
+            RETURN TRUE;
+        END IF;
+
+        EXIT WHEN clock_timestamp() >= v_deadline;
+        PERFORM pg_sleep(0.1);  -- 100ms de granularidade vs 500ms original
+    END LOOP;
+
+    EXECUTE 'UNLISTEN dag_task_done';
+    RETURN FALSE;  -- timeout — loop principal re-avalia o estado
+END;
+$$;
+
+-- 9.10c fn_try_acquire_task: advisory lock por (run_id, task_name)
+-- Garante exclusividade mesmo com múltiplas sessões externas reiniciando a DAG.
+-- Complementa SKIP LOCKED (que protege apenas dentro da mesma sessão).
+CREATE OR REPLACE FUNCTION dag_engine.fn_try_acquire_task(
+    p_run_id    INT,
+    p_task_name VARCHAR(100)
+) RETURNS BOOLEAN LANGUAGE sql AS $$
+    -- pg_try_advisory_xact_lock(integer, integer): dois INTs de 32-bit como chave
+    -- p_run_id é INT nativo; hashtext() retorna INT — sem cast necessário
+    SELECT pg_try_advisory_xact_lock(p_run_id, hashtext(p_task_name));
+$$;
+
+-- 9.11 proc_run_dag: substituição final — async dispatch + versionamento combinados
+-- Loop de 4 fases: COLETA workers que terminaram → aguarda se ainda em voo →
+-- DESPACHA tasks elegíveis → avalia estado final (deadlock/success/fail).
+DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(DATE);
+DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(DATE, BOOLEAN);
+DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN);
+CREATE OR REPLACE PROCEDURE dag_engine.proc_run_dag(
+    p_dag_name TEXT,
+    p_data     DATE,
+    p_verbose  BOOLEAN     DEFAULT TRUE,
+    p_run_type VARCHAR(20) DEFAULT 'INCREMENTAL'
+)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_run_id        INT;
+    v_task          RECORD;
+    v_worker        RECORD;
+    v_sql           TEXT;
+    v_pending_count INT;
+    v_dispatched    INT;
+    v_collected     INT;
+    v_status        TEXT;
+    v_error         TEXT;
+BEGIN
+    IF p_verbose THEN
+        RAISE NOTICE '=================================================';
+        RAISE NOTICE '🚀 Iniciando DAG Async [%] para: %', p_dag_name, p_data;
+    END IF;
+
+    BEGIN
+        INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id)
+        VALUES (p_dag_name, p_data, p_run_type, (
+            SELECT version_id FROM dag_engine.dag_versions
+            WHERE dag_name = p_dag_name AND is_active = TRUE
+        ))
+        RETURNING run_id INTO v_run_id;
+    EXCEPTION WHEN unique_violation THEN
+        RAISE WARNING 'Run já existe para "%" em %. Use proc_clear_run.', p_dag_name, p_data;
+        RETURN;
+    END;
+
+    INSERT INTO dag_engine.task_instances (run_id, task_name)
+    SELECT v_run_id, task_name FROM dag_engine.tasks WHERE dag_name = p_dag_name;
+    COMMIT;
+
+    LOOP
+        -- FASE 1: Coleta workers dblink que terminaram (dblink_is_busy = FALSE)
+        -- Obrigatório chamar dblink_get_result antes de dblink_disconnect para drenar
+        -- o buffer de resultado; sem isso a conexão fica aberta e a task fica RUNNING.
+        v_collected := 0;
+        FOR v_worker IN
+            SELECT conn_name, task_name FROM dag_engine.async_workers WHERE run_id = v_run_id
+        LOOP
+            IF dblink_is_busy(v_worker.conn_name) = 0 THEN
+                BEGIN
+                    PERFORM dblink_get_result(v_worker.conn_name);
+                EXCEPTION WHEN OTHERS THEN NULL; END;
+                PERFORM dblink_disconnect(v_worker.conn_name);
+                DELETE FROM dag_engine.async_workers WHERE conn_name = v_worker.conn_name;
+                v_collected := v_collected + 1;
+
+                IF p_verbose THEN
+                    SELECT status, error_text INTO v_status, v_error
+                    FROM dag_engine.task_instances
+                    WHERE run_id = v_run_id AND task_name = v_worker.task_name;
+
+                    IF v_status = 'SUCCESS' THEN
+                        RAISE NOTICE '  ✅ [%] concluído (async).', v_worker.task_name;
+                    ELSE
+                        RAISE WARNING '  ❌ [%] falhou (async): %', v_worker.task_name, v_error;
+                    END IF;
+                END IF;
+            END IF;
+        END LOOP;
+        IF v_collected > 0 THEN COMMIT; END IF;
+
+        -- FASE 2: Há workers ainda em voo mas nenhum terminou — aguarda 50ms
+        IF v_collected = 0 AND EXISTS (
+            SELECT 1 FROM dag_engine.async_workers WHERE run_id = v_run_id
+        ) THEN
+            PERFORM pg_sleep(0.05);
+            CONTINUE;
+        END IF;
+
+        -- FASE 3: Despacha todas as tasks elegíveis da wave atual
+        -- (deps são SUCCESS pois workers terminados foram coletados na FASE 1)
+        v_dispatched := 0;
+        FOR v_task IN
+            SELECT ti.task_name, t.call_fn, t.call_args, t.chunk_config
+            FROM dag_engine.task_instances ti
+            JOIN dag_engine.tasks t ON ti.task_name = t.task_name
+            WHERE ti.run_id = v_run_id
+              AND ti.status = 'PENDING'
+              AND (ti.retry_after_ts IS NULL OR ti.retry_after_ts <= clock_timestamp())
+              AND NOT EXISTS (
+                  SELECT 1 FROM unnest(t.dependencies) AS dep
+                  JOIN dag_engine.task_instances dep_ti
+                      ON dep_ti.run_id = v_run_id AND dep_ti.task_name = dep
+                  WHERE dep_ti.status != 'SUCCESS'
+              )
+              AND dag_engine.fn_try_acquire_task(v_run_id, ti.task_name)
+            ORDER BY t.task_id
+            FOR UPDATE OF ti SKIP LOCKED
+        LOOP
+            -- Deriva chunk_index do sufixo _chunk_N no task_name (se aplicável)
+            v_sql := dag_engine.fn_build_call_sql(
+                v_task.call_fn, v_task.call_args, p_data,
+                CASE WHEN v_task.task_name ~ '_chunk_\d+$'
+                     THEN (regexp_match(v_task.task_name, '_chunk_(\d+)$'))[1]::INT
+                     ELSE NULL END,
+                v_task.chunk_config
+            );
+            IF p_verbose THEN
+                RAISE NOTICE '  --> 📤 Despachando: [%]', v_task.task_name;
+            END IF;
+            CALL dag_engine.proc_dispatch_task(v_run_id, v_task.task_name, v_sql);
+            v_dispatched := v_dispatched + 1;
+        END LOOP;
+
+        IF v_dispatched > 0 THEN
+            COMMIT;
+            CONTINUE;
+        END IF;
+
+        -- FASE 4: Nada coletado, nada despachado — avalia estado final
+        IF EXISTS (SELECT 1 FROM dag_engine.async_workers WHERE run_id = v_run_id) THEN
+            -- Workers ainda em voo (busy); aguarda próxima iteração
+            PERFORM pg_sleep(0.05);
+            CONTINUE;
+        END IF;
+
+        SELECT COUNT(*) INTO v_pending_count FROM dag_engine.task_instances
+        WHERE run_id = v_run_id AND status = 'PENDING';
+
+        IF v_pending_count > 0 THEN
+            IF EXISTS (
+                SELECT 1 FROM dag_engine.task_instances
+                WHERE run_id = v_run_id AND status = 'PENDING'
+                  AND retry_after_ts > clock_timestamp()
+            ) THEN
+                PERFORM pg_sleep(1);
+            ELSE
+                UPDATE dag_engine.dag_runs SET status = 'DEADLOCK', end_ts = clock_timestamp()
+                WHERE run_id = v_run_id;
+                COMMIT;
+                RAISE WARNING '💀 Deadlock Topológico: tasks pendentes irresolvíveis.';
+                EXIT;
+            END IF;
+        ELSE
+            IF EXISTS (
+                SELECT 1 FROM dag_engine.task_instances
+                WHERE run_id = v_run_id AND status IN ('FAILED', 'UPSTREAM_FAILED')
+            ) THEN
+                UPDATE dag_engine.dag_runs SET status = 'FAILED', end_ts = clock_timestamp()
+                WHERE run_id = v_run_id;
+                RAISE WARNING '❌ DAG % finalizada com falhas.', p_data;
+            ELSE
+                UPDATE dag_engine.dag_runs SET status = 'SUCCESS', end_ts = clock_timestamp()
+                WHERE run_id = v_run_id;
+                IF p_verbose THEN RAISE NOTICE '✅ DAG % finalizada com sucesso!', p_data; END IF;
+            END IF;
+            COMMIT;
+            EXIT;
+        END IF;
+    END LOOP;
+
+    CALL dag_medallion.proc_run_medallion(v_run_id);
+END;
+$$;
+
+-- 9.12 proc_cleanup_orphan_workers: drena e fecha conexões dblink órfãs
+-- Chamado por proc_clear_run antes de deletar metadados do run.
+CREATE OR REPLACE PROCEDURE dag_engine.proc_cleanup_orphan_workers(p_run_id INT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_worker RECORD;
+BEGIN
+    FOR v_worker IN
+        SELECT conn_name FROM dag_engine.async_workers WHERE run_id = p_run_id
+    LOOP
+        BEGIN
+            PERFORM dblink_get_result(v_worker.conn_name);
+            PERFORM dblink_disconnect(v_worker.conn_name);
+        EXCEPTION WHEN OTHERS THEN NULL; END;
+    END LOOP;
+
+    DELETE FROM dag_engine.async_workers WHERE run_id = p_run_id;
+
+    UPDATE dag_engine.task_instances
+    SET status      = 'FAILED',
+        worker_conn = NULL,
+        error_text  = 'Worker órfão: conexão terminada pelo cleanup'
+    WHERE run_id = p_run_id AND status = 'RUNNING';
+
+    RAISE NOTICE '🧹 Workers órfãos do run_id % limpos.', p_run_id;
+END;
+$$;
+
+-- 9.13 proc_clear_run: sobrescreve versão anterior — inclui cleanup de workers órfãos
+DROP PROCEDURE IF EXISTS dag_engine.proc_clear_run(DATE);
+DROP PROCEDURE IF EXISTS dag_engine.proc_clear_run(DATE, BOOLEAN);
+CREATE OR REPLACE PROCEDURE dag_engine.proc_clear_run(p_dag_name TEXT, p_date DATE, p_verbose BOOLEAN DEFAULT TRUE)
+LANGUAGE plpgsql AS $$
+DECLARE v_run_id INT;
+BEGIN
+    SELECT run_id INTO v_run_id FROM dag_engine.dag_runs
+    WHERE dag_name = p_dag_name AND run_date = p_date;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Nenhuma execução encontrada para o DAG "%" na data %', p_dag_name, p_date;
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM dag_engine.dag_runs WHERE run_id = v_run_id AND status = 'RUNNING') THEN
+        RAISE EXCEPTION '🚫 Run de % está RUNNING. Interrompa o worker antes de limpar.', p_date;
+    END IF;
+
+    -- Fecha conexões dblink órfãs antes de deletar metadados
+    CALL dag_engine.proc_cleanup_orphan_workers(v_run_id);
+
+    DELETE FROM dag_medallion.brnz_state_transitions_snap WHERE run_id = v_run_id;
+    DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = v_run_id;
+    DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = v_run_id;
+
+    DELETE FROM dag_engine.state_transitions WHERE run_id = v_run_id;
+    DELETE FROM dag_engine.task_instances     WHERE run_id = v_run_id;
+    DELETE FROM dag_engine.dag_runs           WHERE run_id = v_run_id;
+
+    IF p_verbose THEN RAISE NOTICE '🗑️ Run de % limpada. Pronto para re-execução.', p_date; END IF;
+END;
+$$;

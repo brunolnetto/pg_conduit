@@ -1,0 +1,205 @@
+-- ==============================================================================
+-- pgflow engine — 01_bootstrap
+-- ==============================================================================
+-- Extensões (pg_cron opcional, dblink), schema dag_engine, tabela tasks,
+-- fn_build_call_sql, proc_noop, trigger anti-ciclo, table_layer_registry.
+-- ==============================================================================
+
+-- 1. Habilitamos extensões (pg_cron é opcional — requer shared_preload_libraries='pg_cron' no postgresql.conf)
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_cron;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE '⚠️  pg_cron não disponível (%). Agendamento automático desabilitado — chame fn_check_alerts() manualmente.', SQLERRM;
+END $$;
+CREATE EXTENSION IF NOT EXISTS dblink;
+
+CREATE SCHEMA IF NOT EXISTS dag_engine;
+
+-- 2. TABELA DE TAREFAS (A definição do nosso DAG Topológico)
+CREATE TABLE IF NOT EXISTS dag_engine.tasks (
+    task_id SERIAL PRIMARY KEY,
+    task_name VARCHAR(100) UNIQUE NOT NULL,
+    dag_name  VARCHAR(100),           -- nome do DAG/manifest ao qual esta task pertence
+    procedure_call TEXT NOT NULL, 
+    dependencies VARCHAR(100)[] DEFAULT '{}', -- Array de dependências topológicas (Quais tarefas precisam rodar antes?)
+    max_retries INT DEFAULT 0,
+    retry_delay_seconds INT DEFAULT 5,
+    medallion_layer VARCHAR(25),      -- NOVO: Camada Medallion (BRONZE, SILVER, GOLD, etc.)
+    sla_ms_override BIGINT DEFAULT NULL       -- NOVO: Âncora externa de SLA (manual)
+);
+
+-- Migração: garante coluna dag_name em tabelas que possam ter sido criadas antes deste campo
+ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS dag_name VARCHAR(100);
+ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS medallion_layer VARCHAR(25);
+ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS call_fn   TEXT;
+ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS call_args JSONB NOT NULL DEFAULT '["$1"]';
+ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS layer     TEXT;
+CREATE INDEX IF NOT EXISTS idx_tasks_dag_name ON dag_engine.tasks(dag_name);
+
+-- Migração 3: UNLOGGED para tabelas de estado transitório
+-- Reduz WAL em 60-80% para dados efêmeros por run (descartáveis em crash/catchup)
+-- As tabelas analíticas finais mantêm logging: dag_runs, dag_versions, fato_task_exec
+-- Cada ALTER é guardado: executa somente se a tabela ainda for LOGGED (p=permanent),
+-- evitando o AccessExclusiveLock desnecessário quando já é UNLOGGED (u).
+DO $$
+DECLARE r RECORD;
+BEGIN
+    FOR r IN
+        SELECT schemaname, tablename FROM (VALUES
+            ('dag_engine',    'task_instances'),
+            ('dag_engine',    'state_transitions'),
+            ('dag_engine',    'async_workers'),
+            ('dag_medallion', 'brnz_task_instances_snap'),
+            ('dag_medallion', 'brnz_state_transitions_snap')
+        ) AS t(schemaname, tablename)
+        JOIN pg_class c ON c.relname = t.tablename
+        JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.schemaname
+        WHERE c.relpersistence = 'p'   -- somente se ainda LOGGED
+    LOOP
+        EXECUTE format('ALTER TABLE %I.%I SET UNLOGGED', r.schemaname, r.tablename);
+    END LOOP;
+END $$;
+
+-- Trigger de sincronização: mantém procedure_call derivada de call_fn/call_args
+-- para retrocompatibilidade com views e procedures que ainda a referenciam.
+CREATE OR REPLACE FUNCTION dag_engine.trg_sync_procedure_call()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.call_fn IS NOT NULL THEN
+        NEW.procedure_call := 'CALL ' || NEW.call_fn || '(' ||
+            COALESCE(
+                (SELECT string_agg(arg #>> '{}', ', ' ORDER BY ordinality)
+                 FROM jsonb_array_elements(COALESCE(NEW.call_args, '["$1"]'::JSONB))
+                      WITH ORDINALITY AS arr(arg, ordinality)),
+                ''
+            ) || ')';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sync_procedure_call ON dag_engine.tasks;
+CREATE TRIGGER trg_sync_procedure_call
+BEFORE INSERT OR UPDATE OF call_fn, call_args ON dag_engine.tasks
+FOR EACH ROW EXECUTE PROCEDURE dag_engine.trg_sync_procedure_call();
+
+-- fn_build_call_sql: constrói o SQL de execução a partir de call_fn, call_args e p_date
+-- Substitui o REPLACE(procedure_call, '$1', ...) usado anteriormente em proc_run_dag.
+-- Detecta prokind via pg_proc: 'p' (procedure) → CALL, demais (função) → SELECT.
+-- Também aceita p_chunk_index + p_chunk_config para substituir o token $chunk_filter
+-- com o predicado de hash modular concreto quando method=hash.
+CREATE OR REPLACE FUNCTION dag_engine.fn_build_call_sql(
+    p_call_fn      TEXT,
+    p_call_args    JSONB,
+    p_date         DATE,
+    p_chunk_index  INT  DEFAULT NULL,
+    p_chunk_config JSONB DEFAULT NULL
+) RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_kind        CHAR;
+    v_args        TEXT;
+    v_chunk_filter TEXT := '';
+    v_column       TEXT;
+    v_buckets      INT;
+BEGIN
+    SELECT prokind INTO v_kind
+    FROM pg_catalog.pg_proc
+    WHERE proname = split_part(p_call_fn, '.', 2)
+      AND pronamespace = (SELECT oid FROM pg_namespace
+                          WHERE nspname = split_part(p_call_fn, '.', 1))
+      AND pronargs >= jsonb_array_length(COALESCE(p_call_args, '["$1"]'::JSONB))
+      AND (pronargs - pronargdefaults) <= jsonb_array_length(COALESCE(p_call_args, '["$1"]'::JSONB))
+    LIMIT 1;
+
+    -- Fallback: tenta sem qualificador de schema
+    IF v_kind IS NULL THEN
+        SELECT prokind INTO v_kind FROM pg_catalog.pg_proc
+        WHERE oid = p_call_fn::regproc;
+    END IF;
+
+    -- Constrói predicado de hash modular se method=hash
+    IF p_chunk_index IS NOT NULL
+       AND p_chunk_config IS NOT NULL
+       AND (p_chunk_config->>'method') = 'hash'
+    THEN
+        v_column  := p_chunk_config->>'column';
+        v_buckets := (p_chunk_config->>'buckets')::INT;
+        v_chunk_filter := format('hashtext(%I::text) %% %s = %s', v_column, v_buckets, p_chunk_index);
+    END IF;
+
+    v_args := COALESCE(
+        (SELECT string_agg(
+            REPLACE(
+                REPLACE(arg #>> '{}', '$1', quote_literal(p_date)),
+                '$chunk_filter', quote_literal(v_chunk_filter)
+            ),
+            ', '
+            ORDER BY ordinality
+        )
+        FROM jsonb_array_elements(COALESCE(p_call_args, '["$1"]'::JSONB))
+             WITH ORDINALITY AS arr(arg, ordinality)),
+        ''
+    );
+
+    -- 'p' = procedure → CALL; qualquer outro prokind (f/w/a) → SELECT
+    RETURN CASE v_kind
+        WHEN 'p' THEN 'CALL ' || p_call_fn || '(' || v_args || ')'
+        ELSE           'SELECT ' || p_call_fn || '(' || v_args || ')'
+    END;
+END;
+$$;
+
+-- proc_noop: stub para tasks de orquestração pura sem operação real (ex: 9_envio_relatorio).
+-- Aceita p_date opcionalmente para compatibilidade com call_args: ["$1"].
+CREATE OR REPLACE PROCEDURE dag_engine.proc_noop(p_date DATE DEFAULT NULL)
+LANGUAGE plpgsql AS $$
+BEGIN
+    -- Tarefa de orquestração pura: sem operação.
+    NULL;
+END;
+$$;
+
+-- Protege contra inserção de deadlocks e dependências circulares na arvore
+CREATE OR REPLACE FUNCTION dag_engine.trg_prevent_cycles() RETURNS TRIGGER AS $$
+DECLARE
+    v_has_cycle BOOLEAN;
+BEGIN
+    IF NEW.task_name = ANY(NEW.dependencies) THEN
+        RAISE EXCEPTION 'Acyclic DAG Error: % cannot depend on itself', NEW.task_name;
+    END IF;
+
+    WITH RECURSIVE dep_tree AS (
+        SELECT dep as ancestor, 1 AS depth FROM unnest(NEW.dependencies) as dep
+        UNION ALL
+        SELECT parent_dep as ancestor, dt.depth + 1
+        FROM dag_engine.tasks t
+        JOIN dep_tree dt ON dt.ancestor = t.task_name,
+        unnest(t.dependencies) as parent_dep
+        WHERE dt.depth < 100 -- Segurança adicional caso a view seja adulterada
+    )
+    SELECT EXISTS (SELECT 1 FROM dep_tree WHERE ancestor = NEW.task_name)
+    INTO v_has_cycle;
+
+    IF v_has_cycle THEN
+        RAISE EXCEPTION 'Acyclic DAG Error: Cyclic dependency detected for %!', NEW.task_name;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_check_cycles ON dag_engine.tasks;
+CREATE TRIGGER trg_check_cycles
+BEFORE INSERT OR UPDATE ON dag_engine.tasks
+FOR EACH ROW EXECUTE PROCEDURE dag_engine.trg_prevent_cycles();
+
+-- 2.2 TOPOLOGICAL SORTING (Ordens de Execução e Waves Paralelas)
+-- Mapeia a árvore gerando em quais "Layers" (Níveis) de paralelismo as tarefas podem correr independentes
+-- table_layer_registry: mapa de tabelas → camada medallion
+CREATE TABLE IF NOT EXISTS dag_engine.table_layer_registry (
+    table_schema TEXT NOT NULL,
+    table_name   TEXT NOT NULL,
+    layer        TEXT NOT NULL
+        CHECK (layer IN ('Bronze','Silver','Gold','Semantic')),
+    PRIMARY KEY (table_schema, table_name)
+);
