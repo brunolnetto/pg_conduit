@@ -495,6 +495,9 @@ DECLARE
     v_end        DATE := (DATE_TRUNC('month', p_date) + INTERVAL '1 month')::DATE;
     v_part_name  TEXT := 'fato_task_exec_' || TO_CHAR(p_date, 'YYYY_MM');
 BEGIN
+    -- Runs que terminam juntas (DAGs concorrentes, pgflow.trigger_dag) criariam a mesma
+    -- partição ao mesmo tempo ("already exists"): serializa a verificação + criação.
+    PERFORM pg_advisory_xact_lock(hashtext('dag_medallion.proc_ensure_partition'));
     IF NOT EXISTS (
         SELECT 1 FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace

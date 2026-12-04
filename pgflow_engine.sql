@@ -9,7 +9,7 @@
 -- Execute a partir de qualquer diretório: \ir resolve caminhos relativos a este arquivo.
 -- Cada objeto é definido uma única vez, num único módulo, depois de tudo que
 -- ele referencia. Ao criar um módulo, adicione-o aqui na posição correta.
--- Exemplos: examples/varejo_dw/
+-- Exemplos: examples/ (três domínios, cada um com vários DAGs e um orquestrador)
 -- ==============================================================================
 
 \ir engine/01_bootstrap.sql

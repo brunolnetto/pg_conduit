@@ -223,6 +223,7 @@ DECLARE
     v_expr     TEXT;
     v_key      TEXT;
     v_bad      TEXT;
+    v_child    TEXT;
 BEGIN
     IF jsonb_typeof(p_spec) = 'object' THEN
         SELECT string_agg(k, ', ') INTO v_bad
@@ -464,6 +465,36 @@ BEGIN
         RAISE EXCEPTION 'DAG Spec Error: task_name já pertence a outro DAG: %.', v_bad
             USING HINT = 'task_name é único em todo o motor. Renomeie a task (ex.: prefixe com o nome do DAG).';
     END IF;
+
+    -- DAG de DAGs: pgflow.trigger_dag recebe o DAG filho como literal; ele precisa
+    -- existir e não pode (direta ou indiretamente) disparar este DAG.
+    FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks) WHERE value->>'call_fn' = 'pgflow.trigger_dag' LOOP
+        v_child := v_task->'call_args'->0->>'literal';
+        IF v_child IS NULL THEN
+            RAISE EXCEPTION 'DAG Spec Error: a task "%" chama pgflow.trigger_dag sem o nome do DAG como 1º argumento literal.',
+                v_task->>'task_name'
+                USING HINT = 'Ex.: "call_args": [{"literal": "outro_dag"}, "$1"].';
+        END IF;
+        IF v_child = v_dag_name THEN
+            RAISE EXCEPTION 'DAG Spec Error: a task "%" dispara o próprio DAG "%".', v_task->>'task_name', v_dag_name;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions v WHERE v.dag_name = v_child AND v.is_active) THEN
+            RAISE EXCEPTION 'DAG Spec Error: a task "%" dispara o DAG "%", que não existe.', v_task->>'task_name', v_child
+                USING HINT = 'Faça o deploy dos DAGs disparados antes do DAG que os orquestra.';
+        END IF;
+        WITH RECURSIVE alcance(dag, caminho) AS (
+            SELECT v_child::TEXT, ARRAY[v_dag_name, v_child]::TEXT[]
+            UNION ALL
+            SELECT (t.call_args->0->>'literal')::TEXT, a.caminho || (t.call_args->0->>'literal')::TEXT
+            FROM dag_engine.tasks t JOIN alcance a ON t.dag_name = a.dag
+            WHERE t.call_fn = 'pgflow.trigger_dag'
+              AND NOT (t.call_args->0->>'literal') = ANY (a.caminho[2:])
+        )
+        SELECT array_to_string(caminho, ' → ') INTO v_bad FROM alcance WHERE dag = v_dag_name LIMIT 1;
+        IF v_bad IS NOT NULL THEN
+            RAISE EXCEPTION 'DAG Spec Error: ciclo entre DAGs: %.', v_bad;
+        END IF;
+    END LOOP;
 
     IF COALESCE((p_spec->>'allow_disconnected')::BOOLEAN, FALSE) IS FALSE THEN
         PERFORM dag_engine.fn_validate_single_graph(p_spec);

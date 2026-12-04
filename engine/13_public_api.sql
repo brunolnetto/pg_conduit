@@ -63,6 +63,67 @@ BEGIN
 END;
 $$;
 
+-- DAG de DAGs: usada como call_fn de uma task do orquestrador.
+--   {"task_name": "...", "call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "filho"}, "$1"]}
+-- Roda o DAG filho numa sessão própria (tasks executam dentro de uma função, onde o
+-- COMMIT interno de pgflow.run não é permitido), espera o fim e falha se ele falhar.
+-- Run filha já em SUCCESS no dia é reaproveitada; FAILED/DEADLOCK é refeita.
+-- A run filha herda o run_type da run do orquestrador e guarda parent_run_id.
+CREATE OR REPLACE PROCEDURE pgflow.trigger_dag(dag_name TEXT, run_date DATE)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_dag      TEXT := trigger_dag.dag_name;
+    v_date     DATE := trigger_dag.run_date;
+    v_parent   INT  := NULLIF(current_setting('pgflow.current_run_id', true), '')::INT;
+    v_run_type TEXT;
+    v_run_id   INT;
+    v_status   TEXT;
+    v_conn     TEXT := 'pgflow_trigger_' || pg_backend_pid();
+    v_err      TEXT;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions v WHERE v.dag_name = v_dag AND v.is_active) THEN
+        RAISE EXCEPTION 'DAG "%" não encontrado', v_dag USING HINT = 'Consulte pgflow.dags.';
+    END IF;
+    SELECT r.run_type INTO v_run_type FROM dag_engine.dag_runs r WHERE r.run_id = v_parent;
+
+    SELECT r.run_id, r.status INTO v_run_id, v_status
+    FROM dag_engine.dag_runs r WHERE r.dag_name = v_dag AND r.run_date = v_date;
+    IF v_status = 'SUCCESS' THEN
+        UPDATE dag_engine.dag_runs SET parent_run_id = COALESCE(v_parent, parent_run_id) WHERE run_id = v_run_id;
+        RAISE NOTICE '⏭️  DAG "%" já concluído em %: run reaproveitada.', v_dag, v_date;
+        RETURN;
+    ELSIF v_status = 'RUNNING' THEN
+        RAISE EXCEPTION 'DAG "%" já está RUNNING em %', v_dag, v_date
+            USING HINT = 'Outra run (ou um orquestrador concorrente) está processando o mesmo dia.';
+    END IF;
+
+    PERFORM dblink_connect(v_conn, dag_engine.fn_worker_dsn());
+    BEGIN
+        IF v_run_id IS NOT NULL THEN
+            PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_clear_run(%L, %L, FALSE)', v_dag, v_date));
+        END IF;
+        PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_run_dag(%L, %L, FALSE, %L, FALSE)',
+                                           v_dag, v_date, COALESCE(v_run_type, 'INCREMENTAL')));
+        PERFORM dblink_exec(v_conn, format(
+            'UPDATE dag_engine.dag_runs SET parent_run_id = %s WHERE dag_name = %L AND run_date = %L',
+            COALESCE(v_parent::TEXT, 'NULL'), v_dag, v_date));
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS v_err = MESSAGE_TEXT;
+        PERFORM dblink_disconnect(v_conn);
+        RAISE EXCEPTION 'Falha ao disparar o DAG "%" em %: %', v_dag, v_date, v_err;
+    END;
+    PERFORM dblink_disconnect(v_conn);
+
+    SELECT r.status, r.first_error INTO v_status, v_err
+    FROM pgflow.runs r WHERE r.dag_name = v_dag AND r.run_date = v_date;
+    IF v_status IS DISTINCT FROM 'SUCCESS' THEN
+        RAISE EXCEPTION 'DAG "%" terminou % em %: %', v_dag, COALESCE(v_status, 'sem run'), v_date,
+            COALESCE(v_err, 'sem erro registrado')
+            USING HINT = format('Detalhes: SELECT * FROM pgflow.run_status(%L, %L);', v_dag, v_date);
+    END IF;
+END;
+$$;
+
 -- ------------------------------------------------------------------------------
 -- Consulta
 -- ------------------------------------------------------------------------------
@@ -113,7 +174,8 @@ SELECT
     COUNT(*) FILTER (WHERE ti.status IN ('FAILED', 'UPSTREAM_FAILED'))  AS tasks_failed,
     COUNT(*) FILTER (WHERE ti.status IN ('PENDING', 'RUNNING'))         AS tasks_pending,
     (array_agg(ti.task_name || ': ' || ti.error_text ORDER BY ti.end_ts)
-        FILTER (WHERE ti.status = 'FAILED'))[1]                         AS first_error
+        FILTER (WHERE ti.status = 'FAILED'))[1]                         AS first_error,
+    r.parent_run_id
 FROM dag_engine.dag_runs r
 LEFT JOIN dag_engine.dag_versions v   ON v.version_id = r.version_id
 LEFT JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
@@ -210,11 +272,15 @@ COMMENT ON PROCEDURE pgflow.catchup(TEXT, DATE, DATE, BOOLEAN, INT) IS
     'ao final, falha com ERROR listando os dias que não terminaram em SUCCESS. '
     'version_id fixa uma versão histórica durante o backfill. Não chame dentro de BEGIN/COMMIT.';
 COMMENT ON PROCEDURE pgflow.clear_run(TEXT, DATE, BOOLEAN) IS
-    'Remove a run (e sua telemetria) de um dia para permitir reprocessá-lo. '
-    'Não desfaz dados de negócio: tasks devem ser idempotentes.';
+    'Remove a run (e sua telemetria) de um dia para permitir reprocessá-lo, junto com as runs '
+    'que ela disparou via pgflow.trigger_dag. Não desfaz dados de negócio: tasks devem ser idempotentes.';
 COMMENT ON PROCEDURE pgflow.reset_dag(TEXT, BOOLEAN) IS
     'Remove todo o estado de um DAG (runs, versões, tasks, telemetria, alertas, job pg_cron). '
     'Outros DAGs e as tabelas de negócio não são afetados.';
+COMMENT ON PROCEDURE pgflow.trigger_dag(TEXT, DATE) IS
+    'DAG de DAGs: use como call_fn de uma task para executar outro DAG na mesma data. '
+    'Espera o fim e falha se ele falhar; run filha já em SUCCESS é reaproveitada. '
+    'A run filha registra parent_run_id, e clear_run do orquestrador limpa também as runs filhas.';
 COMMENT ON FUNCTION pgflow.validate_spec(JSONB) IS
     'Dry-run: valida um manifest sem gravar nada. Retorna sem erro se pgflow.deploy aceitaria o spec.';
 COMMENT ON FUNCTION pgflow.run_status(TEXT, DATE) IS
@@ -226,7 +292,8 @@ COMMENT ON FUNCTION pgflow.diff_versions(INT, INT) IS
 COMMENT ON VIEW pgflow.dags IS
     'Um registro por DAG deployado: versão ativa, schedule, número de tasks e última run.';
 COMMENT ON VIEW pgflow.runs IS
-    'Um registro por run: status, versão, duração, contagem de tasks por estado e primeiro erro.';
+    'Um registro por run: status, versão, duração, contagem de tasks por estado, primeiro erro e, '
+    'para runs disparadas por pgflow.trigger_dag, a run do orquestrador (parent_run_id).';
 COMMENT ON VIEW pgflow.versions IS
     'Histórico de versões de todos os DAGs, com o spec publicado e a versão pai.';
 

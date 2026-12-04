@@ -56,6 +56,8 @@ DECLARE
     v_retry_delay INT;
     v_max_retries INT;
 BEGIN
+    -- Run corrente visível para a task (pgflow.trigger_dag liga a run filha a ela)
+    PERFORM set_config('pgflow.current_run_id', p_run_id::TEXT, true);
     EXECUTE p_sql;
 
     UPDATE dag_engine.task_instances
