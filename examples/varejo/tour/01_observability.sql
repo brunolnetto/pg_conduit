@@ -18,7 +18,8 @@ FROM dag_medallion.gold_pipeline_health;
 
 SELECT * 
 FROM dag_medallion.gold_critical_path 
-ORDER BY topological_layer ASC, pct_pipeline_time DESC;
+WHERE dag_name LIKE 'varejo%'
+ORDER BY dag_name, topological_layer ASC, pct_pipeline_time DESC;
 
 SELECT * 
 FROM dag_medallion.gold_performance_timelapse 

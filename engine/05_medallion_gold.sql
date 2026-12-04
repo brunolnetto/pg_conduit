@@ -119,11 +119,14 @@ ORDER BY total_failures DESC;
 
 -- ============================================================
 -- GOLD 4: Critical Path Analysis
+-- Grão por DAG: pct_pipeline_time e critical_flag são relativos às tasks do mesmo
+-- DAG (o DAG vem da run, então tasks já removidas do spec continuam no seu DAG).
 -- ============================================================
 DROP VIEW IF EXISTS dag_medallion.gold_critical_path CASCADE;
 CREATE OR REPLACE VIEW dag_medallion.gold_critical_path AS
 WITH per_run AS (
     SELECT
+        dr.dag_name,
         f.run_date,
         f.task_name,
         dt.topological_layer,
@@ -132,27 +135,29 @@ WITH per_run AS (
         f.queue_wait_ms,
         f.queue_wait_ms + f.duration_ms                         AS cumulative_ms
     FROM dag_medallion.fato_task_exec f
+    JOIN dag_engine.dag_runs dr    ON dr.run_id = f.run_id
     JOIN dag_medallion.dim_task dt ON dt.task_sk = f.task_sk
     WHERE f.final_status = 'SUCCESS'
 ),
 aggregated AS (
     SELECT
+        dag_name,
         task_name,
         topological_layer,
         is_leaf,
         ROUND(AVG(duration_ms), 2)       AS avg_duration_ms,
         ROUND(AVG(queue_wait_ms), 2)     AS avg_queue_wait_ms,
         ROUND(AVG(cumulative_ms), 2)     AS avg_cumulative_ms,
-        ROUND(AVG(duration_ms) / NULLIF(SUM(AVG(duration_ms)) OVER (), 0) * 100, 2)
+        ROUND(AVG(duration_ms) / NULLIF(SUM(AVG(duration_ms)) OVER (PARTITION BY dag_name), 0) * 100, 2)
                                          AS pct_pipeline_time
     FROM per_run
-    GROUP BY task_name, topological_layer, is_leaf
+    GROUP BY dag_name, task_name, topological_layer, is_leaf
 )
 SELECT *,
-    CASE WHEN pct_pipeline_time = MAX(pct_pipeline_time) OVER ()
+    CASE WHEN pct_pipeline_time = MAX(pct_pipeline_time) OVER (PARTITION BY dag_name)
          THEN '⭐ CRITICAL PATH' ELSE '' END AS critical_flag
 FROM aggregated
-ORDER BY topological_layer, avg_duration_ms DESC;
+ORDER BY dag_name, topological_layer, avg_duration_ms DESC;
 
 -- ============================================================
 -- GOLD 5: Blast Radius cascades down (Topologia Corrente)

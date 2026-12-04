@@ -176,7 +176,8 @@ ORDER BY dag_name, week_start DESC;
 -- ============================================================
 -- SEMANTIC 3: Monthly SLA Delivery — entrega mensal vs SLA
 -- ============================================================
--- Grain: 1 linha por (dag_name, mês).
+-- Grain: 1 linha por (dag_name, mês). SLA e saúde são agregados só com as tasks
+-- do próprio DAG (o DAG vem da run, ou da versão no caso do array de saúde).
 -- Uso: relatório mensal para diretoria / revisão de SLA contratual.
 CREATE OR REPLACE VIEW dag_semantic.rpt_monthly_sla_delivery AS
 WITH monthly_runs AS (
@@ -194,13 +195,15 @@ WITH monthly_runs AS (
 ),
 -- Contagem histórica total de runs por task — guarda min_runs_for_sla (10)
 task_run_count AS (
-    SELECT task_name, COUNT(*) AS total_historical_runs
-    FROM dag_medallion.fato_task_exec
-    WHERE run_type = 'INCREMENTAL'
-    GROUP BY task_name
+    SELECT dr.dag_name, f.task_name, COUNT(*) AS total_historical_runs
+    FROM dag_medallion.fato_task_exec f
+    JOIN dag_engine.dag_runs dr ON dr.run_id = f.run_id
+    WHERE f.run_type = 'INCREMENTAL'
+    GROUP BY dr.dag_name, f.task_name
 ),
 monthly_sla AS (
     SELECT
+        dr.dag_name,
         DATE_TRUNC('month', sb.run_date)::DATE                          AS mes_referencia,
         sb.task_name,
         COUNT(*) FILTER (WHERE sb.sla_status != '🟢 DENTRO DO SLA')    AS breach_count,
@@ -209,10 +212,16 @@ monthly_sla AS (
             100.0 * COUNT(*) FILTER (WHERE sb.sla_status != '🟢 DENTRO DO SLA') / COUNT(*), 2
         )                                                               AS breach_rate_pct
     FROM dag_medallion.mgold_sla_breach sb
-    GROUP BY DATE_TRUNC('month', sb.run_date)::DATE, sb.task_name
+    -- gold_sla_breach não tem run_id: a execução SUCCESS do mesmo (run_date, task_name)
+    -- é única (índice único de mgold_sla_breach) e leva à run e ao DAG
+    JOIN dag_medallion.fato_task_exec f
+      ON f.run_date = sb.run_date AND f.task_name = sb.task_name AND f.final_status = 'SUCCESS'
+    JOIN dag_engine.dag_runs dr ON dr.run_id = f.run_id
+    GROUP BY dr.dag_name, DATE_TRUNC('month', sb.run_date)::DATE, sb.task_name
 ),
 agg_sla AS (
     SELECT
+        m.dag_name,
         m.mes_referencia,
         -- Apenas tasks com baseline estável (≥ 10 runs históricas em fato_task_exec)
         COUNT(DISTINCT m.task_name) FILTER (
@@ -236,20 +245,22 @@ agg_sla AS (
               ), 0), 2
         )                                                               AS tasks_dentro_sla_pct
     FROM monthly_sla m
-    LEFT JOIN task_run_count trc ON trc.task_name = m.task_name
-    GROUP BY m.mes_referencia
+    LEFT JOIN task_run_count trc ON trc.dag_name = m.dag_name AND trc.task_name = m.task_name
+    GROUP BY m.dag_name, m.mes_referencia
 ),
 agg_health AS (
     SELECT
+        v.dag_name,
         h.mes_referencia,
         ROUND(AVG(h.score_medio_mes), 2)                                AS avg_health_score,
         ROUND(MIN(h.score_minimo_mes), 2)                               AS min_health_score,
         COUNT(DISTINCT h.task_name)                                     AS tasks_monitoradas
     FROM dag_medallion.task_health_array_mensal h
+    JOIN dag_engine.dag_versions v ON v.version_id = h.version_id
     -- Exclui tasks em calibração; usa mview para performance
     JOIN dag_medallion.mgold_pipeline_health gph ON gph.task_name = h.task_name
     WHERE gph.health_label != '🔵 CALIBRANDO'
-    GROUP BY h.mes_referencia
+    GROUP BY v.dag_name, h.mes_referencia
 )
 SELECT
     mr.dag_name,
@@ -271,8 +282,8 @@ SELECT
         ELSE                                                                 '🔴 SLA Violado'
     END                                                                 AS commitment_status
 FROM monthly_runs mr
-LEFT JOIN agg_sla  asl ON asl.mes_referencia = mr.mes_referencia
-LEFT JOIN agg_health ah ON ah.mes_referencia = mr.mes_referencia
+LEFT JOIN agg_sla    asl ON asl.dag_name = mr.dag_name AND asl.mes_referencia = mr.mes_referencia
+LEFT JOIN agg_health ah  ON ah.dag_name  = mr.dag_name AND ah.mes_referencia  = mr.mes_referencia
 ORDER BY mr.dag_name, mr.mes_referencia DESC;
 
 -- ============================================================

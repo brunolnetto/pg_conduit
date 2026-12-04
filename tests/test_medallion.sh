@@ -452,9 +452,9 @@ expect_value "gold_error_taxonomy: percentuais somam 100" "100.00" \
 expect_value "gold_critical_path: md_slow é a task mais cara do md_fan" "md_slow" \
     "SELECT task_name FROM dag_medallion.gold_critical_path WHERE task_name IN ('md_extract','md_clean_a','md_clean_b','md_slow','md_join')
      ORDER BY pct_pipeline_time DESC LIMIT 1"
-expect_value "gold_critical_path: md_slow média entre 400 e 800 ms; exatamente 1 CRITICAL PATH" "true|1" \
+expect_value "gold_critical_path: md_slow média entre 400 e 800 ms; é o único CRITICAL PATH de md_fan" "true|md_slow" \
     "SELECT (SELECT avg_duration_ms BETWEEN 400 AND 900 AND avg_cumulative_ms > avg_duration_ms FROM dag_medallion.gold_critical_path WHERE task_name = 'md_slow')
-     || '|' || (SELECT COUNT(*) FROM dag_medallion.gold_critical_path WHERE critical_flag = '⭐ CRITICAL PATH')"
+     || '|' || (SELECT string_agg(task_name, ',') FROM dag_medallion.gold_critical_path WHERE dag_name = 'md_fan' AND critical_flag = '⭐ CRITICAL PATH')"
 
 expect_value "gold_blast_radius: md_extract derruba 4 tasks em até 2 hops, sem falhas" "4|2|0|0.00" \
     "SELECT downstream_count || '|' || max_cascade_depth || '|' || historical_failures || '|' || risk_score
@@ -585,6 +585,30 @@ expect_value "gold_cross_run_correlation: total do pipeline é o da run, não o 
      FROM dag_medallion.gold_cross_run_correlation WHERE task_a = 'md_extract' AND task_b = 'md_slow'"
 expect_value "mgold_cross_run_correlation materializa o par de md_twin (índice único por DAG)" "md_twin|md_twin_a|md_twin_b" \
     "SELECT dag_name || '|' || task_a || '|' || task_b FROM dag_medallion.mgold_cross_run_correlation WHERE dag_name = 'md_twin'"
+expect_value "gold_critical_path: um CRITICAL PATH por DAG; percentuais somam 100 dentro de cada DAG" "md_fan:1:true|md_twin:1:true" \
+    "SELECT string_agg(dag_name || ':' || n || ':' || (ABS(pct - 100) <= 0.05), '|' ORDER BY dag_name)
+     FROM (SELECT dag_name, COUNT(*) FILTER (WHERE critical_flag <> '') AS n, SUM(pct_pipeline_time) AS pct
+           FROM dag_medallion.gold_critical_path WHERE dag_name IN ('md_fan', 'md_twin') GROUP BY dag_name) x"
+expect_value "gold_critical_path: md_twin aparece com as próprias tasks, sob o próprio dag_name" "md_twin_a,md_twin_b" \
+    "SELECT string_agg(task_name, ',' ORDER BY task_name) FROM dag_medallion.gold_critical_path WHERE dag_name = 'md_twin'"
+
+for d in 2023-03-21 2023-03-22 2023-03-23; do
+    sql "CALL pgflow.run('md_twin', '$d')" >/dev/null
+done
+expect_value "rpt_monthly_sla_delivery: md_twin (3 runs INCREMENTAL em março) só conta as próprias tasks" "3|2" \
+    "SELECT total_runs || '|' || tasks_calibrating FROM dag_semantic.rpt_monthly_sla_delivery
+     WHERE dag_name = 'md_twin' AND mes_referencia = '2023-03-01'"
+expect_value "rpt_monthly_sla_delivery: md_fan no mesmo mês não herda as tasks de md_twin" "t" \
+    "SELECT r.tasks_calibrating = (SELECT COUNT(*) FROM (
+                SELECT f.task_name FROM dag_medallion.fato_task_exec f JOIN dag_engine.dag_runs dr USING (run_id)
+                WHERE dr.dag_name = 'md_fan' AND f.run_type = 'INCREMENTAL'
+                  AND f.task_name IN (SELECT task_name FROM dag_medallion.mgold_sla_breach WHERE run_date >= '2023-03-01' AND run_date < '2023-04-01')
+                GROUP BY f.task_name HAVING COUNT(*) < 10) x)
+     FROM dag_semantic.rpt_monthly_sla_delivery r WHERE r.dag_name = 'md_fan' AND r.mes_referencia = '2023-03-01'"
+expect_value "rpt_monthly_sla_delivery: SLA e saúde diferem entre os DAGs do mesmo mês" "2" \
+    "SELECT COUNT(DISTINCT (tasks_calibrating, avg_health_score)) FROM dag_semantic.rpt_monthly_sla_delivery
+     WHERE dag_name IN ('md_fan', 'md_twin') AND mes_referencia = '2023-03-01'"
+
 expect_value "v_throughput_metrics: uma linha por DAG no mesmo dia, sem somar os dois" "md_fan:5|md_twin:2" \
     "SELECT string_agg(dag_name || ':' || tasks_total, '|' ORDER BY dag_name)
      FROM dag_engine.v_throughput_metrics WHERE run_date = '2023-03-02'"
