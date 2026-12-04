@@ -36,4 +36,6 @@ jobs:
         run: ./scripts/validate_all.sh
       - name: Show log on failure
         if: failure()
-        run: tail -n 200 validation_log.txt
+        run: |
+          grep -B1 -A8 "❌" validation_log.txt | head -n 200
+          tail -n 60 validation_log.txt
