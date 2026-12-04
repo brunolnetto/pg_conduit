@@ -47,9 +47,16 @@ Uma task do orquestrador dispara outro DAG na mesma data:
 ### `varejo` — data warehouse de um varejo
 
 - **Raw:** `origem_cliente`, `origem_produto`, `origem_venda`.
-- **`varejo_dimensoes`:** snapshot diário de clientes, SCD1, SCD2 (gap-and-island a partir
-  dos snapshots) e SCD3 de produtos. Duas componentes independentes
-  (`"allow_disconnected": true`).
+- **`varejo_dimensoes`:** snapshot diário de clientes, SCD1, SCD2 e SCD3 de produtos. A SCD2
+  tem duas derivações: incremental a partir do OLTP (`dim_cliente_type2`) e reconstrução por
+  gap-and-island dos snapshots (`view_reconstrucao_scd2`). A task `reconciliar_scd2` depende
+  das duas e falha se as versões vigentes na data da run divergirem. As demais tasks são
+  independentes (`"allow_disconnected": true`).
+  - **Limitação de reprocessamento:** snapshot e SCD2 leem o OLTP **atual**, não o estado do
+    dia. Reprocessar uma data passada (`clear_run` + run, ou catchup) depois de mudanças no
+    OLTP grava no snapshot daquele dia o estado de hoje. A reconciliação roda sempre,
+    inclusive em `BACKFILL`; nesse caso uma divergência sinaliza a limitação, e o erro diz
+    isso. Fonte fiel ao dia exigiria CDC ou um dump diário do OLTP.
 - **`varejo_vendas`:** fato de vendas com SK resolvida *point-in-time* na SCD2, atividade
   acumulada (array + bitmap de 32 dias), vendas mensais em array posicional e uma OBT diária.
 - **`varejo_engajamento`:** fato de atividade (cliente × dia com compra) e tabela cumulativa

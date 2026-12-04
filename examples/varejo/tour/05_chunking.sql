@@ -24,7 +24,9 @@ CALL pgflow.deploy('{
     {"task_name": "upsert_clientes_scd1", "call_fn": "varejo.proc_upsert_clientes_scd1",
      "call_args": [], "medallion_layer": "BRONZE"},
     {"task_name": "upsert_clientes_scd2", "call_fn": "varejo.proc_upsert_clientes_scd2",
-     "medallion_layer": "SILVER", "dependencies": ["snapshot_clientes", "upsert_clientes_scd1"]},
+     "medallion_layer": "SILVER"},
+    {"task_name": "reconciliar_scd2", "call_fn": "varejo.proc_reconciliar_scd2",
+     "medallion_layer": "SILVER", "dependencies": ["snapshot_clientes", "upsert_clientes_scd2"]},
     {"task_name": "upsert_produtos_scd3", "call_fn": "varejo.proc_upsert_produtos_scd3",
      "medallion_layer": "SILVER"}
     ]

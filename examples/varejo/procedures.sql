@@ -8,6 +8,7 @@
 --     snapshot_clientes      → varejo.proc_snapshot_clientes(date, filter)
 --     upsert_clientes_scd1   → varejo.proc_upsert_clientes_scd1()
 --     upsert_clientes_scd2   → varejo.proc_upsert_clientes_scd2(date)
+--     reconciliar_scd2       → varejo.proc_reconciliar_scd2(date)
 --     upsert_produtos_scd3   → varejo.proc_upsert_produtos_scd3(date)
 --   DAG varejo_vendas
 --     ingestao_fato_vendas   → varejo.proc_ingestao_fato_vendas(date)
@@ -90,8 +91,10 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- Procedure Incremental SCD2
--- Toca APENAS nos clientes que mudaram ou são novos.
+-- Procedure Incremental SCD2 (Fast-Forward a partir do OLTP)
+-- Toca APENAS nos clientes que mudaram ou são novos. Não lê os snapshots: a
+-- reconstrução por gap-and-island deles (view_reconstrucao_scd2, abaixo) é a
+-- segunda derivação, comparada com esta por proc_reconciliar_scd2.
 CREATE OR REPLACE PROCEDURE varejo.proc_upsert_clientes_scd2(p_data_processamento DATE)
 LANGUAGE plpgsql
 AS $$
@@ -182,6 +185,8 @@ $$;
 
 -- View Gap-And-Island: Reconstrói o SCD2 a partir dos snapshots brutos acumulados.
 -- Nenhuma dependência da dim_cliente_type2 — prova que o padrão funciona do zero.
+-- ativo/data_fim são relativos ao snapshot mais recente da tabela, não a uma data:
+-- para comparar com a dim num dia específico, use as versões vigentes naquele dia.
 CREATE OR REPLACE VIEW varejo.view_reconstrucao_scd2 AS
 WITH streak_started AS (
     -- 1. Detecta a "quebra" (Gap) comparando o estado de hoje com o de ontem
@@ -212,6 +217,58 @@ SELECT
          ELSE FALSE END AS ativo
 FROM streak_identified
 GROUP BY cliente_id, streak_id;
+
+-- Reconciliação das duas derivações da SCD2 (task reconciliar_scd2 de varejo_dimensoes):
+-- a dim incremental (OLTP) e a reconstrução por gap-and-island (snapshots) precisam ter
+-- as mesmas versões vigentes na data da run. Compara só (cliente_id, properties,
+-- data_inicio): ativo/data_fim da view dependem do snapshot mais recente, e reprocessar
+-- uma data antiga faria a view "ver o futuro" em relação à run.
+CREATE OR REPLACE PROCEDURE varejo.proc_reconciliar_scd2(p_data DATE)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_vigentes INT;
+    v_so_dim   INT;
+    v_so_view  INT;
+    v_exemplo  TEXT;
+BEGIN
+    WITH dim AS (
+        SELECT cliente_id, properties, data_inicio FROM varejo.dim_cliente_type2
+        WHERE data_inicio <= p_data AND (data_fim IS NULL OR data_fim >= p_data)
+    ),
+    reconstrucao AS (
+        SELECT cliente_id, properties, data_inicio FROM varejo.view_reconstrucao_scd2
+        WHERE data_inicio <= p_data AND (data_fim IS NULL OR data_fim >= p_data)
+    ),
+    comparacao AS (
+        SELECT COALESCE(d.cliente_id, r.cliente_id) AS cliente_id,
+               COALESCE(d.properties, r.properties) AS properties,
+               COALESCE(d.data_inicio, r.data_inicio) AS data_inicio,
+               d.cliente_id IS NOT NULL AS na_dim,
+               r.cliente_id IS NOT NULL AS na_reconstrucao
+        FROM dim d
+        FULL JOIN reconstrucao r
+          ON (r.cliente_id, r.properties, r.data_inicio) = (d.cliente_id, d.properties, d.data_inicio)
+    )
+    SELECT COUNT(*) FILTER (WHERE na_dim),
+           COUNT(*) FILTER (WHERE NOT na_reconstrucao),
+           COUNT(*) FILTER (WHERE NOT na_dim),
+           (array_agg(format('cliente %s: %s desde %s só na %s', cliente_id, properties, data_inicio,
+                             CASE WHEN na_dim THEN 'dim' ELSE 'reconstrução' END)
+                      ORDER BY cliente_id, na_dim DESC) FILTER (WHERE NOT (na_dim AND na_reconstrucao)))[1]
+    INTO v_vigentes, v_so_dim, v_so_view, v_exemplo
+    FROM comparacao;
+
+    IF v_so_dim + v_so_view > 0 THEN
+        RAISE EXCEPTION 'SCD2 divergente em %: % versão(ões) só na dim, % só na reconstrução (ex.: %)',
+            p_data, v_so_dim, v_so_view, v_exemplo
+            USING HINT = 'Snapshot e SCD2 leem o OLTP atual: reprocessar uma data passada depois de '
+                      || 'mudanças no OLTP grava no snapshot daquele dia o estado de hoje. Ver o README '
+                      || 'de examples/ (varejo_dimensoes).';
+    END IF;
+
+    PERFORM pgflow.report_rows(v_vigentes);
+END;
+$$;
 
 -- ==============================================================================
 -- SCD TYPE 3: HISTÓRICO LIMITADO (COLUNA ANTERIOR - PRODUTO)
