@@ -520,8 +520,9 @@ CREATE OR REPLACE PROCEDURE dag_medallion.proc_run_medallion(p_run_id INT)
 LANGUAGE plpgsql AS $$
 DECLARE
     v_run_date DATE;
+    v_run_type TEXT;
 BEGIN
-    SELECT run_date INTO v_run_date FROM dag_engine.dag_runs WHERE run_id = p_run_id;
+    SELECT run_date, run_type INTO v_run_date, v_run_type FROM dag_engine.dag_runs WHERE run_id = p_run_id;
 
     -- Melhoria 4: garante partição do mês antes de qualquer escrita
     CALL dag_medallion.proc_ensure_partition(v_run_date);
@@ -531,9 +532,26 @@ BEGIN
     CALL dag_medallion.proc_upsert_health_cumulative(p_run_id);  -- NOVO (DATINT)
     CALL dag_medallion.proc_upsert_health_array(p_run_id);       -- NOVO (DATINT)
     CALL dag_medallion.proc_upsert_dim_run(p_run_id);             -- dim_run Silver
-    CALL dag_medallion.proc_populate_dim_dependency_edge();       -- dim_dependency_edge Silver
-    CALL dag_medallion.proc_refresh_gold_views();                -- Melhoria 6: refresh mat views
-    CALL dag_semantic.proc_refresh_dashboard_config();           -- Semantic: atualiza config do dashboard
+
+    -- Backfill: as partes globais (arestas, views gold sobre todo o histórico, dashboard)
+    -- são refeitas uma vez no fim do catchup (proc_refresh_global_telemetry), não a cada
+    -- dia; o relatório de plantão não se aplica a dias históricos.
+    IF v_run_type = 'BACKFILL' THEN
+        RETURN;
+    END IF;
+    CALL dag_medallion.proc_refresh_global_telemetry();
     CALL dag_semantic.proc_emit_reports(p_run_id);               -- Semantic: emite relatório oncall
+END;
+$$;
+
+-- Partes da telemetria que não dependem de uma run: arestas de dependência, views gold
+-- materializadas e datas do dashboard. Chamada por proc_run_medallion (runs não-BACKFILL)
+-- e uma vez no fim de proc_catchup.
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_refresh_global_telemetry()
+LANGUAGE plpgsql AS $$
+BEGIN
+    CALL dag_medallion.proc_populate_dim_dependency_edge();       -- dim_dependency_edge Silver
+    CALL dag_medallion.proc_refresh_gold_views();                -- refresh das mat views gold
+    CALL dag_semantic.proc_refresh_dashboard_config();           -- datas do dashboard
 END;
 $$;

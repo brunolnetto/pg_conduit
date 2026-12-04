@@ -248,6 +248,9 @@ DECLARE
     v_pending_count INT;
     v_dispatched    INT;
     v_collected     INT;
+    -- Polling adaptativo: 5 ms logo após uma mudança, dobrando até 50 ms enquanto
+    -- nada termina (waves de tasks curtas não esperam 50 ms cada).
+    v_sleep         NUMERIC := 0.005;
     v_status        TEXT;
     v_error         TEXT;
 BEGIN
@@ -309,7 +312,7 @@ BEGIN
                 END IF;
             END IF;
         END LOOP;
-        IF v_collected > 0 THEN COMMIT; END IF;
+        IF v_collected > 0 THEN COMMIT; v_sleep := 0.005; END IF;
 
         -- FASE 2: Há workers ainda em voo mas nenhum terminou — cancela os que
         -- excederam dag_engine.worker_timeout e aguarda 50ms
@@ -317,7 +320,8 @@ BEGIN
             SELECT 1 FROM dag_engine.async_workers WHERE run_id = v_run_id
         ) THEN
             CALL dag_engine.proc_collect_workers(v_run_id, p_verbose);
-            PERFORM pg_sleep(0.05);
+            PERFORM pg_sleep(v_sleep);
+            v_sleep := LEAST(v_sleep * 2, 0.05);
             CONTINUE;
         END IF;
 
@@ -362,13 +366,15 @@ BEGIN
 
         IF v_dispatched > 0 THEN
             COMMIT;
+            v_sleep := 0.005;
             CONTINUE;
         END IF;
 
         -- FASE 4: Nada coletado, nada despachado — avalia estado final
         IF EXISTS (SELECT 1 FROM dag_engine.async_workers WHERE run_id = v_run_id) THEN
             -- Workers ainda em voo (busy); aguarda próxima iteração
-            PERFORM pg_sleep(0.05);
+            PERFORM pg_sleep(v_sleep);
+            v_sleep := LEAST(v_sleep * 2, 0.05);
             CONTINUE;
         END IF;
 

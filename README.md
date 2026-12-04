@@ -302,6 +302,9 @@ so they stay queryable. `raise_on_failure => false` only records the status.
 
 `pgflow.catchup` processes the whole range, then raises one `ERROR` listing the failed
 dates. Dates already `SUCCESS` are skipped, so re-running it retries only the failures.
+Backfill runs record their own telemetry but skip the global part (gold materialized
+views, dependency edges, dashboard dates, on-call report); the catchup refreshes it once
+at the end, including for child runs triggered by an orchestrator.
 
 A failed task marks every downstream task `UPSTREAM_FAILED`; independent branches go on.
 
