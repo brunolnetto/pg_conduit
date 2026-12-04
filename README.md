@@ -55,34 +55,61 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 
 ```text
 .
-├── docker-compose.yaml         # PostgreSQL runtime environment
-├── pgflow_engine.sql           # Main engine + medallion + semantic SQL objects
-└── scripts/
-    ├── setup_database.sql      # Creates/initializes demo schemas
-    ├── setup_varejo.sql        # Retail domain sample setup
-    └── validate_all.sh         # Parallelized SQL validation script
+├── pgflow_engine.sql           # Entry point: loads engine/ modules in dependency order (idempotent)
+├── engine/
+│   ├── 01_bootstrap.sql        # Extensions, dag_engine schema, tasks, call builder, cycle guard
+│   ├── 02_runtime_tables.sql   # dag_runs, task_instances, state_transitions, dag_versions
+│   ├── 03_runner_helpers.sql   # Schedule helper, task health/percentile views, spec validation
+│   ├── 04_medallion_bronze_silver.sql
+│   ├── 05_medallion_gold.sql   # Gold views, materialized views, partitioning, proc_run_medallion
+│   ├── 06_semantic.sql         # dag_semantic reports and views
+│   ├── 07_versioning.sql       # Semver, proc_deploy_dag, version diff/lineage
+│   ├── 08_lineage_mermaid.sql  # Table lineage, topological sort, Mermaid rendering
+│   ├── 09_catchup.sql          # Backfill
+│   ├── 10_async_workers.sql    # Worker wrapper, chunking, proc_load_dag_spec
+│   ├── 11_scheduler_runner.sql # pg_cron registration, dblink dispatch, proc_run_dag, clear run
+│   └── 12_proactive_observability.sql  # Queue depth, throughput, alerts
+├── examples/                   # One DAG per course lesson — see examples/README.md
+│   ├── <example>/
+│   │   ├── setup.sql           # Raw data: the lesson's own schema + seed
+│   │   ├── procedures.sql      # Derived layers (one procedure per task)
+│   │   ├── dag.sql             # proc_deploy_dag + run/backfill
+│   │   ├── analise.sql         # The lesson's queries/assertions on derived data
+│   │   └── run_all.sql         # setup → procedures → dag → analise
+│   ├── varejo_dw/              # Lesson 08 (+ tour/ of engine features)
+│   ├── atividade_acumulada/    # Lesson 05
+│   ├── tabelas_ponte/          # Lesson 07
+│   └── grafo_social/           # Lesson 09
+├── scripts/
+│   ├── setup_database.sql      # Resets schemas; loads every example's raw + procedures
+│   ├── setup_biblioteca.sql    # Lesson 03 schema (DDL only, no DAG)
+│   └── validate_all.sh         # End-to-end validation (reset → engine ×2 → all examples → invariants)
+├── docker/initdb/              # First-boot init scripts for the container
+├── Dockerfile                  # postgres:15 + pg_cron (preloaded) + dblink
+└── docker-compose.yaml
 ```
 
 ---
 
 ## Prerequisites
 
-- Docker + Docker Compose
-- PostgreSQL with support for:
-  - `pg_cron` (required for scheduling)
-  - `dblink` (required async fallback)
-  - `pg_background` (optional, preferred async worker path)
+- Docker + Docker Compose (the bundled `Dockerfile` provides everything below), or
+- PostgreSQL 15+ with:
+  - `dblink` (required: async task workers)
+  - `pg_cron` (optional: automatic scheduling; without it, DAGs run only when called)
+  - `pg_background` (optional, preferred async worker path; not included in the image)
 
-> `pg_cron` must be present in `shared_preload_libraries` in `postgresql.conf`.
+> `pg_cron` must be present in `shared_preload_libraries`, and `cron.database_name`
+> must point to the pgflow database. The `Dockerfile` already configures both.
 
 ---
 
 ## Quick Start
 
-### 1) Start PostgreSQL container
+### 1) Build and start PostgreSQL
 
 ```bash
-docker-compose up -d
+docker compose up -d --build
 ```
 
 From `docker-compose.yaml`:
@@ -91,19 +118,50 @@ From `docker-compose.yaml`:
 - User: `aluno`
 - Password: `modelagem_password`
 
-### 2) Initialize database objects
+The repository is mounted read-only at `/pgflow`. On the **first** start (empty volume)
+the container runs `scripts/setup_database.sql` (raw data + procedures of every
+example) and then `pgflow_engine.sql`.
+To re-run initialization from scratch: `docker compose down -v && docker compose up -d --build`.
 
-Load SQL files into the running database (example with `psql`):
+### 2) Run the examples
+
+Each example turns a lesson of the data-modelling course into a DAG: the lesson's
+raw seed is the only input, and every intermediate layer is derived by DAG tasks.
+
+| Example | Lesson | DAG | Raw → derived |
+|---|---|---|---|
+| `varejo_dw` | 08 Fact & dimension in practice | `daily_varejo_dw` | OLTP sales/customers → SCD1/2/3, facts, cumulative arrays/bitmaps, gold OBT |
+| `atividade_acumulada` | 05 Fact vs cumulative tables | `atividade_acumulada_diaria` | Retail sales → activity fact → cumulative table → engagement buckets |
+| `tabelas_ponte` | 07 Bridge tables | `tabelas_ponte_diaria` | Fact + bridge → allocation via bridge ∥ via arrays → reconciliation |
+| `grafo_social` | 09 Graph modelling | `grafo_social` | Social OLTP → vertices (3 parallel) → edges (5 parallel) → validation |
 
 ```bash
-psql -h localhost -U aluno -d curso_modelagem -f pgflow_engine.sql
-psql -h localhost -U aluno -d curso_modelagem -f scripts/setup_database.sql
+docker exec -i curso_modelagem_postgres \
+  psql -U aluno -d curso_modelagem -v ON_ERROR_STOP=1 -f /pgflow/examples/varejo_dw/run_all.sql
 ```
 
-### 3) Validate setup
+`run_all.sql` rebuilds the example from its raw seed. `atividade_acumulada` reads the
+retail raw data, so run `varejo_dw/setup.sql` (or `scripts/setup_database.sql`) first.
+Each `dag.sql` starts with `proc_reset_dag`, so examples can be re-run independently
+without touching other DAGs. Details: [`examples/README.md`](examples/README.md).
+
+### 3) Validate
 
 ```bash
 ./scripts/validate_all.sh
+```
+
+### Without Docker
+
+`pgflow_engine.sql` and `run_all.sql` use `\ir`, so they work from any directory:
+
+```bash
+export PGHOST=localhost PGUSER=aluno PGDATABASE=curso_modelagem
+psql -v ON_ERROR_STOP=1 -f pgflow_engine.sql
+psql -v ON_ERROR_STOP=1 -f examples/varejo_dw/run_all.sql
+psql -v ON_ERROR_STOP=1 -f examples/atividade_acumulada/run_all.sql
+psql -v ON_ERROR_STOP=1 -f examples/tabelas_ponte/run_all.sql
+psql -v ON_ERROR_STOP=1 -f examples/grafo_social/run_all.sql
 ```
 
 ---
@@ -115,10 +173,12 @@ psql -h localhost -U aluno -d curso_modelagem -f scripts/setup_database.sql
 - `dag_medallion`
 - `dag_semantic`
 
-### Demo domain schemas
-- `varejo` (retail)
-- `biblioteca` (library)
-- `rede_social` (social network)
+### Example schemas
+- `varejo` (retail raw + DW — lesson 08)
+- `atividade` (cumulative activity — lesson 05)
+- `ponte` (bridge tables — lesson 07)
+- `rede_social` (social raw + graph — lesson 09)
+- `biblioteca` (library DDL — lesson 03, no DAG)
 
 ---
 
@@ -168,6 +228,15 @@ Useful operational calls/queries:
 CALL dag_engine.proc_clear_run('daily_varejo_dw', '2024-05-04');
 ```
 
+### Reset a whole DAG
+
+Removes runs, versions, tasks, medallion telemetry, alerts and the pg_cron job of one
+DAG; other DAGs and the business tables written by tasks are untouched.
+
+```sql
+CALL dag_engine.proc_reset_dag('daily_varejo_dw');
+```
+
 ### Render DAG dependency graph (Mermaid)
 
 ```sql
@@ -198,7 +267,16 @@ Primary validation path:
 ./scripts/validate_all.sh
 ```
 
-This script runs domain/schema validations in parallel and is the fastest smoke-test for local changes.
+It resets the database, applies the engine twice (idempotency check), runs every example from its raw seed and asserts:
+expected run count per DAG, all runs/tasks `SUCCESS`, no orphan dblink workers, at most one
+active version per DAG, and every derived layer populated. Each example's `analise.sql` also
+runs the lesson's own assertions. Logs go to `validation_log.txt`.
+
+To target a server other than the compose container:
+
+```bash
+PSQL="psql -h localhost -p 5432 -U aluno -d curso_modelagem" ./scripts/validate_all.sh
+```
 
 ---
 
@@ -208,8 +286,16 @@ Execution model:
 - Prefer **`pg_background`** when available.
 - Fallback to **`dblink`** async execution when `pg_background` is unavailable.
 
-If running with `dblink`, ensure worker DSN is configured in:
-- `dag_engine.worker_dsn`
+Workers connect back to the same database over the local Unix socket
+(`unix_socket_directories` + `port` + current database/user). To override, set the
+`dag_engine.worker_dsn` GUC, e.g.:
+
+```sql
+ALTER DATABASE curso_modelagem SET dag_engine.worker_dsn = 'host=/var/run/postgresql port=5432 dbname=curso_modelagem user=aluno';
+```
+
+If no worker connection can be opened, tasks fall back to synchronous execution
+(`task_instances.worker_conn = 'SYNC_FALLBACK'`).
 
 ---
 
@@ -224,8 +310,11 @@ If running with `dblink`, ensure worker DSN is configured in:
 
 ## Development Workflow
 
-1. Modify SQL objects in `pgflow_engine.sql` and/or domain scripts in `scripts/`.
-2. Reapply SQL to local PostgreSQL.
+1. Modify SQL objects in the relevant `engine/NN_*.sql` module and/or the examples.
+   Keep each object defined **once**, in a module loaded after everything it references
+   (views are bound at creation time; PL/pgSQL bodies are not). New modules must be
+   added to `pgflow_engine.sql` in the right position.
+2. Reapply SQL to local PostgreSQL (`pgflow_engine.sql` is idempotent).
 3. Run validation script:
    ```bash
    ./scripts/validate_all.sh
