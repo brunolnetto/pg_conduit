@@ -129,17 +129,20 @@ BEGIN
 END;
 $$;
 
--- 9.10 proc_collect_workers: crash-recovery de workers dblink (timeout > 30min)
--- A coleta normal acontece inline no loop de proc_run_dag (FASE 1).
--- Este procedimento só intervém em workers que excederam o timeout — cancela a
--- query remota, drena o resultado e propaga UPSTREAM_FAILED para dependentes.
+-- 9.10 proc_collect_workers: recuperação de workers dblink travados
+-- A coleta normal acontece inline no loop de proc_run_dag (FASE 1); proc_run_dag
+-- chama este procedimento enquanto espera. Ele só intervém em workers que excederam
+-- o timeout (GUC dag_engine.worker_timeout, padrão '30 minutes'): cancela a query
+-- remota, desconecta, marca a task FAILED e propaga UPSTREAM_FAILED aos dependentes.
 CREATE OR REPLACE PROCEDURE dag_engine.proc_collect_workers(
     p_run_id  INT,
     p_verbose BOOLEAN DEFAULT FALSE
 )
 LANGUAGE plpgsql AS $$
 DECLARE
-    v_worker RECORD;
+    v_worker  RECORD;
+    v_timeout INTERVAL := COALESCE(NULLIF(current_setting('dag_engine.worker_timeout', true), ''),
+                                   '30 minutes')::INTERVAL;
 BEGIN
     FOR v_worker IN
         SELECT aw.conn_name, aw.task_name, ti.start_ts
@@ -148,16 +151,20 @@ BEGIN
           ON ti.run_id = aw.run_id AND ti.task_name = aw.task_name
         WHERE aw.run_id = p_run_id
     LOOP
-        -- Apenas intervém em workers com timeout (> 30 min)
-        CONTINUE WHEN (clock_timestamp() - v_worker.start_ts) <= INTERVAL '30 minutes';
+        CONTINUE WHEN (clock_timestamp() - v_worker.start_ts) <= v_timeout;
 
         IF p_verbose THEN
-            RAISE WARNING '⚠️ Worker [%] timeout (>30min). Cancelando e aplicando FAILED.', v_worker.task_name;
+            RAISE WARNING '⚠️ Worker [%] excedeu o timeout (%). Cancelando e aplicando FAILED.',
+                v_worker.task_name, v_timeout;
         END IF;
 
+        -- O resultado drenado é o erro remoto 57014 (query_canceled), que WHEN OTHERS
+        -- não captura: precisa ser tratado explicitamente, senão aborta o coordenador.
         BEGIN
             PERFORM dblink_cancel_query(v_worker.conn_name);
-            PERFORM dblink_get_result(v_worker.conn_name);
+            PERFORM dblink_get_result(v_worker.conn_name, false);
+        EXCEPTION WHEN query_canceled OR OTHERS THEN NULL; END;
+        BEGIN
             PERFORM dblink_disconnect(v_worker.conn_name);
         EXCEPTION WHEN OTHERS THEN NULL; END;
 
@@ -167,7 +174,7 @@ BEGIN
         SET status      = 'FAILED',
             end_ts      = clock_timestamp(),
             worker_conn = NULL,
-            error_text  = 'Worker timeout: cancelado após 30min'
+            error_text  = format('Worker timeout: cancelado após %s', v_timeout)
         WHERE run_id = p_run_id AND task_name = v_worker.task_name AND status = 'RUNNING';
 
         WITH RECURSIVE fail_cascade AS (
@@ -191,37 +198,8 @@ BEGIN
 END;
 $$;
 
--- 9.10b fn_wait_for_task_done: substitui pg_sleep(0.5) com LISTEN/NOTIFY + polling compacto
--- LISTEN registra o canal para monitors externos (libpq, pgAdmin, ferramentas MLOps).
--- Internamente usa 100ms de granularidade em vez de 500ms para maior responsividade.
-CREATE OR REPLACE FUNCTION dag_engine.fn_wait_for_task_done(
-    p_run_id     INT,
-    p_timeout_ms INT DEFAULT 2000
-) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
-DECLARE
-    v_deadline TIMESTAMP := clock_timestamp() + (p_timeout_ms || 'ms')::INTERVAL;
-BEGIN
-    -- Registra no canal dag_task_done: monitors externos recebem push quando task termina
-    EXECUTE 'LISTEN dag_task_done';
-
-    LOOP
-        -- Sai se não há mais tasks RUNNING no run (todas terminaram ou estão em backoff)
-        IF NOT EXISTS (
-            SELECT 1 FROM dag_engine.task_instances
-            WHERE run_id = p_run_id AND status = 'RUNNING' AND bgw_pid IS NOT NULL
-        ) THEN
-            EXECUTE 'UNLISTEN dag_task_done';
-            RETURN TRUE;
-        END IF;
-
-        EXIT WHEN clock_timestamp() >= v_deadline;
-        PERFORM pg_sleep(0.1);  -- 100ms de granularidade vs 500ms original
-    END LOOP;
-
-    EXECUTE 'UNLISTEN dag_task_done';
-    RETURN FALSE;  -- timeout — loop principal re-avalia o estado
-END;
-$$;
+-- fn_wait_for_task_done (espera via LISTEN para pg_background) foi removida: não era usada.
+DROP FUNCTION IF EXISTS dag_engine.fn_wait_for_task_done(INT, INT);
 
 -- 9.10c fn_try_acquire_task: advisory lock por (run_id, task_name)
 -- Garante exclusividade mesmo com múltiplas sessões externas reiniciando a DAG.
@@ -242,15 +220,19 @@ DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(DATE);
 DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(DATE, BOOLEAN);
 DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN);
 DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN, VARCHAR);
+DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN, VARCHAR, BOOLEAN);
 -- p_raise_on_failure: run FAILED/DEADLOCK termina com ERROR (exit != 0 no psql, falha
 -- visível em CI/cron). O estado da run e a telemetria são commitados antes do erro.
 -- proc_catchup passa FALSE e agrega as falhas do intervalo.
+-- p_version_id: versão registrada na run (NULL = ativa). proc_catchup com versão
+-- fixada carrega o spec histórico e passa o id, para a run ser atribuída a ela.
 CREATE OR REPLACE PROCEDURE dag_engine.proc_run_dag(
     p_dag_name         TEXT,
     p_data             DATE,
     p_verbose          BOOLEAN     DEFAULT TRUE,
     p_run_type         VARCHAR(20) DEFAULT 'INCREMENTAL',
-    p_raise_on_failure BOOLEAN     DEFAULT TRUE
+    p_raise_on_failure BOOLEAN     DEFAULT TRUE,
+    p_version_id       INT         DEFAULT NULL
 )
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -279,10 +261,10 @@ BEGIN
 
     BEGIN
         INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id)
-        VALUES (p_dag_name, p_data, p_run_type, (
+        VALUES (p_dag_name, p_data, p_run_type, COALESCE(p_version_id, (
             SELECT version_id FROM dag_engine.dag_versions
             WHERE dag_name = p_dag_name AND is_active = TRUE
-        ))
+        )))
         RETURNING run_id INTO v_run_id;
     EXCEPTION WHEN unique_violation THEN
         RAISE EXCEPTION 'Run já existe para "%" em %.', p_dag_name, p_data
@@ -324,10 +306,12 @@ BEGIN
         END LOOP;
         IF v_collected > 0 THEN COMMIT; END IF;
 
-        -- FASE 2: Há workers ainda em voo mas nenhum terminou — aguarda 50ms
+        -- FASE 2: Há workers ainda em voo mas nenhum terminou — cancela os que
+        -- excederam dag_engine.worker_timeout e aguarda 50ms
         IF v_collected = 0 AND EXISTS (
             SELECT 1 FROM dag_engine.async_workers WHERE run_id = v_run_id
         ) THEN
+            CALL dag_engine.proc_collect_workers(v_run_id, p_verbose);
             PERFORM pg_sleep(0.05);
             CONTINUE;
         END IF;
@@ -480,6 +464,7 @@ BEGIN
     DELETE FROM dag_medallion.brnz_state_transitions_snap WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = v_run_id;
+    DELETE FROM dag_medallion.dim_run                     WHERE run_id = v_run_id;
 
     DELETE FROM dag_engine.state_transitions WHERE run_id = v_run_id;
     DELETE FROM dag_engine.task_instances     WHERE run_id = v_run_id;

@@ -105,7 +105,6 @@ DECLARE
     v_column       TEXT;
     v_buckets      INT;
     v_step         INTERVAL;
-    v_day_end      TIMESTAMP;
 BEGIN
     SELECT prokind INTO v_kind
     FROM pg_catalog.pg_proc
@@ -129,22 +128,24 @@ BEGIN
     THEN
         v_column  := p_chunk_config->>'column';
         v_buckets := (p_chunk_config->>'buckets')::INT;
-        v_chunk_filter := format('hashtext(%I::text) %% %s = %s', v_column, v_buckets, p_chunk_index);
+        -- hashtext() tem sinal: sem a máscara, restos negativos não caem em nenhum bucket
+        v_chunk_filter := format('(hashtext(%I::text) & 2147483647) %% %s = %s', v_column, v_buckets, p_chunk_index);
     END IF;
 
     -- Janela de tempo do chunk se method=range (padrão): divide o dia em N faixas
-    -- contíguas [range_start, range_end] com resolução de 1 segundo.
+    -- [range_start, range_end] contíguas e inclusivas — cada uma termina 1 microssegundo
+    -- antes da seguinte, então "ts BETWEEN $range_start AND $range_end" cobre o dia
+    -- inteiro sem lacunas nem sobreposição.
     IF p_chunk_index IS NOT NULL
        AND p_chunk_config IS NOT NULL
        AND COALESCE(p_chunk_config->>'method', 'range') = 'range'
     THEN
         v_buckets     := COALESCE((p_chunk_config->>'buckets')::INT, 4);
-        v_day_end     := p_date::TIMESTAMP + INTERVAL '1 day' - INTERVAL '1 second';
-        v_step        := (v_day_end - p_date::TIMESTAMP) / v_buckets;
+        v_step        := INTERVAL '1 day' / v_buckets;
         v_range_start := (p_date::TIMESTAMP + v_step * p_chunk_index)::TEXT;
-        v_range_end   := CASE WHEN p_chunk_index = v_buckets - 1 THEN v_day_end::TEXT
-                              ELSE (p_date::TIMESTAMP + v_step * (p_chunk_index + 1) - INTERVAL '1 second')::TEXT
-                         END;
+        v_range_end   := (CASE WHEN p_chunk_index = v_buckets - 1 THEN p_date::TIMESTAMP + INTERVAL '1 day'
+                               ELSE p_date::TIMESTAMP + v_step * (p_chunk_index + 1)
+                          END - INTERVAL '1 microsecond')::TEXT;
     END IF;
 
     v_args := COALESCE(

@@ -235,7 +235,7 @@ COMMENT ON TABLE dag_engine.dag_runs       IS 'Interno: uma linha por (DAG, data
 COMMENT ON TABLE dag_engine.task_instances IS 'Interno: execução de cada task em cada run. Consulte pgflow.run_status().';
 COMMENT ON TABLE dag_engine.dag_versions   IS 'Interno: versões publicadas. Consulte pgflow.versions.';
 COMMENT ON PROCEDURE dag_engine.proc_deploy_dag(JSONB, TEXT)                      IS 'Compatibilidade: prefira pgflow.deploy.';
-COMMENT ON PROCEDURE dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN, VARCHAR, BOOLEAN) IS 'Compatibilidade: prefira pgflow.run.';
+COMMENT ON PROCEDURE dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN, VARCHAR, BOOLEAN, INT) IS 'Compatibilidade: prefira pgflow.run.';
 COMMENT ON PROCEDURE dag_engine.proc_catchup(TEXT, DATE, DATE, BOOLEAN, INT)      IS 'Compatibilidade: prefira pgflow.catchup.';
 COMMENT ON PROCEDURE dag_engine.proc_clear_run(TEXT, DATE, BOOLEAN)               IS 'Compatibilidade: prefira pgflow.clear_run.';
 COMMENT ON PROCEDURE dag_engine.proc_reset_dag(TEXT, BOOLEAN)                     IS 'Compatibilidade: prefira pgflow.reset_dag.';
