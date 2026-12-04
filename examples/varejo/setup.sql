@@ -1,8 +1,9 @@
--- ==============================================
--- SETUP: VAREJO (MOCK DO SISTEMA OLTP ORIGEM)
--- ==============================================
--- Este script simula um banco transacional (OLTP) que serve como
--- fonte de dados para o pipeline analítico (DW) da Aula 08.
+-- ==============================================================================
+-- Domínio varejo — setup.sql: raw (sistema transacional de origem)
+-- ==============================================================================
+-- Clientes, produtos e vendas de um OLTP de varejo. É o ÚNICO dado de entrada do
+-- domínio: dimensões, fatos, acumuladas e marts são derivados pelos DAGs.
+-- ==============================================================================
 
 DROP SCHEMA IF EXISTS varejo CASCADE;
 CREATE SCHEMA varejo;
@@ -47,7 +48,7 @@ INSERT INTO varejo.origem_produto (produto_id, nome_produto, categoria, preco_su
 ('PROD002', 'Mouse Logitech MX',     'Informática',  250.00),
 ('PROD003', 'Teclado Mecânico RGB',  'Informática',  350.00);
 
--- Vendas determinísticas do João para demonstrar Point-In-Time na aula:
+-- Vendas determinísticas do João para demonstrar o Point-In-Time:
 INSERT INTO varejo.origem_venda (data_venda, produto_id, cliente_id, quantidade, valor_total) VALUES
 ('2024-05-04', 'PROD001', 101, 1, 3500.00),
 ('2024-05-05', 'PROD001', 101, 2, 7000.00),

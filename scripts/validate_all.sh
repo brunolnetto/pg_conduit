@@ -9,18 +9,18 @@
 #   5. Suíte de testes do motor com cobertura (tests/run.sh, banco próprio)
 #
 # Por padrão fala com o container do docker-compose. Para outro servidor:
-#   PSQL="psql -h localhost -p 5432 -U aluno -d curso_modelagem" ./scripts/validate_all.sh
+#   PSQL="psql -h localhost -p 5432 -U pgflow -d pgflow" ./scripts/validate_all.sh
 # ==============================================================================
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 EXAMPLES_DIR="$PROJECT_ROOT/examples"
-# Ordem importa: atividade_acumulada deriva do raw do varejo
-EXAMPLES=(varejo_dw atividade_acumulada tabelas_ponte grafo_social)
+# Um diretório por domínio; cada um tem vários DAGs e um orquestrador (DAG de DAGs)
+EXAMPLES=(varejo saude social)
 
-CONTAINER_NAME="${CONTAINER_NAME:-curso_modelagem_postgres}"
-PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U aluno -d curso_modelagem}"
+CONTAINER_NAME="${CONTAINER_NAME:-pgflow_postgres}"
+PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U pgflow -d pgflow}"
 LOG_FILE="${LOG_FILE:-$PROJECT_ROOT/validation_log.txt}"
 
 # shellcheck source=expand_sql.sh
@@ -66,19 +66,32 @@ DECLARE
     v_check     TEXT;
     v_has       BOOLEAN;
 BEGIN
-    -- Runs esperadas por DAG (derivadas do raw: 1 por dia com dados)
+    -- Runs esperadas por DAG (derivadas do raw: 1 por dia com dados). Toda run de
+    -- um DAG filho foi disparada pelo orquestrador do domínio (parent_run_id).
     FOR r IN
-        SELECT e.dag_name, e.min_runs, COUNT(dr.run_id) AS runs
-        FROM (VALUES ('daily_varejo_dw', 62),
-                     ('atividade_acumulada_diaria', 62),
-                     ('tabelas_ponte_diaria', 1),
-                     ('grafo_social', 1)) e(dag_name, min_runs)
+        SELECT e.dag_name, e.min_runs, e.orquestrador, COUNT(dr.run_id) AS runs,
+               COUNT(*) FILTER (WHERE p.dag_name = e.orquestrador) AS disparadas
+        FROM (VALUES ('varejo_diario',         62, NULL),
+                     ('varejo_dimensoes',      62, 'varejo_diario'),
+                     ('varejo_vendas',         62, 'varejo_diario'),
+                     ('varejo_engajamento',    62, 'varejo_diario'),
+                     ('saude_diario',           1, NULL),
+                     ('saude_alocacao_bridge',  1, 'saude_diario'),
+                     ('saude_alocacao_array',   1, 'saude_diario'),
+                     ('social_diario',          1, NULL),
+                     ('social_grafo',           1, 'social_diario'),
+                     ('social_recomendacoes',   1, 'social_diario')) e(dag_name, min_runs, orquestrador)
         LEFT JOIN dag_engine.dag_runs dr ON dr.dag_name = e.dag_name
-        GROUP BY e.dag_name, e.min_runs
+        LEFT JOIN dag_engine.dag_runs p  ON p.run_id = dr.parent_run_id
+        GROUP BY e.dag_name, e.min_runs, e.orquestrador
     LOOP
         RAISE NOTICE 'dag=% runs=%', r.dag_name, r.runs;
         IF r.runs < r.min_runs THEN
             RAISE EXCEPTION 'DAG %: esperava >= % runs, encontrei %', r.dag_name, r.min_runs, r.runs;
+        END IF;
+        IF r.orquestrador IS NOT NULL AND r.disparadas <> r.runs THEN
+            RAISE EXCEPTION 'DAG %: % de % runs não foram disparadas por %',
+                r.dag_name, r.runs - r.disparadas, r.runs, r.orquestrador;
         END IF;
     END LOOP;
 
@@ -90,8 +103,8 @@ BEGIN
     IF v_orphans   > 0 THEN RAISE EXCEPTION '% worker(s) dblink órfão(s)', v_orphans; END IF;
 
     IF (SELECT COUNT(*) FROM dag_engine.dag_versions
-        WHERE dag_name = 'daily_varejo_dw') < 3 THEN
-        RAISE EXCEPTION 'daily_varejo_dw: esperava >= 3 versões (deploy + 2 redeploys)';
+        WHERE dag_name = 'varejo_vendas') < 3 THEN
+        RAISE EXCEPTION 'varejo_vendas: esperava >= 3 versões (deploy + 2 redeploys do tour)';
     END IF;
     IF EXISTS (SELECT dag_name FROM dag_engine.dag_versions WHERE is_active
                GROUP BY dag_name HAVING COUNT(*) > 1) THEN
@@ -101,10 +114,11 @@ BEGIN
     -- Camadas derivadas não podem estar vazias
     FOR v_check IN SELECT unnest(ARRAY[
         'varejo.fato_vendas', 'varejo.fct_metricas_diarias',
-        'atividade.usuarios_atividade_fato', 'atividade.usuarios_atividade_acumulada',
-        'atividade.engajamento_diario',
-        'ponte.fato_consulta_bigdata', 'ponte.alocacao_bridge', 'ponte.alocacao_array',
-        'rede_social.grafo_vertices', 'rede_social.grafo_arestas',
+        'engajamento.usuarios_atividade_fato', 'engajamento.usuarios_atividade_acumulada',
+        'engajamento.engajamento_diario',
+        'saude.fato_consulta_bigdata', 'saude.alocacao_bridge', 'saude.alocacao_array',
+        'social.grafo_vertices', 'social.grafo_arestas', 'social.influenciadores',
+        'social.recomendacoes_amigos', 'social.sugestoes_conexao',
         'dag_medallion.fato_task_exec'])
     LOOP
         EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s)', v_check) INTO v_has;
@@ -126,7 +140,7 @@ step "Reset do banco + setup dos domínios"   reset_database
 step "Engine (1ª aplicação)"                  load_engine
 step "Engine (reaplicação — idempotência)"   load_engine
 for ex in "${EXAMPLES[@]}"; do
-    step "Exemplo $ex (raw → DAG → análise)" run_example "$ex"
+    step "Domínio $ex (raw → DAGs → análise)" run_example "$ex"
 done
 step "Invariantes"                            check_invariants
 step "Testes do motor + cobertura"           run_engine_tests

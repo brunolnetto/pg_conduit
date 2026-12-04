@@ -1,12 +1,12 @@
 -- ==============================================================================
--- Exemplo varejo_dw (Aula 08) — analise.sql
+-- Domínio varejo — analise.sql
 -- ==============================================================================
--- Consultas da aula sobre as camadas derivadas pelo DAG daily_varejo_dw:
--- dimensões SCD, point-in-time, arrays/bitmaps e marts (OBT, retenção, J-Curve).
--- A telemetria manual da aula (varejo.pipeline_telemetry) é substituída pelo
--- próprio motor: veja dag_engine.v_task_percentiles e tour/01_observability.sql.
+-- Consultas sobre as camadas derivadas pelos DAGs do domínio: dimensões SCD,
+-- point-in-time, arrays/bitmaps, marts (OBT, retenção, J-Curve) e engajamento.
+-- A telemetria vem do próprio motor: veja dag_engine.v_task_percentiles e
+-- tour/01_observability.sql.
 --
--- Pré-requisito: dag.sql
+-- Pré-requisito: executar.sql
 -- ==============================================================================
 -- ==============================================================================
 -- AUDITORIA: VERIFICANDO O COMPORTAMENTO "AS-WAS" E PROGRESSÃO DIMENSIONAL
@@ -101,5 +101,77 @@ SELECT * FROM varejo.mart_jcurve_formatado
 ORDER BY data_coorte DESC 
 LIMIT 5;
 
--- Telemetria por task (substitui a PARTE E da aula)
+-- Telemetria por task, medida pelo motor
 SELECT * FROM dag_engine.v_task_percentiles ORDER BY p99_ms DESC;
+
+-- ==============================================================================
+-- ENGAJAMENTO (DAG varejo_engajamento): fato de atividade × tabela cumulativa
+-- ==============================================================================
+-- Último snapshot disponível
+SELECT MAX(data_snapshot) AS data_hoje FROM engajamento.usuarios_atividade_acumulada \gset
+
+-- V1. Sanidade do dataset: volume por camada
+SELECT 'usuarios_dim' AS tabela, COUNT(*) AS total_linhas, NULL::NUMERIC AS media_dias_ativos
+FROM engajamento.usuarios_dim
+UNION ALL
+SELECT 'usuarios_atividade_fato', COUNT(*), NULL
+FROM engajamento.usuarios_atividade_fato
+UNION ALL
+SELECT 'usuarios_atividade_acumulada (snapshot ' || :'data_hoje' || ')', COUNT(*), ROUND(AVG(total_dias_ativos), 2)
+FROM engajamento.usuarios_atividade_acumulada
+WHERE data_snapshot = :'data_hoje'::DATE;
+
+-- V2. Consulta O(1): dias ativos de um usuário sem scan de histórico
+SELECT
+    a.usuario_id,
+    d.segmento,
+    a.total_dias_ativos,
+    a.datas_atividade[1]                              AS primeira_atividade,
+    a.datas_atividade[CARDINALITY(a.datas_atividade)] AS ultima_atividade
+FROM engajamento.usuarios_atividade_acumulada a
+JOIN engajamento.usuarios_dim d ON d.usuario_id = a.usuario_id
+WHERE a.data_snapshot = :'data_hoje'::DATE
+  AND a.usuario_id IN (101, 102, 103);
+
+-- V3. Distribuição de engajamento (lida da camada Gold materializada pelo DAG)
+SELECT segmento, bucket, usuarios
+FROM engajamento.engajamento_diario
+WHERE data_snapshot = :'data_hoje'::DATE
+ORDER BY segmento, usuarios DESC;
+
+-- Scan da fato (O(N)) × leitura da acumulada (O(1)): mesmo resultado
+SELECT COUNT(DISTINCT data_evento) AS dias_via_fato
+FROM engajamento.usuarios_atividade_fato
+WHERE usuario_id = 101 AND data_evento <= :'data_hoje'::DATE;
+
+SELECT total_dias_ativos AS dias_via_acumulada
+FROM engajamento.usuarios_atividade_acumulada
+WHERE usuario_id = 101 AND data_snapshot = :'data_hoje'::DATE;
+
+-- Reconciliação: a acumulada precisa bater com a fato para TODOS os usuários
+DO $$
+DECLARE
+    v_snap DATE;
+    v_divergentes INT;
+BEGIN
+    SELECT MAX(data_snapshot) INTO v_snap FROM engajamento.usuarios_atividade_acumulada;
+
+    SELECT COUNT(*) INTO v_divergentes
+    FROM (
+        SELECT usuario_id, COUNT(*) AS dias
+        FROM engajamento.usuarios_atividade_fato
+        WHERE data_evento <= v_snap
+        GROUP BY usuario_id
+    ) f
+    FULL JOIN (
+        SELECT usuario_id, total_dias_ativos AS dias
+        FROM engajamento.usuarios_atividade_acumulada
+        WHERE data_snapshot = v_snap AND total_dias_ativos > 0
+    ) a USING (usuario_id)
+    WHERE f.dias IS DISTINCT FROM a.dias;
+
+    IF v_divergentes > 0 THEN
+        RAISE EXCEPTION 'Acumulada diverge da fato para % usuário(s) no snapshot %', v_divergentes, v_snap;
+    END IF;
+    RAISE NOTICE 'Engajamento: acumulada = fato para todos os usuários em % ✅', v_snap;
+END $$;

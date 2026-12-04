@@ -1,20 +1,16 @@
 -- ==============================================================================
--- Exemplo varejo_dw — tour/03_async_execution
+-- Domínio varejo — tour/03_async_execution
 -- ==============================================================================
 -- Expansão de chunks, linhagem via catálogo, workers órfãos e waves paralelas.
 --
 -- Pré-requisito: tour/02_versioning.sql (os passos são cumulativos)
 -- ==============================================================================
 
--- ==============================================================================
--- 7.7. BACKLOG DEMO: EXECUÇÃO ASSÍNCRONA
--- ==============================================================================
-
 -- Testa expansão de chunks manualmente
 SELECT * FROM dag_engine.fn_expand_chunk_tasks(
-    '5_ingestao_fato_vendas',
+    'ingestao_fato_vendas',
     'CALL varejo.proc_ingestao_fato_vendas($1, $range_start::TIMESTAMP, $range_end::TIMESTAMP)',
-    ARRAY['3_upsert_clientes_scd2', '4_upsert_produtos_scd3'],
+    ARRAY['upsert_clientes_scd2', 'upsert_produtos_scd3'],
     '{"column": "data_venda", "buckets": 4}'::JSONB,
     '2024-05-04'::DATE
 );
@@ -28,5 +24,5 @@ SELECT * FROM dag_engine.async_workers;  -- deve retornar 0 linhas
 -- Topologia vw_topological_sort: confirma layers e camadas de paralelismo
 SELECT dag_name, task_name, topological_layer, dependencies
 FROM dag_engine.vw_topological_sort
-WHERE dag_name = 'daily_varejo_dw'
-ORDER BY topological_layer, task_name;
+WHERE dag_name LIKE 'varejo_%'
+ORDER BY dag_name, topological_layer, task_name;

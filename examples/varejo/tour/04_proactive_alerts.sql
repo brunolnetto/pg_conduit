@@ -1,17 +1,14 @@
 -- ==============================================================================
--- Exemplo varejo_dw — tour/04_proactive_alerts
+-- Domínio varejo — tour/04_proactive_alerts
 -- ==============================================================================
 -- Queue depth timeline, throughput e alertas (fn_check_alerts + pg_cron).
 --
 -- Pré-requisito: tour/03_async_execution.sql (os passos são cumulativos)
 -- ==============================================================================
 
--- ==============================================================================
--- 7.8. BACKLOG DEMO: OBSERVABILIDADE PROATIVA
--- ==============================================================================
 
 -- Queue Depth Timeline
--- Seleciona a última run e mostra o perfil de concorrência ao longo do tempo.
+-- Seleciona a última run do DAG varejo_vendas e mostra o perfil de concorrência ao longo do tempo.
 -- concurrent_running > 1 = paralelismo real em ação.
 -- queued_pending alto com concurrent_running travado = gargalo de capacidade.
 SELECT
@@ -22,7 +19,7 @@ SELECT
     total_active,
     pct_queued
 FROM dag_engine.v_queue_depth_timeline
-WHERE run_id = (SELECT MAX(run_id) FROM dag_engine.dag_runs)
+WHERE run_id = (SELECT MAX(run_id) FROM dag_engine.dag_runs WHERE dag_name = 'varejo_vendas')
 ORDER BY transition_ts;
 
 -- Pico de paralelismo e gargalo máximo por run

@@ -1,69 +1,69 @@
 -- ==============================================================================
--- Exemplo grafo_social (Aula 09) — setup.sql: raw (seed da aula)
+-- Domínio social — setup.sql: raw
 -- ==============================================================================
 -- Rede social de leitores no modelo relacional (OLTP): pessoas, livros, gêneros,
--- quem segue quem, leituras com nota e preferências. O grafo é DERIVADO pelo DAG.
--- Fonte: scripts/setup_rede_social.sql do curso.
+-- quem segue quem, leituras com nota e preferências. O grafo e as recomendações
+-- são DERIVADOS pelos DAGs.
 -- ==============================================================================
 
-DROP SCHEMA IF EXISTS rede_social CASCADE;
-CREATE SCHEMA rede_social;
+DROP SCHEMA IF EXISTS social CASCADE;
+CREATE SCHEMA social;
 
 -- ==============================================
 -- SETUP: REDE SOCIAL (DDL + DML)
 -- ==============================================
 
 -- 1. ESTRUTURA (DDL)
-CREATE TABLE IF NOT EXISTS rede_social.pessoa (
+CREATE TABLE IF NOT EXISTS social.pessoa (
     pessoa_id SERIAL PRIMARY KEY,
     nome VARCHAR(100) NOT NULL,
     idade INTEGER
 );
 
-CREATE TABLE IF NOT EXISTS rede_social.livro (
+CREATE TABLE IF NOT EXISTS social.livro (
     livro_id SERIAL PRIMARY KEY,
     titulo VARCHAR(200) NOT NULL,
     autor VARCHAR(100),
     ano_publicacao INTEGER
 );
 
-CREATE TABLE IF NOT EXISTS rede_social.conexao_social (
-    seguidor_id INTEGER REFERENCES rede_social.pessoa (pessoa_id),
-    seguido_id INTEGER REFERENCES rede_social.pessoa (pessoa_id),
+CREATE TABLE IF NOT EXISTS social.conexao_social (
+    seguidor_id INTEGER REFERENCES social.pessoa (pessoa_id),
+    seguido_id INTEGER REFERENCES social.pessoa (pessoa_id),
     forca_conexao DECIMAL(5, 2),
     data_conexao DATE DEFAULT CURRENT_DATE,
     PRIMARY KEY (seguidor_id, seguido_id),
     CHECK (seguidor_id != seguido_id)
 );
 
-CREATE TABLE IF NOT EXISTS rede_social.leitura (
-    pessoa_id INTEGER REFERENCES rede_social.pessoa (pessoa_id),
-    livro_id INTEGER REFERENCES rede_social.livro (livro_id),
+CREATE TABLE IF NOT EXISTS social.leitura (
+    pessoa_id INTEGER REFERENCES social.pessoa (pessoa_id),
+    livro_id INTEGER REFERENCES social.livro (livro_id),
     nota DECIMAL(3, 1),
     data_leitura DATE DEFAULT CURRENT_DATE,
     PRIMARY KEY (pessoa_id, livro_id),
     CHECK (nota >= 0 AND nota <= 5)
 );
 
-CREATE TABLE IF NOT EXISTS rede_social.genero (
+CREATE TABLE IF NOT EXISTS social.genero (
     genero_id SERIAL PRIMARY KEY,
     nome VARCHAR(50) UNIQUE NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS rede_social.livro_genero (
-    livro_id INTEGER REFERENCES rede_social.livro (livro_id),
-    genero_id INTEGER REFERENCES rede_social.genero (genero_id),
+CREATE TABLE IF NOT EXISTS social.livro_genero (
+    livro_id INTEGER REFERENCES social.livro (livro_id),
+    genero_id INTEGER REFERENCES social.genero (genero_id),
     PRIMARY KEY (livro_id, genero_id)
 );
 
-CREATE TABLE IF NOT EXISTS rede_social.pessoa_preferencia (
-    pessoa_id INTEGER REFERENCES rede_social.pessoa (pessoa_id),
-    genero_id INTEGER REFERENCES rede_social.genero (genero_id),
+CREATE TABLE IF NOT EXISTS social.pessoa_preferencia (
+    pessoa_id INTEGER REFERENCES social.pessoa (pessoa_id),
+    genero_id INTEGER REFERENCES social.genero (genero_id),
     PRIMARY KEY (pessoa_id, genero_id)
 );
 
 -- 2. DADOS (DML)
-INSERT INTO rede_social.pessoa (nome, idade) VALUES
+INSERT INTO social.pessoa (nome, idade) VALUES
 ('Ana Silva', 28),
 ('Bruno Costa', 35),
 ('Carla Mendes', 42),
@@ -76,7 +76,7 @@ INSERT INTO rede_social.pessoa (nome, idade) VALUES
 ('Julia Barros', 24)
 ON CONFLICT DO NOTHING;
 
-INSERT INTO rede_social.livro (titulo, autor, ano_publicacao) VALUES
+INSERT INTO social.livro (titulo, autor, ano_publicacao) VALUES
 ('1984', 'George Orwell', 1949),
 ('Sapiens', 'Yuval Harari', 2011),
 ('Cem Anos de Solidão', 'Gabriel García Márquez', 1967),
@@ -87,11 +87,11 @@ INSERT INTO rede_social.livro (titulo, autor, ano_publicacao) VALUES
 ('Fundação', 'Isaac Asimov', 1951)
 ON CONFLICT DO NOTHING;
 
-INSERT INTO rede_social.genero (nome) VALUES 
+INSERT INTO social.genero (nome) VALUES 
 ('Ficção Científica'), ('Distopia'), ('História'), ('Filosofia'), ('Fantasia'), ('Drama'), ('Romance')
 ON CONFLICT DO NOTHING;
 
-INSERT INTO rede_social.livro_genero (livro_id, genero_id) VALUES
+INSERT INTO social.livro_genero (livro_id, genero_id) VALUES
 (1, 1), (1, 2), -- 1984: Ficção Científica, Distopia
 (2, 3),        -- Sapiens: História
 (3, 7),        -- Cem Anos: Romance
@@ -102,7 +102,7 @@ INSERT INTO rede_social.livro_genero (livro_id, genero_id) VALUES
 (8, 1)         -- Fundação: Ficção
 ON CONFLICT DO NOTHING;
 
-INSERT INTO rede_social.pessoa_preferencia (pessoa_id, genero_id) VALUES
+INSERT INTO social.pessoa_preferencia (pessoa_id, genero_id) VALUES
 (1, 1), (1, 2), -- Ana: Ficção Científica, Distopia
 (2, 3), (2, 4), -- Bruno: História, Filosofia
 (3, 7),         -- Carla: Romance
@@ -115,13 +115,13 @@ INSERT INTO rede_social.pessoa_preferencia (pessoa_id, genero_id) VALUES
 (10, 1)         -- Julia: Ficção Científica
 ON CONFLICT DO NOTHING;
 
-INSERT INTO rede_social.conexao_social (seguidor_id, seguido_id, forca_conexao) VALUES
+INSERT INTO social.conexao_social (seguidor_id, seguido_id, forca_conexao) VALUES
 (1, 2, 0.8), (2, 3, 0.9), (3, 1, 0.7), (4, 1, 0.6), (4, 2, 0.6), (4, 3, 0.5),
 (3, 5, 0.85), (5, 6, 0.75), (6, 7, 0.95), (7, 8, 0.8), (8, 9, 0.6), (9, 10, 0.9),
 (1, 4, 0.4), (10, 1, 0.2), (5, 1, 0.5), (2, 7, 0.6)
 ON CONFLICT DO NOTHING;
 
-INSERT INTO rede_social.leitura (pessoa_id, livro_id, nota, data_leitura) VALUES
+INSERT INTO social.leitura (pessoa_id, livro_id, nota, data_leitura) VALUES
 (1, 1, 5.0, '2024-01-15'), (1, 3, 4.5, '2024-02-20'), (2, 2, 5.0, '2024-01-10'),
 (2, 1, 3.0, '2024-03-05'), (3, 3, 4.8, '2024-02-28'), (4, 1, 5.0, '2024-01-20'),
 (4, 2, 2.5, '2024-03-10'), (5, 4, 5.0, '2024-04-01'), (6, 5, 4.9, '2024-04-10'),

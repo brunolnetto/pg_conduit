@@ -1,5 +1,5 @@
 -- ==============================================================================
--- Exemplo varejo_dw — tour/06_semantic_layer
+-- Domínio varejo — tour/06_semantic_layer
 -- ==============================================================================
 -- Saúde cumulativa e relatórios da camada dag_semantic.
 --
@@ -7,7 +7,7 @@
 -- ==============================================================================
 
 -- ==============================================================================
--- QUERIES DE VALIDAÇÃO FINAL (DATINT HEALTH BOOST)
+-- CONSULTAS DE SAÚDE (bitmap, array mensal e streaks)
 -- ==============================================================================
 -- 1. Confirma que BACKFILL não contaminou as tabelas novas
 -- SELECT COUNT(*) AS deve_ser_zero FROM dag_medallion.task_health_cumulative WHERE run_type = 'BACKFILL';

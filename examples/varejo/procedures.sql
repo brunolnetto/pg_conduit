@@ -1,19 +1,22 @@
 -- ==============================================================================
--- Exemplo varejo_dw (Aula 08) — procedures.sql: camadas derivadas do raw
+-- Domínio varejo — procedures.sql: data warehouse derivado do raw
 -- ==============================================================================
--- Camada analítica derivada das tabelas raw (origem_*) de setup.sql.
--- Cada procedure abaixo é uma task do DAG daily_varejo_dw (dag.sql):
+-- Dimensões, fato e marts derivados das tabelas raw (origem_*) de setup.sql.
+-- Cada procedure é uma task de um DAG do domínio (dags.sql):
 --
---   1_snapshot_clientes     → varejo.proc_snapshot_clientes(date, filter)
---   2_upsert_clientes_scd1  → varejo.proc_upsert_clientes_scd1()
---   3_upsert_clientes_scd2  → varejo.proc_upsert_clientes_scd2(date)
---   4_upsert_produtos_scd3  → varejo.proc_upsert_produtos_scd3(date)
---   5_ingestao_fato_vendas  → varejo.proc_ingestao_fato_vendas(date)
---   6_acumular_atividade    → varejo.proc_acumular_atividade(date, date, filter)
---   7_acumular_vendas_mes   → varejo.proc_acumular_vendas_mensal(date)
---   8_ingestao_gold_diaria  → varejo.proc_ingestao_gold_diaria(date)
+--   DAG varejo_dimensoes
+--     snapshot_clientes      → varejo.proc_snapshot_clientes(date, filter)
+--     upsert_clientes_scd1   → varejo.proc_upsert_clientes_scd1()
+--     upsert_clientes_scd2   → varejo.proc_upsert_clientes_scd2(date)
+--     upsert_produtos_scd3   → varejo.proc_upsert_produtos_scd3(date)
+--   DAG varejo_vendas
+--     ingestao_fato_vendas   → varejo.proc_ingestao_fato_vendas(date)
+--     acumular_atividade     → varejo.proc_acumular_atividade(date, date, filter)
+--     acumular_vendas_mes    → varejo.proc_acumular_vendas_mensal(date)
+--     ingestao_gold_diaria   → varejo.proc_ingestao_gold_diaria(date)
+--   DAG varejo_diario (orquestrador)
+--     reconciliar_clientes_ativos → varejo.proc_reconciliar_clientes_ativos(date)
 --
--- Origem: Aula 08 (Fato e Dimensão na Prática) do curso de modelagem de dados.
 -- Requer: setup.sql (schema varejo + tabelas raw origem_*).
 -- ==============================================================================
 
@@ -614,3 +617,30 @@ SELECT
     ROUND(retidos_d28 * 100.0 / NULLIF(safra_total, 0), 2) as d28_pct,
     ROUND(retidos_d30 * 100.0 / NULLIF(safra_total, 0), 2) as d30_pct
 FROM varejo.mart_jcurve_retencao;
+
+-- ==============================================================================
+-- QUALIDADE ENTRE DAGs (task final do orquestrador varejo_diario)
+-- ==============================================================================
+-- A fato de vendas (DAG varejo_vendas, SK resolvida point-in-time na SCD2) e a fato
+-- de atividade (DAG varejo_engajamento, derivada direto do raw) precisam enxergar os
+-- mesmos clientes ativos no dia: divergência = venda perdida no point-in-time.
+CREATE OR REPLACE PROCEDURE varejo.proc_reconciliar_clientes_ativos(p_data DATE)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_dw          INT;
+    v_engajamento INT;
+BEGIN
+    SELECT COUNT(DISTINCT c.cliente_id) INTO v_dw
+    FROM varejo.fato_vendas f
+    JOIN varejo.dim_cliente_type2 c ON c.cliente_sk = f.cliente_sk
+    WHERE f.data_venda = p_data;
+
+    SELECT COUNT(*) INTO v_engajamento
+    FROM engajamento.usuarios_atividade_fato
+    WHERE data_evento = p_data;
+
+    IF v_dw <> v_engajamento THEN
+        RAISE EXCEPTION 'Clientes ativos em %: fato_vendas=% × engajamento=%', p_data, v_dw, v_engajamento;
+    END IF;
+END;
+$$;

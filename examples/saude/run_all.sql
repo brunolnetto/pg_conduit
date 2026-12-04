@@ -1,10 +1,11 @@
 -- ==============================================================================
--- Exemplo tabelas_ponte (Aula 07): executa tudo a partir do raw
+-- Domínio saúde: executa tudo a partir do raw
 -- ==============================================================================
--- Pré-requisito: pgflow_engine.sql
---   psql -v ON_ERROR_STOP=1 -f examples/tabelas_ponte/run_all.sql
+-- Pré-requisito: pgflow_engine.sql. Execute fora de transação.
+--   psql -v ON_ERROR_STOP=1 -f examples/saude/run_all.sql
 -- ==============================================================================
 \ir setup.sql
 \ir procedures.sql
-\ir dag.sql
+\ir dags.sql
+\ir executar.sql
 \ir analise.sql
