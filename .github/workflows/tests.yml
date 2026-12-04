@@ -27,7 +27,7 @@ jobs:
       PGPASSWORD: pgflow
       PSQL: psql -h localhost -p 5432 -U pgflow -d pgflow
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install psql client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
       # Examples end to end, then the engine test suite with the coverage gate.
