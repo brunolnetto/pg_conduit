@@ -6,7 +6,7 @@
 --   backfill 2024-05-06..2024-07-04 via pgflow.catchup.
 -- Ordem, paralelismo, retries e telemetria vêm do motor.
 --
--- Pré-requisito: dags.sql. Execute fora de transação (pgflow.run faz COMMIT interno).
+-- Pré-requisito: dags/_all.sql. Execute fora de transação (pgflow.run faz COMMIT interno).
 -- ==============================================================================
 
 SET synchronous_commit = off;

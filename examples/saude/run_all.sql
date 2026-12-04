@@ -5,7 +5,7 @@
 --   psql -v ON_ERROR_STOP=1 -f examples/saude/run_all.sql
 -- ==============================================================================
 \ir setup.sql
-\ir procedures.sql
-\ir dags.sql
+\ir procedures/_all.sql
+\ir dags/_all.sql
 \ir executar.sql
-\ir analise.sql
+\ir analise/_all.sql

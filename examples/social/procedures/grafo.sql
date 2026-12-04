@@ -1,5 +1,5 @@
 -- ==============================================================================
--- Domínio social — procedures.sql (DAG social_grafo)
+-- Domínio social — procedures/grafo.sql (DAG social_grafo)
 -- ==============================================================================
 -- ETL OLTP → Grafo (vértices + arestas), uma task por tipo de entidade/relação.
 -- Refresh completo e idempotente: vértices via UPSERT; arestas via

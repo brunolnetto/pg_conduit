@@ -9,14 +9,42 @@ outros DAGs (`"trigger"` no manifest, que chama `pgflow.trigger_dag`).
 
 ## Estrutura de cada domínio
 
-| Arquivo | Papel |
+Cada domínio é organizado como um projeto dbt, com **um arquivo por DAG**:
+
+```text
+examples/<domínio>/
+├── setup.sql            # raw: schema + seed
+├── procedures/          # tabelas derivadas + uma procedure idempotente por task
+│   ├── <dag>.sql
+│   └── _all.sql         # \ir na ordem; usado por scripts/setup_database.sql e run_all.sql
+├── dags/                # manifests
+│   ├── <dag>.sql
+│   └── _all.sql         # reset_dag, filhos antes do orquestrador, camadas das tabelas
+├── executar.sql         # runs e backfill, sempre pelo orquestrador
+├── analise/
+│   ├── <dag>.sql        # consultas didáticas, só leitura
+│   ├── verificacoes.sql # assertions das quais a validação depende
+│   └── _all.sql
+├── tour/                # só varejo
+└── run_all.sql          # setup → procedures → dags → executar → analise
+```
+
+| dbt | pgflow |
 |---|---|
-| `setup.sql` | Raw: schema e seed (recria o schema do domínio) |
-| `procedures*.sql` | Tabelas derivadas + uma procedure idempotente por task |
-| `dags.sql` | Deploy dos DAGs: primeiro os filhos, depois o orquestrador |
-| `executar.sql` | Runs e backfill, sempre pelo orquestrador |
-| `analise.sql` | Consultas e assertions sobre os dados derivados |
-| `run_all.sql` | Tudo acima, na ordem |
+| `seeds/`, sources | `setup.sql` |
+| `models/` | `procedures/` |
+| `tests/` (singular tests) | `analise/verificacoes.sql` |
+| `analyses/` | `analise/<dag>.sql` |
+| DAG inferida pelos `ref()` | `dags/` (manifest declarado) |
+| `dbt run` / `dbt build` | `executar.sql` |
+
+- **Um arquivo por DAG, não por camada:** cada DAG atravessa Bronze/Silver/Gold e é a
+  unidade de deploy e de execução. O orquestrador só tem arquivo em `procedures/` quando
+  tem tasks além dos `"trigger"`.
+- **`_all.sql` concentra a ordem:** procedures antes do motor (o container carrega
+  `scripts/setup_database.sql` antes de `pgflow_engine.sql`); DAGs depois dele, com os
+  filhos antes do orquestrador, porque o deploy recusa `"trigger"` para DAG inexistente.
+- **`executar.sql` é um arquivo só:** cada passo depende do anterior.
 
 Pré-requisito comum: o motor (`pgflow_engine.sql`). Execute fora de transação:
 
@@ -91,4 +119,5 @@ Uma task do orquestrador dispara outro DAG na mesma data:
   recomendados por quem cada leitor segue (sem os já lidos) e sugestões de conexão por
   gênero em comum, com uma task final de invariantes.
 - **`social_diario` (orquestrador):** `disparar_grafo → disparar_recomendacoes`.
-- `analise.sql` traz os traversals Q1–Q6 e confere as tabelas materializadas contra eles.
+- `analise/grafo.sql` traz os traversals Q1–Q6, e `analise/verificacoes.sql` confere as
+  tabelas materializadas contra eles.

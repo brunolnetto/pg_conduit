@@ -72,10 +72,10 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
 │   ├── <domain>/
 │   │   ├── setup.sql           # Raw data: the source system's schema + seed (the only input)
-│   │   ├── procedures*.sql     # Derived layers (one procedure per task)
-│   │   ├── dags.sql            # pgflow.deploy of the child DAGs, then the orchestrator
+│   │   ├── procedures/         # One file per DAG (one procedure per task) + _all.sql
+│   │   ├── dags/               # One manifest per DAG; _all.sql: children, then the orchestrator
 │   │   ├── executar.sql        # Runs and backfill through the orchestrator
-│   │   ├── analise.sql         # Queries/assertions on the derived data
+│   │   ├── analise/            # Read-only queries per DAG + verificacoes.sql (assertions)
 │   │   └── run_all.sql         # setup → procedures → dags → executar → analise
 │   ├── varejo/                 # Retail DW (+ tour/ of engine features)
 │   ├── saude/                  # Multi-valued fact allocation (bridge vs arrays)
@@ -183,7 +183,7 @@ docker exec -i pgflow_postgres \
 ```
 
 `run_all.sql` rebuilds each domain from its raw seed; `examples/<domain>/run_all.sql` runs
-one. Each `dags.sql` starts with `pgflow.reset_dag` for its own DAGs, so domains can be
+one. Each `dags/_all.sql` starts with `pgflow.reset_dag` for its own DAGs, so domains can be
 re-run independently without touching other DAGs. Details: [`examples/README.md`](examples/README.md).
 
 ### 3) Validate
@@ -411,7 +411,7 @@ tests/run.sh                # engine test suite only
 every domain from its raw seed and asserts the expected run count per DAG, that every
 child run was triggered by its domain's orchestrator, all runs/tasks `SUCCESS`, no orphan
 dblink workers, at most one active version per DAG and every derived layer populated.
-Each domain's `analise.sql` also runs its own assertions. Finally it runs the engine test suite. Logs go to `validation_log.txt`.
+Each domain's `analise/verificacoes.sql` also runs its own assertions. Finally it runs the engine test suite. Logs go to `validation_log.txt`.
 
 `tests/run.sh` creates a throwaway database (`TEST_DB`, default `pgflow_test`), loads the
 engine and `tests/fixtures.sql`, runs every `tests/test_*.sh`, and enforces coverage:

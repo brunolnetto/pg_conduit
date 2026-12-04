@@ -1,0 +1,8 @@
+-- ==============================================================================
+-- Domínio saúde — analise/verificacoes.sql
+-- ==============================================================================
+-- Sem verificações à parte: a regra deste domínio (as duas alocações concordam e não
+-- inflam o valor da fato) é a task reconciliar_alocacao do orquestrador saude_diario,
+-- que falha a run se for violada.
+-- Pré-requisito: executar.sql
+-- ==============================================================================

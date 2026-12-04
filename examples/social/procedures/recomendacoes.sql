@@ -1,5 +1,5 @@
 -- ==============================================================================
--- Domínio social — procedures_recomendacoes.sql (DAG social_recomendacoes)
+-- Domínio social — procedures/recomendacoes.sql (DAG social_recomendacoes)
 -- ==============================================================================
 -- Produtos derivados do GRAFO (não do OLTP): materializa os traversals mais usados
 -- para todos os leitores de uma vez.
@@ -11,7 +11,7 @@
 --
 -- Refresh completo e idempotente (o grafo é um snapshot). p_data é aceito por
 -- uniformidade com o motor.
--- Requer: procedures.sql (grafo_vertices, grafo_arestas).
+-- Requer: procedures/grafo.sql (grafo_vertices, grafo_arestas).
 -- ==============================================================================
 
 CREATE TABLE IF NOT EXISTS social.influenciadores (

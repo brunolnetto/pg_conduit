@@ -5,8 +5,7 @@
 --   psql -v ON_ERROR_STOP=1 -f examples/social/run_all.sql
 -- ==============================================================================
 \ir setup.sql
-\ir procedures.sql
-\ir procedures_recomendacoes.sql
-\ir dags.sql
+\ir procedures/_all.sql
+\ir dags/_all.sql
 \ir executar.sql
-\ir analise.sql
+\ir analise/_all.sql

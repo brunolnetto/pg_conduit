@@ -5,11 +5,10 @@
 --   psql -v ON_ERROR_STOP=1 -f examples/varejo/run_all.sql
 -- ==============================================================================
 \ir setup.sql
-\ir procedures.sql
-\ir procedures_engajamento.sql
-\ir dags.sql
+\ir procedures/_all.sql
+\ir dags/_all.sql
 \ir executar.sql
-\ir analise.sql
+\ir analise/_all.sql
 
 -- Tour pelos recursos do motor (cumulativo, sobre o estado deixado por executar.sql)
 \ir tour/01_observability.sql

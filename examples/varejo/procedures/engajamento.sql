@@ -1,5 +1,5 @@
 -- ==============================================================================
--- Domínio varejo — procedures_engajamento.sql (DAG varejo_engajamento)
+-- Domínio varejo — procedures/engajamento.sql (DAG varejo_engajamento)
 -- ==============================================================================
 -- Fato transacional (Kimball) → Tabela Cumulativa (padrão "Yesterday + Today").
 -- Usuário = cliente do varejo; atividade = dia com compra. Tudo é derivado do raw

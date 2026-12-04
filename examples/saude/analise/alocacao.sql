@@ -1,8 +1,10 @@
 -- ==============================================================================
--- Domínio saúde — analise.sql
+-- Domínio saúde — analise/alocacao.sql (saude_alocacao_bridge × saude_alocacao_array)
 -- ==============================================================================
+-- Consultas, só leitura.
 -- Pré-requisito: executar.sql
 -- ==============================================================================
+
 
 -- Alocação correta via bridge (R$ 100 para cada diagnóstico do grupo)
 SELECT descricao, valor_alocado FROM saude.alocacao_bridge ORDER BY codigo_cid;
