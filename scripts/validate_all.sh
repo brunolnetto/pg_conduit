@@ -53,6 +53,29 @@ reset_database() {
 load_engine()  { expand_sql "$PROJECT_ROOT/pgflow_engine.sql" | run_sql; }
 run_example()  { expand_sql "$EXAMPLES_DIR/$1/run_all.sql" | run_sql; }
 
+# Falha cedo, com orientação, se o banco não responde. Caso comum: ambiente criado
+# antes da troca de nomes (container curso_modelagem_postgres, banco curso_modelagem,
+# usuário aluno). Veja "Upgrading an existing environment" no README.
+check_connection() {
+    local out
+    if out=$(echo "SELECT 1" | $PSQL -X -q -At 2>&1); then return 0; fi
+    echo "  ❌ Sem conexão com o banco: $PSQL"
+    echo "$out" | head -3 | sed 's/^/     │ /'
+    if grep -qE 'role "pgflow" does not exist|database "pgflow" does not exist' <<<"$out"; then
+        echo "     → O volume foi criado com os nomes antigos (usuário aluno, banco curso_modelagem)."
+        echo "       Recrie o ambiente: docker compose down && docker compose up -d --build"
+    elif grep -q 'No such container' <<<"$out" \
+         && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx curso_modelagem_postgres; then
+        echo "     → Container antigo (curso_modelagem_postgres) encontrado; o atual é pgflow_postgres."
+        echo "       Recrie o ambiente: docker compose down && docker compose up -d --build"
+    elif grep -qiE 'docker API|docker daemon|response from daemon|Cannot connect' <<<"$out"; then
+        echo "     → O Docker não está rodando. Inicie-o ou aponte PSQL para outro servidor."
+    else
+        echo "     → Suba o banco (docker compose up -d --build) ou aponte PSQL para outro servidor."
+    fi
+    return 1
+}
+
 run_engine_tests() { PSQL="$PSQL" "$PROJECT_ROOT/tests/run.sh" >> "$LOG_FILE" 2>&1; }
 
 check_invariants() {
@@ -136,6 +159,7 @@ echo "   VALIDAÇÃO PGFLOW (logs em $LOG_FILE)"
 echo "==============================================="
 echo "=== INÍCIO DA VALIDAÇÃO: $(date) ===" > "$LOG_FILE"
 
+check_connection || exit 1
 step "Reset do banco + setup dos domínios"   reset_database
 step "Engine (1ª aplicação)"                  load_engine
 step "Engine (reaplicação — idempotência)"   load_engine

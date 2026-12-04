@@ -10,7 +10,7 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - pgflow_data:/var/lib/postgresql/data
       # Repositório inteiro (engine/, examples/, scripts/) disponível em /pgflow
       - .:/pgflow:ro
       # Executados apenas na primeira inicialização (volume vazio), em ordem alfabética
@@ -22,4 +22,4 @@ services:
       retries: 20
 
 volumes:
-  postgres_data:
+  pgflow_data:

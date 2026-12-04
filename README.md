@@ -125,7 +125,42 @@ From `docker-compose.yaml`:
 The repository is mounted read-only at `/pgflow`. On the **first** start (empty volume)
 the container runs `scripts/setup_database.sql` (raw data + procedures of every
 domain) and then `pgflow_engine.sql`.
-To re-run initialization from scratch: `docker compose down -v && docker compose up -d --build`.
+To re-run initialization from scratch: `docker compose down -v && docker compose up -d --build`
+(`-v` deletes the volume: runs, versions and telemetry are lost).
+
+### Upgrading an existing environment
+
+Older checkouts created the container `curso_modelagem_postgres` (database
+`curso_modelagem`, user `aluno`) on the volume `<project>_postgres_data`. The volume is
+now `pgflow_data`, so a plain `docker compose up -d --build` replaces the container and
+initializes a **fresh** database; `validate_all.sh` explains what to do if it still finds
+the old names.
+
+Nothing is migrated automatically. The old example DAGs were replaced by the domain
+examples, which rebuild everything from their raw seeds. If you deployed DAGs of your
+own, export their active specs **before** upgrading and deploy them again afterwards
+(run history is not carried over; recreate the routines they call first):
+
+```bash
+# before: export the active specs (oldest DAG first, so DAGs exist before the ones that trigger them)
+docker exec curso_modelagem_postgres psql -U aluno -d curso_modelagem -At -c "
+  SELECT v.spec FROM dag_engine.dag_versions v
+  WHERE v.is_active AND v.dag_name NOT IN
+        ('daily_varejo_dw', 'atividade_acumulada_diaria', 'tabelas_ponte_diaria', 'grafo_social')
+  ORDER BY (SELECT MIN(f.version_id) FROM dag_engine.dag_versions f WHERE f.dag_name = v.dag_name)
+" > dag_specs.jsonl
+
+docker compose up -d --build
+
+# after: deploy each spec again
+while read -r spec; do
+  echo "CALL pgflow.deploy(:'spec', 'migrated from the previous environment');" |
+    docker exec -i pgflow_postgres psql -U pgflow -d pgflow -v ON_ERROR_STOP=1 -v spec="$spec"
+done < dag_specs.jsonl
+```
+
+When you no longer need it, remove the old volume: `docker volume ls` then
+`docker volume rm <project>_postgres_data`.
 
 ### 2) Run the examples
 
