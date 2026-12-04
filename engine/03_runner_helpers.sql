@@ -7,18 +7,57 @@
 
 -- 4. O MOTOR RESOLVEDOR DE DEPENDÊNCIAS (DAG RUNNER)
 -- Utilitário de Cadência: Retorna a data de execução agendada imediatamente anterior
+-- Dia anterior em que o schedule roda, pelo campo dia-da-semana do cron (5º campo):
+-- aceita *, números (0/7 = domingo), nomes (mon), faixas (1-5, mon-fri), listas e passos.
+-- Schedules sem restrição de dia da semana (ou não-cron: @daily, N seconds) → D-1.
 CREATE OR REPLACE FUNCTION dag_engine.fn_prev_scheduled_date(
     p_schedule TEXT,
     p_date     DATE
-) RETURNS DATE LANGUAGE sql AS $$
-    SELECT CASE
-        WHEN p_schedule LIKE '% * * 1-5' THEN
-            CASE EXTRACT(DOW FROM p_date)
-                WHEN 1 THEN p_date - 3
-                ELSE p_date - 1
-            END
-        ELSE p_date - 1
-    END;
+) RETURNS DATE LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_field TEXT;
+    v_part  TEXT;
+    v_range TEXT;
+    v_step  INT;
+    v_from  INT;
+    v_to    INT;
+    v_days  INT[] := '{}';
+    v_names CONSTANT TEXT[] := ARRAY['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+    i       INT;
+BEGIN
+    IF p_schedule IS NULL OR btrim(p_schedule) !~ '^(\S+\s+){4}\S+$' THEN
+        RETURN p_date - 1;
+    END IF;
+    v_field := lower((regexp_split_to_array(btrim(p_schedule), '\s+'))[5]);
+    FOR i IN 1..7 LOOP
+        v_field := regexp_replace(v_field, v_names[i], (i - 1)::TEXT, 'g');
+    END LOOP;
+    IF v_field = '*' THEN RETURN p_date - 1; END IF;
+
+    FOREACH v_part IN ARRAY string_to_array(v_field, ',') LOOP
+        v_range := split_part(v_part, '/', 1);
+        v_step  := COALESCE(NULLIF(split_part(v_part, '/', 2), '')::INT, 1);
+        IF v_range = '*' THEN
+            v_from := 0; v_to := 6;
+        ELSIF v_range LIKE '%-%' THEN
+            v_from := split_part(v_range, '-', 1)::INT; v_to := split_part(v_range, '-', 2)::INT;
+        ELSE
+            v_from := v_range::INT; v_to := v_from;
+        END IF;
+        FOR i IN v_from..v_to BY v_step LOOP
+            v_days := v_days || (i % 7);
+        END LOOP;
+    END LOOP;
+
+    FOR i IN 1..7 LOOP
+        IF EXTRACT(DOW FROM p_date - i)::INT = ANY (v_days) THEN
+            RETURN p_date - i;
+        END IF;
+    END LOOP;
+    RETURN p_date - 1;
+EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
+    RETURN p_date - 1;
+END;
 $$;
 
 -- ==============================================================================
