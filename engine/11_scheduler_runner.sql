@@ -246,11 +246,16 @@ $$;
 DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(DATE);
 DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(DATE, BOOLEAN);
 DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN);
+DROP PROCEDURE IF EXISTS dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN, VARCHAR);
+-- p_raise_on_failure: run FAILED/DEADLOCK termina com ERROR (exit != 0 no psql, falha
+-- visível em CI/cron). O estado da run e a telemetria são commitados antes do erro.
+-- proc_catchup passa FALSE e agrega as falhas do intervalo.
 CREATE OR REPLACE PROCEDURE dag_engine.proc_run_dag(
-    p_dag_name TEXT,
-    p_data     DATE,
-    p_verbose  BOOLEAN     DEFAULT TRUE,
-    p_run_type VARCHAR(20) DEFAULT 'INCREMENTAL'
+    p_dag_name         TEXT,
+    p_data             DATE,
+    p_verbose          BOOLEAN     DEFAULT TRUE,
+    p_run_type         VARCHAR(20) DEFAULT 'INCREMENTAL',
+    p_raise_on_failure BOOLEAN     DEFAULT TRUE
 )
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -264,6 +269,12 @@ DECLARE
     v_status        TEXT;
     v_error         TEXT;
 BEGIN
+    IF NOT EXISTS (SELECT 1 FROM dag_engine.tasks WHERE dag_name = p_dag_name) THEN
+        RAISE EXCEPTION 'DAG "%" não encontrado: nenhuma task deployada com esse nome.', p_dag_name
+            USING HINT = COALESCE('DAGs disponíveis: ' || (
+                SELECT string_agg(DISTINCT dag_name, ', ') FROM dag_engine.tasks), 'nenhum DAG deployado.');
+    END IF;
+
     IF p_verbose THEN
         RAISE NOTICE '=================================================';
         RAISE NOTICE '🚀 Iniciando DAG Async [%] para: %', p_dag_name, p_data;
@@ -277,8 +288,8 @@ BEGIN
         ))
         RETURNING run_id INTO v_run_id;
     EXCEPTION WHEN unique_violation THEN
-        RAISE WARNING 'Run já existe para "%" em %. Use proc_clear_run.', p_dag_name, p_data;
-        RETURN;
+        RAISE EXCEPTION 'Run já existe para "%" em %.', p_dag_name, p_data
+            USING HINT = format('Para reprocessar: CALL dag_engine.proc_clear_run(%L, %L);', p_dag_name, p_data);
     END;
 
     INSERT INTO dag_engine.task_instances (run_id, task_name)
@@ -334,11 +345,15 @@ BEGIN
             WHERE ti.run_id = v_run_id
               AND ti.status = 'PENDING'
               AND (ti.retry_after_ts IS NULL OR ti.retry_after_ts <= clock_timestamp())
+              -- Toda dependência precisa ter instância SUCCESS NESTA run. Uma dependência
+              -- sem instância (task fora do DAG) nunca libera a task → DEADLOCK explícito.
               AND NOT EXISTS (
                   SELECT 1 FROM unnest(t.dependencies) AS dep
-                  JOIN dag_engine.task_instances dep_ti
-                      ON dep_ti.run_id = v_run_id AND dep_ti.task_name = dep
-                  WHERE dep_ti.status != 'SUCCESS'
+                  WHERE NOT EXISTS (
+                      SELECT 1 FROM dag_engine.task_instances dep_ti
+                      WHERE dep_ti.run_id = v_run_id
+                        AND dep_ti.task_name = dep
+                        AND dep_ti.status = 'SUCCESS')
               )
               AND dag_engine.fn_try_acquire_task(v_run_id, ti.task_name)
             ORDER BY t.task_id
@@ -407,6 +422,13 @@ BEGIN
     END LOOP;
 
     CALL dag_medallion.proc_run_medallion(v_run_id);
+    COMMIT;
+
+    SELECT status INTO v_status FROM dag_engine.dag_runs WHERE run_id = v_run_id;
+    IF v_status <> 'SUCCESS' AND p_raise_on_failure THEN
+        RAISE EXCEPTION 'DAG "%" em %: run % terminou com status %.', p_dag_name, p_data, v_run_id, v_status
+            USING HINT = format('Detalhes: SELECT task_name, status, error_text FROM dag_engine.task_instances WHERE run_id = %s;', v_run_id);
+    END IF;
 END;
 $$;
 
