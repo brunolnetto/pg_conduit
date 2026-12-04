@@ -2,7 +2,7 @@
 -- pgflow engine — 11_scheduler_runner
 -- ==============================================================================
 -- proc_register_cron_job, proc_dispatch_task (dblink), coleta de workers,
--- advisory locks, proc_run_dag (final), limpeza de órfãos, proc_clear_run.
+-- advisory locks, proc_run_dag (final), limpeza de órfãos, proc_clear_run, proc_reset_dag.
 -- ==============================================================================
 
 -- 8.4 proc_register_cron_job: registra schedule do DAG como job pg_cron no deploy
@@ -467,5 +467,72 @@ BEGIN
     DELETE FROM dag_engine.dag_runs           WHERE run_id = v_run_id;
 
     IF p_verbose THEN RAISE NOTICE '🗑️ Run de % limpada. Pronto para re-execução.', p_date; END IF;
+END;
+$$;
+
+-- 9.14 proc_reset_dag: remove TODO o estado de um único DAG (runs, versões, tasks,
+-- telemetria medallion, alertas e job pg_cron), sem tocar nos demais DAGs.
+-- Útil para recomeçar um exemplo do zero (version_id volta a ser a primeira do DAG).
+-- Não remove dados de negócio: as tabelas escritas pelas tasks são do usuário.
+CREATE OR REPLACE PROCEDURE dag_engine.proc_reset_dag(p_dag_name TEXT, p_verbose BOOLEAN DEFAULT TRUE)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_runs     INT[];
+    v_versions INT[];
+    v_tasks    TEXT[];
+BEGIN
+    SELECT COALESCE(array_agg(run_id), '{}') INTO v_runs
+    FROM dag_engine.dag_runs WHERE dag_name = p_dag_name;
+
+    SELECT COALESCE(array_agg(version_id), '{}') INTO v_versions
+    FROM dag_engine.dag_versions WHERE dag_name = p_dag_name;
+
+    -- Nomes atuais + históricos (inclui sub-tasks de chunking já removidas do spec)
+    SELECT COALESCE(array_agg(DISTINCT task_name), '{}') INTO v_tasks
+    FROM (
+        SELECT task_name FROM dag_engine.tasks WHERE dag_name = p_dag_name
+        UNION
+        SELECT task_name FROM dag_engine.task_instances WHERE run_id = ANY(v_runs)
+    ) t;
+
+    -- Conexões dblink ainda abertas para runs deste DAG
+    FOR i IN 1 .. COALESCE(array_length(v_runs, 1), 0) LOOP
+        CALL dag_engine.proc_cleanup_orphan_workers(v_runs[i]);
+    END LOOP;
+
+    -- Telemetria medallion (filhos antes dos pais)
+    DELETE FROM dag_medallion.brnz_state_transitions_snap WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_medallion.fato_task_exec_partitioned  WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_medallion.dim_run                     WHERE dag_name = p_dag_name;
+    DELETE FROM dag_medallion.dim_dependency_edge         WHERE dag_name = p_dag_name;
+    DELETE FROM dag_medallion.task_health_cumulative      WHERE version_id = ANY(v_versions);
+    DELETE FROM dag_medallion.task_health_array_mensal    WHERE version_id = ANY(v_versions);
+    DELETE FROM dag_medallion.dim_task                    WHERE task_name = ANY(v_tasks);
+    DELETE FROM dag_engine.alert_log                      WHERE task_name = ANY(v_tasks);
+
+    -- Estado operacional
+    DELETE FROM dag_engine.async_workers     WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_engine.state_transitions WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_engine.task_instances    WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_engine.dag_runs          WHERE dag_name = p_dag_name;
+    UPDATE dag_engine.dag_versions SET parent_version = NULL WHERE dag_name = p_dag_name;
+    DELETE FROM dag_engine.dag_versions      WHERE dag_name = p_dag_name;
+    DELETE FROM dag_engine.tasks             WHERE dag_name = p_dag_name;
+
+    -- Job pg_cron (se pg_cron estiver instalado)
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+        BEGIN
+            PERFORM cron.unschedule('dag_run_' || p_dag_name);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+    END IF;
+
+    IF p_verbose THEN
+        RAISE NOTICE '🧹 DAG "%" resetado: % run(s), % versão(ões), % task(s) removidas.',
+            p_dag_name, COALESCE(array_length(v_runs, 1), 0),
+            COALESCE(array_length(v_versions, 1), 0), COALESCE(array_length(v_tasks, 1), 0);
+    END IF;
 END;
 $$;
