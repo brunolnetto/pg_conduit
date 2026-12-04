@@ -6,6 +6,7 @@
 #   2. Aplica pgflow_engine.sql (duas vezes: valida idempotência)
 #   3. Executa cada exemplo a partir do raw (examples/*/run_all.sql)
 #   4. Checa invariantes (runs, tasks, workers, versões, camadas derivadas)
+#   5. Testes de contrato da API (tests/api_contract.sh)
 #
 # Por padrão fala com o container do docker-compose. Para outro servidor:
 #   PSQL="psql -h localhost -p 5432 -U aluno -d curso_modelagem" ./scripts/validate_all.sh
@@ -63,6 +64,8 @@ reset_database() {
 
 load_engine()  { expand_sql "$PROJECT_ROOT/pgflow_engine.sql" | run_sql; }
 run_example()  { expand_sql "$EXAMPLES_DIR/$1/run_all.sql" | run_sql; }
+
+run_api_contract() { PSQL="$PSQL" "$PROJECT_ROOT/tests/api_contract.sh" >> "$LOG_FILE" 2>&1; }
 
 check_invariants() {
     run_sql <<'SQL'
@@ -138,6 +141,7 @@ for ex in "${EXAMPLES[@]}"; do
     step "Exemplo $ex (raw → DAG → análise)" run_example "$ex"
 done
 step "Invariantes"                            check_invariants
+step "Contrato da API"                        run_api_contract
 
 grep -E "NOTICE:  dag=" "$LOG_FILE" | sed 's/.*NOTICE:  /  📊 /'
 echo ""
