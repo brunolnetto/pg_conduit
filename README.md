@@ -83,7 +83,9 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 ├── scripts/
 │   ├── setup_database.sql      # Resets schemas; loads every example's raw + procedures
 │   ├── setup_biblioteca.sql    # Lesson 03 schema (DDL only, no DAG)
-│   └── validate_all.sh         # End-to-end validation (reset → engine ×2 → all examples → invariants)
+│   └── validate_all.sh         # End-to-end validation (reset → engine ×2 → all examples → invariants → API contract)
+├── tests/
+│   └── api_contract.sh         # API contract tests: validation errors, exit codes, failure handling
 ├── docker/initdb/              # First-boot init scripts for the container
 ├── Dockerfile                  # postgres:15 + pg_cron (preloaded) + dblink
 └── docker-compose.yaml
@@ -216,6 +218,28 @@ CALL dag_engine.proc_run_dag('daily_varejo_dw', '2024-05-04');
 CALL dag_engine.proc_catchup('daily_varejo_dw', '2024-05-06', '2024-07-04');
 ```
 
+### Spec validation
+
+`proc_deploy_dag` validates the whole spec before writing anything and rejects:
+
+- a dependency that is not a task of the same spec (typos included);
+- a `task_name` repeated in the spec, or already owned by **another** DAG
+  (`task_name` is unique engine-wide: prefix tasks with the DAG name);
+- an invalid `chunk_config`: unknown keys, missing `column`, `buckets` outside 2–64,
+  `method` other than `hash`/`range`, or `call_args` without the method's token
+  (`$chunk_filter` for `hash`; `$range_start` and `$range_end` for `range`);
+- a graph that has a cycle or is not a single connected component.
+
+### Failures are errors
+
+`proc_run_dag` raises an `ERROR` (non-zero `psql` exit code) when the DAG does not exist,
+when a run for that date already exists (use `proc_clear_run`), and when the run ends
+`FAILED` or `DEADLOCK`. The run state and its telemetry are committed before the error,
+so they stay queryable. Pass `p_raise_on_failure => FALSE` to only get the final status.
+
+`proc_catchup` processes the whole range, then raises one `ERROR` listing the failed
+dates. Dates already `SUCCESS` are skipped, so re-running it retries only the failures.
+
 ---
 
 ## Operations and Monitoring
@@ -270,7 +294,8 @@ Primary validation path:
 It resets the database, applies the engine twice (idempotency check), runs every example from its raw seed and asserts:
 expected run count per DAG, all runs/tasks `SUCCESS`, no orphan dblink workers, at most one
 active version per DAG, and every derived layer populated. Each example's `analise.sql` also
-runs the lesson's own assertions. Logs go to `validation_log.txt`.
+runs the lesson's own assertions. Finally `tests/api_contract.sh` checks the API's error
+contract (rejected specs, exit codes, persisted state on failure). Logs go to `validation_log.txt`.
 
 To target a server other than the compose container:
 
@@ -302,7 +327,8 @@ If no worker connection can be opened, tasks fall back to synchronous execution
 ## Important Caveats
 
 - Some procedures use internal `COMMIT` for orchestration/worker control.
-  - Do **not** call these inside outer transaction blocks.
+  - Do **not** call these inside outer transaction blocks — this includes
+    `psql -c "CALL a; CALL b"`, which runs both statements in one implicit transaction.
 - Cycle-prevention logic is enforced by trigger (`trg_check_cycles`) to block circular dependencies.
 - Scheduling behavior depends on correct `pg_cron` environment/configuration.
 
