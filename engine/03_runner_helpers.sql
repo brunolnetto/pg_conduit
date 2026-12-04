@@ -575,19 +575,100 @@ BEGIN
 END;
 $$;
 
+-- fn_count_statements: quantos comandos não vazios há num texto SQL. Separa por ';'
+-- fora de strings ('...', E'...'), identificadores ("..."), dollar quotes ($tag$...$tag$)
+-- e comentários (-- e /* */ aninhados). Usada para detectar a transação implícita.
+CREATE OR REPLACE FUNCTION dag_engine.fn_count_statements(p_sql TEXT)
+RETURNS INT LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    n       INT := COALESCE(length(p_sql), 0);
+    i       INT := 1;
+    c       TEXT;
+    prev    TEXT := '';
+    v_tag   TEXT;
+    v_depth INT;
+    v_end   INT;
+    v_esc   BOOLEAN;
+    v_count INT := 0;
+    v_body  BOOLEAN := FALSE;    -- o comando corrente já tem conteúdo
+BEGIN
+    WHILE i <= n LOOP
+        c := substr(p_sql, i, 1);
+        IF c = '-' AND substr(p_sql, i, 2) = '--' THEN
+            v_end := strpos(substr(p_sql, i), E'\n');
+            i := CASE WHEN v_end = 0 THEN n + 1 ELSE i + v_end END;
+            prev := ' ';
+            CONTINUE;
+        ELSIF c = '/' AND substr(p_sql, i, 2) = '/*' THEN
+            v_depth := 1; i := i + 2;
+            WHILE i <= n AND v_depth > 0 LOOP
+                IF substr(p_sql, i, 2) = '/*' THEN v_depth := v_depth + 1; i := i + 2;
+                ELSIF substr(p_sql, i, 2) = '*/' THEN v_depth := v_depth - 1; i := i + 2;
+                ELSE i := i + 1; END IF;
+            END LOOP;
+            prev := ' ';
+            CONTINUE;
+        ELSIF c = ';' THEN
+            IF v_body THEN v_count := v_count + 1; END IF;
+            v_body := FALSE;
+        ELSIF c = '''' THEN
+            -- E'...' aceita \' como escape; nos dois formatos '' é uma aspa literal
+            v_esc := upper(prev) = 'E' AND COALESCE(substr(p_sql, i - 2, 1), '') !~ '[A-Za-z0-9_$]';
+            i := i + 1;
+            WHILE i <= n LOOP
+                IF v_esc AND substr(p_sql, i, 1) = '\' THEN i := i + 2;
+                ELSIF substr(p_sql, i, 2) = '''''' THEN i := i + 2;
+                ELSIF substr(p_sql, i, 1) = '''' THEN EXIT;
+                ELSE i := i + 1; END IF;
+            END LOOP;
+            v_body := TRUE;
+        ELSIF c = '"' THEN
+            i := i + 1;
+            WHILE i <= n LOOP
+                IF substr(p_sql, i, 2) = '""' THEN i := i + 2;
+                ELSIF substr(p_sql, i, 1) = '"' THEN EXIT;
+                ELSE i := i + 1; END IF;
+            END LOOP;
+            v_body := TRUE;
+        ELSIF c = '$' AND prev !~ '[A-Za-z0-9_$]'
+              AND substr(p_sql, i) ~ '^\$([A-Za-z_][A-Za-z0-9_]*)?\$' THEN
+            v_tag := substring(substr(p_sql, i) FROM '^(\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)');
+            v_end := strpos(substr(p_sql, i + length(v_tag)), v_tag);
+            -- i passa a apontar para o último caractere do delimitador de fechamento
+            i := CASE WHEN v_end = 0 THEN n ELSE i + length(v_tag) + v_end + length(v_tag) - 2 END;
+            v_body := TRUE;
+        ELSIF c !~ '\s' THEN
+            v_body := TRUE;
+        END IF;
+        prev := c;
+        i := i + 1;
+    END LOOP;
+    RETURN v_count + CASE WHEN v_body THEN 1 ELSE 0 END;
+END;
+$$;
+
 -- fn_assert_not_in_transaction: procedures que fazem COMMIT interno não podem rodar
--- dentro de um bloco de transação. Detecta BEGIN explícito (a transação começou
--- antes do statement atual) e falha com uma mensagem clara, antes de qualquer trabalho.
--- Após um COMMIT interno, now() avança além de statement_timestamp(): chamadas
--- aninhadas (ex.: proc_catchup → proc_run_dag) continuam permitidas.
+-- dentro de um bloco de transação, e falham com uma mensagem clara antes de qualquer
+-- trabalho em dois casos:
+--   - BEGIN explícito: a transação começou antes do statement atual. Após um COMMIT
+--     interno, now() avança além de statement_timestamp(): chamadas aninhadas (ex.:
+--     proc_catchup → proc_run_dag) continuam permitidas;
+--   - transação implícita: vários comandos numa única mensagem (psql -c "CALL a; CALL b")
+--     rodam numa transação só, com timestamps iguais aos de uma chamada isolada. O texto
+--     enviado pelo cliente (current_query(), sem truncamento) revela os vários comandos.
 CREATE OR REPLACE FUNCTION dag_engine.fn_assert_not_in_transaction(p_routine TEXT)
 RETURNS VOID LANGUAGE plpgsql AS $$
 BEGIN
     IF transaction_timestamp() < statement_timestamp() THEN
         RAISE EXCEPTION '% não pode ser chamada dentro de um bloco de transação (BEGIN ... COMMIT).', p_routine
             USING ERRCODE = 'active_sql_transaction',
-                  HINT = 'A rotina faz COMMIT entre as etapas. Chame-a fora de BEGIN/COMMIT, '
-                      || 'um CALL por comando (psql -c "CALL a; CALL b" também abre uma transação única).';
+                  HINT = 'A rotina faz COMMIT entre as etapas. Chame-a fora de BEGIN/COMMIT, um CALL por comando.';
+    END IF;
+    IF dag_engine.fn_count_statements(current_query()) > 1 THEN
+        RAISE EXCEPTION '% não pode ser enviada junto com outros comandos numa única mensagem (ex.: psql -c "CALL a; CALL b"): o PostgreSQL executa todos numa transação implícita.', p_routine
+            USING ERRCODE = 'active_sql_transaction',
+                  HINT = 'A rotina faz COMMIT entre as etapas. Envie um comando por vez: '
+                      || 'psql -c "CALL a" -c "CALL b", ou os comandos num arquivo com psql -f.';
     END IF;
 END;
 $$;

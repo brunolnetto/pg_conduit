@@ -38,6 +38,7 @@ ORDER BY run_date DESC;
 -- avg_parallelism < 1 = pipeline seqüencial na prática (desperdício de dblink).
 -- throughput_dod_pct negativo = regressão de capacidade no dia.
 SELECT
+    dag_name,
     run_date,
     tasks_succeeded,
     tasks_failed,

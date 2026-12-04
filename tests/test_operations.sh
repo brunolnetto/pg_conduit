@@ -103,8 +103,25 @@ out=$(printf "BEGIN;\nCALL pgflow.catchup('op_tx', '2024-07-01', '2024-07-02');\
 if grep -q "proc_catchup não pode ser chamada dentro de um bloco de transação" <<<"$out"; then
     pass "catchup dentro de BEGIN falha com mensagem explicativa"
 else fail "catchup dentro de BEGIN" "$out"; fi
+expect_error "run junto com outro comando na mesma mensagem (transação implícita)" \
+    'proc_run_dag não pode ser enviada junto com outros comandos numa única mensagem' \
+    "CALL pgflow.run('op_tx', '2024-07-01'); CALL pgflow.run('op_tx', '2024-07-02')"
+expect_error "catchup depois de outro comando na mesma mensagem" \
+    'proc_catchup não pode ser enviada junto com outros comandos numa única mensagem' \
+    "SELECT 1; CALL pgflow.catchup('op_tx', '2024-07-01', '2024-07-02')"
 expect_value "nenhuma run criada pelas tentativas em transação" "0" \
     "SELECT COUNT(*) FROM pgflow.runs WHERE dag_name = 'op_tx'"
+expect_ok "um comando com ';' final, ';' em string e comentário não é barrado" \
+    "CALL pgflow.run('op_tx', '2024-07-03'); -- ; CALL pgflow.run('op_tx', '2024-07-04');"
+expect_ok "DO com vários comandos dentro do corpo não é barrado" \
+    "DO \$\$ BEGIN CALL pgflow.run('op_tx', '2024-07-04'); CALL pgflow.run('op_tx', '2024-07-05'); END \$\$"
+expect_value "runs das chamadas permitidas" "2024-07-03,2024-07-04,2024-07-05" \
+    "SELECT string_agg(run_date::TEXT, ',' ORDER BY run_date) FROM pgflow.runs WHERE dag_name = 'op_tx' AND status = 'SUCCESS'"
+expect_value "fn_count_statements ignora ';' em strings, identificadores, dollar quotes e comentários" "1,1,1,1,1,1,2,2,0" \
+    "SELECT string_agg(dag_engine.fn_count_statements(x)::TEXT, ',' ORDER BY o) FROM (VALUES
+        (1, 'CALL a(''x;y''); ;'), (2, 'SELECT E''\\'';'''), (3, 'SELECT \"a;\"\"b\"'),
+        (4, 'DO \$f\$ x; \$\$ y; \$f\$'), (5, 'CALL a() /* ; /* ; */ ; */'), (6, 'SELECT 1 -- ; SELECT 2'),
+        (7, 'SELECT a\$b; SELECT 2'), (8, 'SELECT ''it''''s''; CALL b()'), (9, NULL)) v(o, x)"
 expect_true "fn_assert_not_in_transaction permite chamada fora de bloco" \
     "SELECT dag_engine.fn_assert_not_in_transaction('x') IS NOT DISTINCT FROM NULL OR TRUE"
 

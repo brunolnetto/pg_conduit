@@ -526,7 +526,6 @@ BEGIN
     DELETE FROM dag_medallion.brnz_state_transitions_snap WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = ANY(v_runs);
-    DELETE FROM dag_medallion.fato_task_exec_partitioned  WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.dim_run                     WHERE dag_name = p_dag_name;
     DELETE FROM dag_medallion.dim_dependency_edge         WHERE dag_name = p_dag_name;
     DELETE FROM dag_medallion.task_health_cumulative      WHERE version_id = ANY(v_versions);

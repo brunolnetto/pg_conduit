@@ -45,6 +45,11 @@ CREATE TABLE IF NOT EXISTS dag_engine.async_workers (
 
 -- 9.4 fn_bgw_task: wrapper executado na sessão do worker (dblink) ou inline (fallback síncrono)
 -- Executa o SQL, persiste SUCCESS/PENDING(retry)/FAILED e cascade UPSTREAM_FAILED.
+-- Volume (task_instances.rows_processed), na ordem de precedência:
+--   1. o total informado pela task com pgflow.report_rows(n);
+--   2. o retorno da task, quando ela é uma função que retorna smallint/integer/bigint;
+--   3. o valor que a própria task gravou na coluna (mantido).
+-- Tentativas que falham não contam: o EXCEPTION desfaz também a configuração local.
 CREATE OR REPLACE FUNCTION dag_engine.fn_bgw_task(
     p_run_id    INT,
     p_task_name VARCHAR(100),
@@ -55,16 +60,30 @@ DECLARE
     v_cur_att     INT;
     v_retry_delay INT;
     v_max_retries INT;
+    v_ret_type    TEXT;
+    v_ret         TEXT;
+    v_rows        BIGINT;
 BEGIN
     -- Run corrente visível para a task (pgflow.trigger_dag liga a run filha a ela)
     PERFORM set_config('pgflow.current_run_id', p_run_id::TEXT, true);
-    EXECUTE p_sql;
+    PERFORM set_config('pgflow.rows_processed', '', true);   -- acumulado por pgflow.report_rows
+    IF p_sql LIKE 'SELECT %' THEN
+        -- Função: o tipo do retorno decide se ele é uma contagem de linhas
+        EXECUTE format('SELECT pg_typeof(r)::TEXT, r::TEXT FROM (%s) AS q(r)', p_sql)
+        INTO v_ret_type, v_ret;
+    ELSE
+        EXECUTE p_sql;
+    END IF;
+    v_rows := COALESCE(
+        NULLIF(current_setting('pgflow.rows_processed', true), '')::BIGINT,
+        CASE WHEN v_ret_type IN ('smallint', 'integer', 'bigint') THEN v_ret::BIGINT END);
 
     UPDATE dag_engine.task_instances
-    SET status      = 'SUCCESS',
-        end_ts      = clock_timestamp(),
-        duration_ms = EXTRACT(EPOCH FROM (clock_timestamp() - start_ts)) * 1000,
-        bgw_pid     = NULL
+    SET status         = 'SUCCESS',
+        end_ts         = clock_timestamp(),
+        duration_ms    = EXTRACT(EPOCH FROM (clock_timestamp() - start_ts)) * 1000,
+        rows_processed = COALESCE(v_rows, rows_processed),
+        bgw_pid        = NULL
     WHERE run_id = p_run_id AND task_name = p_task_name;
     -- async_workers pertence ao coordenador (proc_run_dag): ele drena o resultado,
     -- desconecta e só então remove a linha. O worker não a apaga.

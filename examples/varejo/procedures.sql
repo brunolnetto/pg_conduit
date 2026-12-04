@@ -281,6 +281,8 @@ CREATE TABLE varejo.fato_vendas (
 CREATE OR REPLACE PROCEDURE varejo.proc_ingestao_fato_vendas(p_data_processamento DATE)
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    v_linhas BIGINT;
 BEGIN
     -- 1. Idempotência: Limpa a janela do dia
     DELETE FROM varejo.fato_vendas WHERE data_venda = p_data_processamento;
@@ -299,6 +301,10 @@ BEGIN
        AND c.data_inicio <= src.data_venda
        AND (c.data_fim >= src.data_venda OR c.data_fim IS NULL)
     WHERE src.data_venda = p_data_processamento;
+
+    -- 3. Volume do dia para a telemetria do motor (rows_processed, anomalia de volume)
+    GET DIAGNOSTICS v_linhas = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_linhas);
 END;
 $$;
 

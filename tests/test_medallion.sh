@@ -20,9 +20,8 @@
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 cleanup() {
-    reset_dags md_fan md_side md_third md_fourth
+    reset_dags md_fan md_side md_third md_fourth md_twin
     sql "DELETE FROM t.attempts WHERE task = 'flaky' AND run_date BETWEEN '2023-03-01' AND '2023-03-31'" >/dev/null
-    sql "DROP TABLE IF EXISTS dag_medallion.fato_task_exec_2025_03" >/dev/null
     sql "DROP SCHEMA IF EXISTS t_medallion CASCADE" >/dev/null
 }
 
@@ -30,7 +29,7 @@ cleanup
 sql_script >/dev/null <<'SQL'
 CREATE SCHEMA t_medallion;
 -- Trabalho com duração controlada; falha (relation missing) nas datas de `bad`;
--- reporta volume em task_instances.rows_processed (10x em 2023-03-15)
+-- informa o volume com pgflow.report_rows (10x em 2023-03-15)
 CREATE PROCEDURE t_medallion.work(p DATE, task TEXT, secs NUMERIC, bad TEXT DEFAULT NULL, nrows INT DEFAULT NULL)
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -39,10 +38,7 @@ BEGIN
         EXECUTE 'SELECT 1 FROM t_medallion.tabela_inexistente';
     END IF;
     IF nrows IS NOT NULL THEN
-        UPDATE dag_engine.task_instances ti
-        SET rows_processed = CASE WHEN p = '2023-03-15' THEN nrows * 10 ELSE nrows END
-        FROM dag_engine.dag_runs r
-        WHERE r.run_id = ti.run_id AND r.run_date = p AND ti.task_name = task;
+        PERFORM pgflow.report_rows(CASE WHEN p = '2023-03-15' THEN nrows * 10 ELSE nrows END);
     END IF;
 END $$;
 CREATE PROCEDURE t_medallion.timeout(p DATE)
@@ -513,12 +509,13 @@ expect_value "gold_data_freshness: duração da pipeline coerente" "t" \
 expect_value "gold_cross_run_correlation: pares com runs em comum (md_clean_a só 28)" "30|28" \
     "SELECT (SELECT shared_runs FROM dag_medallion.gold_cross_run_correlation WHERE task_a = 'md_extract' AND task_b = 'md_slow')
      || '|' || (SELECT shared_runs FROM dag_medallion.gold_cross_run_correlation WHERE task_a = 'md_clean_a' AND task_b = 'md_slow')"
-expect_true "gold_cross_run_correlation: pearson_r e r_vs_total recalculados por run_date" \
-    "WITH m AS (SELECT run_date, task_name, duration_ms FROM dag_medallion.fato_task_exec WHERE final_status = 'SUCCESS' AND duration_ms IS NOT NULL),
-          t AS (SELECT run_date, SUM(duration_ms) tot FROM m GROUP BY 1)
-     SELECT g.pearson_r = (SELECT ROUND(CORR(a.duration_ms, b.duration_ms)::NUMERIC, 4) FROM m a JOIN m b USING (run_date)
+expect_true "gold_cross_run_correlation: pearson_r e r_vs_total recalculados por run" \
+    "WITH m AS (SELECT run_id, task_name, duration_ms FROM dag_medallion.fato_task_exec WHERE final_status = 'SUCCESS' AND duration_ms IS NOT NULL),
+          t AS (SELECT run_id, SUM(duration_ms) tot FROM m GROUP BY 1)
+     SELECT g.dag_name = 'md_fan'
+        AND g.pearson_r = (SELECT ROUND(CORR(a.duration_ms, b.duration_ms)::NUMERIC, 4) FROM m a JOIN m b USING (run_id)
                            WHERE a.task_name = 'md_extract' AND b.task_name = 'md_slow')
-        AND g.task_b_r_vs_total = (SELECT ROUND(CORR(m.duration_ms, t.tot)::NUMERIC, 4) FROM m JOIN t USING (run_date) WHERE m.task_name = 'md_slow')
+        AND g.task_b_r_vs_total = (SELECT ROUND(CORR(m.duration_ms, t.tot)::NUMERIC, 4) FROM m JOIN t USING (run_id) WHERE m.task_name = 'md_slow')
         AND g.correlation_label = CASE WHEN g.pearson_r > 0.8 THEN '🔴 ACOPLAMENTO FORTE (r>0.8)' WHEN g.pearson_r > 0.5 THEN '🟡 CORRELAÇÃO MODERADA (r>0.5)'
                                        WHEN g.pearson_r < -0.5 THEN '🔵 CORRELAÇÃO NEGATIVA (r<-0.5)' ELSE '⬜ SEM CORRELAÇÃO' END
      FROM dag_medallion.gold_cross_run_correlation g WHERE g.task_a = 'md_extract' AND g.task_b = 'md_slow'"
@@ -557,27 +554,44 @@ expect_value "mgold_anomaly_feed = vw_anomaly_feed (runs do md_fan), com versão
 expect_value "mgold_anomaly_feed: z_score > 1 e dag_name preenchido" "t" \
     "SELECT bool_and(z_score > 1 AND dag_name = 'md_fan') FROM dag_medallion.mgold_anomaly_feed WHERE task_name = 'md_slow'"
 
-section "proc_run_medallion e particionamento"
+section "proc_run_medallion"
 RUN10=$(value "SELECT $(run_of 2023-03-10)")
 expect_ok "proc_run_medallion reprocessa uma run BACKFILL" "CALL dag_medallion.proc_run_medallion($RUN10)"
 expect_value "reprocessamento medallion é idempotente (fato, bronze, dim_run)" "5|5|1" \
     "SELECT (SELECT COUNT(*) FROM dag_medallion.fato_task_exec WHERE run_id = $(run_of 2023-03-10)) || '|' ||
             (SELECT COUNT(*) FROM dag_medallion.brnz_task_instances_snap WHERE run_id = $(run_of 2023-03-10)) || '|' ||
             (SELECT COUNT(*) FROM dag_medallion.dim_run WHERE run_id = $(run_of 2023-03-10))"
-expect_value "runs criam a partição mensal de fato_task_exec_partitioned" "2" \
-    "SELECT COUNT(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
-     WHERE i.inhparent = 'dag_medallion.fato_task_exec_partitioned'::regclass
-       AND c.relname IN ('fato_task_exec_2023_03', 'fato_task_exec_2023_04')"
-expect_ok "proc_ensure_partition cria partição nova" "CALL dag_medallion.proc_ensure_partition('2025-03-15')"
-expect_ok "proc_ensure_partition é idempotente" "CALL dag_medallion.proc_ensure_partition('2025-03-31')"
-expect_value "partição cobre o mês inteiro" "FOR VALUES FROM ('2025-03-01') TO ('2025-04-01')" \
-    "SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE oid = 'dag_medallion.fato_task_exec_2025_03'::regclass"
-expect_value "linhas de fato roteiam para a partição do mês" "2023-03|150" \
-    "BEGIN; INSERT INTO dag_medallion.fato_task_exec_partitioned
-              (run_id, run_date, task_name, task_sk, error_class_sk, attempt, final_status, duration_ms)
-            SELECT run_id, run_date, task_name, task_sk, error_class_sk, attempt, final_status, duration_ms
-            FROM dag_medallion.fato_task_exec WHERE run_id IN $FAN_RUNS;
-     SELECT '2023-03|' || COUNT(*) FROM dag_medallion.fato_task_exec_2023_03 WHERE task_name LIKE 'md\_%'; ROLLBACK;"
+expect_value "sem tabela particionada nem criação de partições por run" "0|0" \
+    "SELECT (SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'dag_medallion' AND c.relkind IN ('r', 'p')
+               AND c.relname ~ '^fato_task_exec_(partitioned|\\d{4}_\\d{2})$') || '|' ||
+            (SELECT COUNT(*) FROM pg_proc WHERE proname = 'proc_ensure_partition')"
+
+section "Grão por DAG: outro DAG nos mesmos dias"
+deploy "$(spec md_twin '[{"task_name":"md_twin_a","call_fn":"t.sleep","call_args":["$1",0.05]},
+                          {"task_name":"md_twin_b","call_fn":"t.sleep","call_args":["$1",0.05],"dependencies":["md_twin_a"]}]')"
+expect_ok "catchup de md_twin nos 6 primeiros dias de md_fan" "CALL pgflow.catchup('md_twin', '2023-03-01', '2023-03-06')"
+expect_value "gold_cross_run_correlation: só pares do mesmo DAG; md_fan intacto" "0|6|30" \
+    "SELECT (SELECT COUNT(*) FROM dag_medallion.gold_cross_run_correlation
+             WHERE (task_a LIKE 'md\_twin%') <> (task_b LIKE 'md\_twin%')) || '|' ||
+            (SELECT shared_runs FROM dag_medallion.gold_cross_run_correlation WHERE dag_name = 'md_twin') || '|' ||
+            (SELECT shared_runs FROM dag_medallion.gold_cross_run_correlation WHERE task_a = 'md_extract' AND task_b = 'md_slow')"
+expect_value "gold_cross_run_correlation: total do pipeline é o da run, não o do dia" "t" \
+    "SELECT task_a_r_vs_total = (SELECT ROUND(CORR(f.duration_ms, t.tot)::NUMERIC, 4)
+                                 FROM dag_medallion.fato_task_exec f
+                                 JOIN (SELECT run_id, SUM(duration_ms) tot FROM dag_medallion.fato_task_exec
+                                       WHERE final_status = 'SUCCESS' GROUP BY run_id) t USING (run_id)
+                                 WHERE f.task_name = 'md_extract' AND f.final_status = 'SUCCESS')
+     FROM dag_medallion.gold_cross_run_correlation WHERE task_a = 'md_extract' AND task_b = 'md_slow'"
+expect_value "mgold_cross_run_correlation materializa o par de md_twin (índice único por DAG)" "md_twin|md_twin_a|md_twin_b" \
+    "SELECT dag_name || '|' || task_a || '|' || task_b FROM dag_medallion.mgold_cross_run_correlation WHERE dag_name = 'md_twin'"
+expect_value "v_throughput_metrics: uma linha por DAG no mesmo dia, sem somar os dois" "md_fan:5|md_twin:2" \
+    "SELECT string_agg(dag_name || ':' || tasks_total, '|' ORDER BY dag_name)
+     FROM dag_engine.v_throughput_metrics WHERE run_date = '2023-03-02'"
+expect_value "v_throughput_metrics: média de 7 dias só com runs do mesmo DAG" "t" \
+    "SELECT ABS(throughput_7d_avg - (SELECT AVG(tasks_per_run_hour) FROM dag_engine.v_throughput_metrics
+                                     WHERE dag_name = 'md_twin' AND run_date BETWEEN '2023-02-24' AND '2023-03-03')) <= 0.01
+     FROM dag_engine.v_throughput_metrics WHERE dag_name = 'md_twin' AND run_date = '2023-03-03'"
 
 [[ -n "${MD_KEEP:-}" ]] || cleanup
 finish

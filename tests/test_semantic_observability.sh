@@ -41,16 +41,14 @@ cleanup
 sql_script >/dev/null <<'EOF'
 CREATE SCHEMA t_semantic;
 CREATE TABLE t_semantic.sink (run_date DATE, n INT);
--- Rotina de negócio que reporta o volume processado na própria task_instance
--- (rows_processed é preenchido pela rotina; o motor não o calcula)
+-- Rotina de negócio que informa o volume processado com pgflow.report_rows
 CREATE PROCEDURE t_semantic.volume(p DATE, n INT)
 LANGUAGE plpgsql AS $$
+DECLARE v_n BIGINT;
 BEGIN
     INSERT INTO t_semantic.sink SELECT p, g FROM generate_series(1, n) g;
-    UPDATE dag_engine.task_instances ti SET rows_processed = n
-    FROM dag_engine.dag_runs r
-    WHERE r.run_id = ti.run_id AND r.dag_name = 'so_main' AND r.run_date = p
-      AND ti.task_name = 'so_volume';
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END $$;
 EOF
 
@@ -255,23 +253,22 @@ expect_value "queue depth: retry em D2 gera 2 transições extras para so_flaky 
     "SELECT COUNT(*) FROM dag_engine.v_queue_depth_timeline q JOIN dag_engine.dag_runs r USING (run_id)
      WHERE r.dag_name = 'so_main' AND q.run_date = DATE '$D2' AND q.trigger_task = 'so_flaky'"
 expect_value "throughput: dia normal tem 7 tasks, 100% de sucesso" "7|7|0|100.00" \
-    "SELECT tasks_total, tasks_succeeded, tasks_failed, success_rate_pct FROM dag_engine.v_throughput_metrics WHERE run_date = DATE '$D24'"
-# Grão da view: run_date de todos os DAGs — D5 e D12 só têm runs de so_main
+    "SELECT tasks_total, tasks_succeeded, tasks_failed, success_rate_pct FROM dag_engine.v_throughput_metrics WHERE dag_name = 'so_main' AND run_date = DATE '$D24'"
 expect_value "throughput: dia de falha conta FAILED e UPSTREAM_FAILED (5 de 7)" "7|5|1|1|71.43" \
     "SELECT tasks_total, tasks_succeeded, tasks_failed, tasks_upstream_failed, success_rate_pct
-     FROM dag_engine.v_throughput_metrics WHERE run_date = DATE '$D5'"
+     FROM dag_engine.v_throughput_metrics WHERE dag_name = 'so_main' AND run_date = DATE '$D5'"
 expect_value "throughput: UPSTREAM_FAILED só nos dias de falha (D5, D12)" "$D5,$D12" \
     "SELECT string_agg(run_date::TEXT, ',' ORDER BY run_date) FROM dag_engine.v_throughput_metrics
-     WHERE tasks_upstream_failed > 0 AND run_date BETWEEN DATE '$B' AND DATE '$D24'"
+     WHERE dag_name = 'so_main' AND tasks_upstream_failed > 0 AND run_date BETWEEN DATE '$B' AND DATE '$D24'"
 expect_value "throughput: CPU da run em minutos vem das durações (5 x 100 + 250 + 5000 ms em D24)" "0.0958" \
-    "SELECT total_task_cpu_min FROM dag_engine.v_throughput_metrics WHERE run_date = DATE '$D24'"
+    "SELECT total_task_cpu_min FROM dag_engine.v_throughput_metrics WHERE dag_name = 'so_main' AND run_date = DATE '$D24'"
 expect_value "throughput: retries contados só nos dias de flaky" "$D2,$D8" \
     "SELECT string_agg(run_date::TEXT, ',' ORDER BY run_date) FROM dag_engine.v_throughput_metrics
-     WHERE tasks_with_retry > 0 AND run_date BETWEEN DATE '$B' AND DATE '$D24'"
+     WHERE dag_name = 'so_main' AND tasks_with_retry > 0 AND run_date BETWEEN DATE '$B' AND DATE '$D24'"
 expect_true "throughput: paralelismo efetivo > 0, média 7d e variação diária calculadas" \
     "SELECT bool_and(avg_parallelism > 0 AND tasks_per_run_hour > 0 AND throughput_7d_avg > 0)
         AND COUNT(throughput_dod_pct) >= COUNT(*) - 1
-     FROM dag_engine.v_throughput_metrics WHERE run_date BETWEEN DATE '$B' AND DATE '$D24'"
+     FROM dag_engine.v_throughput_metrics WHERE dag_name = 'so_main' AND run_date BETWEEN DATE '$B' AND DATE '$D24'"
 
 # ------------------------------------------------------------------------------
 section "dag_semantic: relatórios"

@@ -2,11 +2,12 @@
 # ==============================================================================
 # Execução: paralelismo async (dblink), ordem por dependências, transições de
 # estado, retries, propagação de falha, fallback síncrono, timeout de worker,
-# chunking hash/range com dados reais (cada linha processada exatamente uma vez)
+# chunking hash/range com dados reais (cada linha processada exatamente uma vez),
+# volume processado (pgflow.report_rows e funções que retornam contagem)
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DAGS=(ex_par ex_retry ex_retry_fail ex_fail ex_sync ex_timeout ex_hash ex_range)
+DAGS=(ex_par ex_retry ex_retry_fail ex_fail ex_sync ex_timeout ex_hash ex_range ex_rows)
 reset_dags "${DAGS[@]}"
 
 # Configuração por banco (vale para as próximas sessões: o coordenador lê o GUC)
@@ -28,9 +29,26 @@ CREATE TABLE t_ex.out_hash  (id INT, chunk TEXT);
 CREATE TABLE t_ex.out_range (id INT);
 CREATE PROCEDURE t_ex.process_hash(p DATE, f TEXT)
 LANGUAGE plpgsql AS $$
+DECLARE v_n BIGINT;
 BEGIN
     EXECUTE format('INSERT INTO t_ex.out_hash SELECT id, %L FROM t_ex.items WHERE %s', f, f);
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END $$;
+-- Volume: informado em partes, retornado por função, os dois juntos, retorno não numérico
+CREATE PROCEDURE t_ex.rows_in_parts(p DATE)
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pgflow.report_rows(3);
+    PERFORM pgflow.report_rows(4);
+    PERFORM pgflow.report_rows(NULL);
+END $$;
+CREATE FUNCTION t_ex.rows_returned(p DATE) RETURNS BIGINT
+LANGUAGE sql AS $$ SELECT 42::BIGINT $$;
+CREATE FUNCTION t_ex.rows_both(p DATE) RETURNS INT
+LANGUAGE plpgsql AS $$ BEGIN PERFORM pgflow.report_rows(5); RETURN 99; END $$;
+CREATE FUNCTION t_ex.rows_text(p DATE) RETURNS TEXT
+LANGUAGE sql AS $$ SELECT '123' $$;
 CREATE PROCEDURE t_ex.process_range(p DATE, s TIMESTAMP, e TIMESTAMP)
 LANGUAGE sql AS $$
     INSERT INTO t_ex.out_range SELECT id FROM t_ex.items WHERE ts BETWEEN s AND e
@@ -162,6 +180,10 @@ expect_true "downstream roda depois de todos os chunks" \
         SELECT ti.end_ts FROM dag_engine.task_instances ti JOIN dag_engine.dag_runs r USING (run_id)
         WHERE r.dag_name = 'ex_hash' AND ti.task_name LIKE 'ex_hash_proc_chunk_%')"
 
+expect_value "cada chunk informa o próprio volume; a soma cobre todas as linhas" "4|205" \
+    "SELECT COUNT(*) || '|' || SUM(rows_processed) FROM pgflow.run_status('ex_hash', '2024-04-01')
+     WHERE task_name LIKE 'ex_hash_proc_chunk_%' AND rows_processed > 0"
+
 section "Chunking range com dados (bordas das janelas)"
 deploy "$(spec ex_range '[{"task_name":"ex_range_proc","call_fn":"t_ex.process_range",
    "call_args":["$1","$range_start","$range_end"],"chunk_config":{"column":"ts","buckets":4}}]')"
@@ -170,6 +192,33 @@ expect_value "todas as linhas do dia processadas exatamente uma vez, inclusive n
     "SELECT COUNT(*) || '|' || COUNT(DISTINCT id) FROM t_ex.out_range"
 expect_value "borda 05:59:59.999999 / 06:00:00 / 23:59:59.999999 cobertas" "5" \
     "SELECT COUNT(*) FROM t_ex.out_range WHERE id BETWEEN 1000 AND 1004"
+
+section "Volume processado (rows_processed)"
+deploy "$(spec ex_rows '[
+  {"task_name":"ex_rows_parts","call_fn":"t_ex.rows_in_parts"},
+  {"task_name":"ex_rows_returned","call_fn":"t_ex.rows_returned"},
+  {"task_name":"ex_rows_both","call_fn":"t_ex.rows_both"},
+  {"task_name":"ex_rows_text","call_fn":"t_ex.rows_text"},
+  {"task_name":"ex_rows_none","call_fn":"t.ok"}
+]' '"allow_disconnected": true')"
+expect_ok "run com tasks que informam volume" "CALL pgflow.run('ex_rows', '2024-04-02')"
+expect_value "report_rows soma; retorno inteiro conta; report_rows tem precedência; sem volume = nulo" \
+    "ex_rows_both:5,ex_rows_none:-,ex_rows_parts:7,ex_rows_returned:42,ex_rows_text:-" \
+    "SELECT string_agg(task_name || ':' || COALESCE(rows_processed::TEXT, '-'), ',' ORDER BY task_name)
+     FROM pgflow.run_status('ex_rows', '2024-04-02')"
+expect_value "o volume chega à fato da telemetria" "7|42" \
+    "SELECT MAX(rows_processed) FILTER (WHERE task_name = 'ex_rows_parts') || '|' ||
+            MAX(rows_processed) FILTER (WHERE task_name = 'ex_rows_returned')
+     FROM dag_medallion.fato_task_exec f JOIN dag_engine.dag_runs r USING (run_id) WHERE r.dag_name = 'ex_rows'"
+expect_value "report_rows fora de uma task só acumula na transação" "||10" \
+    "SELECT pgflow.report_rows(4), pgflow.report_rows(6), current_setting('pgflow.rows_processed')"
+set_db_guc dag_engine.worker_dsn "host=/nonexistent port=1 dbname=nada connect_timeout=1"
+expect_ok "volume também no fallback síncrono" "CALL pgflow.run('ex_rows', '2024-04-03')"
+reset_db_guc dag_engine.worker_dsn
+expect_value "fallback síncrono: cada task com o próprio volume (a configuração não vaza entre tasks)" \
+    "SYNC_FALLBACK|ex_rows_both:5,ex_rows_none:-,ex_rows_parts:7,ex_rows_returned:42,ex_rows_text:-" \
+    "SELECT MIN(worker) || '|' || string_agg(task_name || ':' || COALESCE(rows_processed::TEXT, '-'), ',' ORDER BY task_name)
+     FROM pgflow.run_status('ex_rows', '2024-04-03')"
 
 reset_dags "${DAGS[@]}"
 sql "DROP SCHEMA IF EXISTS t_ex CASCADE" >/dev/null

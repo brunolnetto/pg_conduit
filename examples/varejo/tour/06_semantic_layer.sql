@@ -144,6 +144,13 @@ LIMIT 10;
 \echo '► 9. dashboard_config — parâmetros atuais'
 SELECT key, value, updated_at FROM dag_semantic.dashboard_config ORDER BY key;
 
+\echo '► 10. vw_rows_throughput — volume informado pela task (pgflow.report_rows)'
+SELECT run_date, task_name, rows_processed, rows_per_ms, rows_7d_avg, volume_z_score, volume_flag
+FROM dag_semantic.vw_rows_throughput
+WHERE task_name = 'ingestao_fato_vendas'
+ORDER BY run_date DESC
+LIMIT 10;
+
 \echo '► 9b. rpt_historical_incidents — incidentes classificados por topologia'
 SELECT run_date, dag_name, version_tag, task_count, max_z_score, incident_type, recommended_action
 FROM dag_semantic.rpt_historical_incidents

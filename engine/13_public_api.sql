@@ -5,6 +5,7 @@
 -- sem prefixo (para chamada nomeada: run_date => ...), saída silenciosa por padrão.
 --
 --   Ações:     pgflow.deploy, pgflow.run, pgflow.catchup, pgflow.clear_run, pgflow.reset_dag
+--   Em tasks:  pgflow.trigger_dag (DAG de DAGs), pgflow.report_rows (volume processado)
 --   Consulta:  pgflow.dags, pgflow.runs, pgflow.versions, pgflow.run_status(),
 --              pgflow.validate_spec(), pgflow.mermaid(), pgflow.diff_versions()
 --
@@ -124,6 +125,19 @@ BEGIN
 END;
 $$;
 
+-- Volume processado: chamada de dentro de uma task (procedure ou função) para
+-- informar quantas linhas ela processou. Soma quando chamada mais de uma vez na mesma
+-- execução; o motor grava o total em task_instances.rows_processed ao fim da task, e
+-- daí ele chega a fato_task_exec, silver_throughput e à detecção de anomalia de volume.
+--   INSERT ...; GET DIAGNOSTICS v_n = ROW_COUNT; PERFORM pgflow.report_rows(v_n);
+CREATE OR REPLACE FUNCTION pgflow.report_rows(rows BIGINT)
+RETURNS VOID LANGUAGE sql AS $$
+    SELECT set_config('pgflow.rows_processed',
+        (COALESCE(NULLIF(current_setting('pgflow.rows_processed', true), '')::BIGINT, 0)
+         + COALESCE(report_rows.rows, 0))::TEXT,
+        true);
+$$;
+
 -- ------------------------------------------------------------------------------
 -- Consulta
 -- ------------------------------------------------------------------------------
@@ -195,7 +209,9 @@ SELECT
     spec
 FROM dag_engine.dag_versions;
 
-CREATE OR REPLACE FUNCTION pgflow.run_status(dag_name TEXT, run_date DATE DEFAULT NULL)
+-- rows_processed entrou no retorno: CREATE OR REPLACE não muda o tipo de retorno
+DROP FUNCTION IF EXISTS pgflow.run_status(TEXT, DATE);
+CREATE FUNCTION pgflow.run_status(dag_name TEXT, run_date DATE DEFAULT NULL)
 RETURNS TABLE (
     run_id      INT,
     task_name   TEXT,
@@ -205,7 +221,8 @@ RETURNS TABLE (
     finished_at TIMESTAMP,
     duration_ms NUMERIC,
     worker      TEXT,
-    error       TEXT
+    error       TEXT,
+    rows_processed BIGINT
 )
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
@@ -225,7 +242,8 @@ BEGIN
 
     RETURN QUERY
     SELECT ti.run_id, ti.task_name::TEXT, ti.status::TEXT, ti.attempt,
-           ti.start_ts, ti.end_ts, ti.duration_ms, ti.worker_conn, ti.error_text
+           ti.start_ts, ti.end_ts, ti.duration_ms, ti.worker_conn, ti.error_text,
+           ti.rows_processed
     FROM dag_engine.task_instances ti
     WHERE ti.run_id = v_run_id
     ORDER BY ti.start_ts NULLS LAST, ti.task_name;
@@ -284,7 +302,9 @@ COMMENT ON PROCEDURE pgflow.trigger_dag(TEXT, DATE) IS
 COMMENT ON FUNCTION pgflow.validate_spec(JSONB) IS
     'Dry-run: valida um manifest sem gravar nada. Retorna sem erro se pgflow.deploy aceitaria o spec.';
 COMMENT ON FUNCTION pgflow.run_status(TEXT, DATE) IS
-    'Tasks de uma run (padrão: a mais recente do DAG) com status, tentativa, tempos, worker e erro.';
+    'Tasks de uma run (padrão: a mais recente do DAG) com status, tentativa, tempos, worker, erro e linhas processadas.';
+COMMENT ON FUNCTION pgflow.report_rows(BIGINT) IS
+    'Chamada de dentro de uma task: informa (e soma) as linhas processadas, gravadas em rows_processed.';
 COMMENT ON FUNCTION pgflow.mermaid(TEXT, INT) IS
     'Diagrama Mermaid (flowchart) do DAG; version_id renderiza uma versão histórica.';
 COMMENT ON FUNCTION pgflow.diff_versions(INT, INT) IS
