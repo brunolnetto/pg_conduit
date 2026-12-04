@@ -134,6 +134,17 @@ BEGIN
         RAISE EXCEPTION 'Há DAG com mais de uma versão ativa';
     END IF;
 
+    -- Volume informado pela task (pgflow.report_rows) = linhas da fato no dia
+    SELECT COUNT(*) INTO v_bad_runs
+    FROM dag_engine.task_instances ti
+    JOIN dag_engine.dag_runs dr ON dr.run_id = ti.run_id
+    WHERE ti.task_name = 'ingestao_fato_vendas'
+      AND ti.rows_processed IS DISTINCT FROM
+          (SELECT COUNT(*) FROM varejo.fato_vendas f WHERE f.data_venda = dr.run_date);
+    IF v_bad_runs > 0 THEN
+        RAISE EXCEPTION 'ingestao_fato_vendas: % run(s) com rows_processed diferente das linhas da fato', v_bad_runs;
+    END IF;
+
     -- Camadas derivadas não podem estar vazias
     FOR v_check IN SELECT unnest(ARRAY[
         'varejo.fato_vendas', 'varejo.fct_metricas_diarias',
