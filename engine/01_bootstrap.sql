@@ -149,12 +149,7 @@ BEGIN
 
     v_args := COALESCE(
         (SELECT string_agg(
-            REPLACE(REPLACE(REPLACE(
-                REPLACE(arg #>> '{}', '$1', quote_literal(p_date)),
-                '$chunk_filter', quote_literal(v_chunk_filter)),
-                '$range_start',  quote_literal(v_range_start)),
-                '$range_end',    quote_literal(v_range_end)
-            ),
+            dag_engine.fn_render_call_arg(arg, p_date, v_chunk_filter, v_range_start, v_range_end),
             ', '
             ORDER BY ordinality
         )

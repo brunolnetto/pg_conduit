@@ -255,28 +255,7 @@ BEGIN
     -- PASSO 1: Insere todas as tarefas sem dependências (Forward References safe)
     FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks)
     LOOP
-        IF v_task->>'task_name' IS NULL OR v_task->>'call_fn' IS NULL THEN
-            RAISE EXCEPTION 'DAG Spec Error: "task_name" e "call_fn" são obrigatórios. Payload: %', v_task;
-        END IF;
-
-        -- ── GUARDA C0: call_fn deve existir no catálogo pg_proc ──────────────────
-        -- Resolve por (schema, name, nargs) para suportar sobrecargas.
-        -- Aceita pronargs >= n_args (parâmetros extras podem ter DEFAULT),
-        -- desde que os obrigatórios (pronargs - pronargdefaults) <= n_args.
-        IF NOT EXISTS (
-            SELECT 1 FROM pg_catalog.pg_proc
-            WHERE proname = split_part(v_task->>'call_fn', '.', 2)
-              AND pronamespace = (SELECT oid FROM pg_namespace
-                                  WHERE nspname = split_part(v_task->>'call_fn', '.', 1))
-              AND pronargs >= jsonb_array_length(
-                    COALESCE(v_task->'call_args', '["$1"]'::JSONB))
-              AND (pronargs - pronargdefaults) <= jsonb_array_length(
-                    COALESCE(v_task->'call_args', '["$1"]'::JSONB))
-        ) THEN
-            RAISE EXCEPTION 'DAG Spec Error: call_fn "%" com % args não existe no catálogo pg_proc.',
-                v_task->>'call_fn',
-                jsonb_array_length(COALESCE(v_task->'call_args', '["$1"]'::JSONB));
-        END IF;
+        -- task_name, call_fn (existência e aridade) e call_args já validados por fn_validate_spec
 
         INSERT INTO dag_engine.tasks (
             task_name, dag_name,

@@ -25,6 +25,16 @@ DECLARE
     v_falhas  TEXT[] := '{}';
     v_parou   TEXT;
 BEGIN
+    PERFORM dag_engine.fn_assert_not_in_transaction('proc_catchup');
+
+    IF p_from IS NULL OR p_to IS NULL OR p_from > p_to THEN
+        RAISE EXCEPTION 'Intervalo de catchup inválido: % → %.', p_from, p_to
+            USING HINT = 'p_from deve ser <= p_to (ambos inclusivos).';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM dag_engine.tasks WHERE dag_name = p_dag_name) THEN
+        RAISE EXCEPTION 'DAG "%" não encontrado: nenhuma task deployada com esse nome.', p_dag_name;
+    END IF;
+
     IF p_version IS NOT NULL THEN
         SELECT spec INTO v_spec FROM dag_engine.dag_versions
         WHERE version_id = p_version AND dag_name = p_dag_name;

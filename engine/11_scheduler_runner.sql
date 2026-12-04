@@ -38,12 +38,7 @@ BEGIN
 
     -- Agenda: schedule do manifest é literalmente a cron expression
     -- Convenção D-1: passa CURRENT_DATE - 1 para processar o dia anterior
-    -- Aspas simples duplicadas (''''%s'''') porque format() processa %s dentro de uma
-    -- string delimitada por aspas simples. Não usar dollar-quoting aqui (fecharia o corpo).
-    v_sql := format(
-        'CALL dag_engine.proc_run_dag(''%s'', CURRENT_DATE - 1)',
-        p_dag_name
-    );
+    v_sql := format('CALL dag_engine.proc_run_dag(%L, CURRENT_DATE - 1)', p_dag_name);
 
     PERFORM cron.schedule(v_job_name, v_schedule, v_sql);
 
@@ -269,6 +264,8 @@ DECLARE
     v_status        TEXT;
     v_error         TEXT;
 BEGIN
+    PERFORM dag_engine.fn_assert_not_in_transaction('proc_run_dag');
+
     IF NOT EXISTS (SELECT 1 FROM dag_engine.tasks WHERE dag_name = p_dag_name) THEN
         RAISE EXCEPTION 'DAG "%" não encontrado: nenhuma task deployada com esse nome.', p_dag_name
             USING HINT = COALESCE('DAGs disponíveis: ' || (
