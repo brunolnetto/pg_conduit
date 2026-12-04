@@ -5,8 +5,9 @@
 -- advisory locks, proc_run_dag (final), limpeza de órfãos, proc_clear_run, proc_reset_dag.
 -- ==============================================================================
 
--- 8.4 proc_register_cron_job: registra schedule do DAG como job pg_cron no deploy
--- Idempotente: remove job anterior antes de recriar (redeploy seguro).
+-- 8.4 proc_register_cron_job: sincroniza o job pg_cron com o schedule da versão ativa
+-- Idempotente: remove o job anterior antes de recriar (redeploy seguro), inclusive
+-- quando o schedule sai do manifest (o DAG deixa de ser agendado).
 -- Requer pg_cron no shared_preload_libraries. Silencia graciosamente se não disponível.
 CREATE OR REPLACE PROCEDURE dag_engine.proc_register_cron_job(p_dag_name TEXT)
 LANGUAGE plpgsql AS $$
@@ -14,6 +15,7 @@ DECLARE
     v_schedule TEXT;
     v_job_name TEXT := 'dag_run_' || p_dag_name;
     v_sql      TEXT;
+    v_removed  BOOLEAN := FALSE;
 BEGIN
     -- Verifica se pg_cron está disponível
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron') THEN
@@ -25,16 +27,21 @@ BEGIN
     FROM dag_engine.dag_versions
     WHERE dag_name = p_dag_name AND is_active = TRUE;
 
-    IF v_schedule IS NULL THEN
-        RAISE NOTICE '⚠️  DAG "%" sem schedule definido. Job pg_cron não registrado.', p_dag_name;
-        RETURN;
+    -- Remove o job anterior antes de olhar o schedule: sem isso, tirar o schedule
+    -- num redeploy deixaria o job da versão anterior disparando.
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = v_job_name) THEN
+        PERFORM cron.unschedule(v_job_name);
+        v_removed := TRUE;
     END IF;
 
-    -- Remove job anterior (redeploy idempotente)
-    BEGIN
-        PERFORM cron.unschedule(v_job_name);
-    EXCEPTION WHEN OTHERS THEN NULL;
-    END;
+    IF v_schedule IS NULL THEN
+        IF v_removed THEN
+            RAISE NOTICE '🗑️  DAG "%" sem schedule: job pg_cron "%" removido.', p_dag_name, v_job_name;
+        ELSE
+            RAISE NOTICE '⚠️  DAG "%" sem schedule definido. Job pg_cron não registrado.', p_dag_name;
+        END IF;
+        RETURN;
+    END IF;
 
     -- Agenda: schedule do manifest é literalmente a cron expression
     -- Convenção D-1: passa CURRENT_DATE - 1 para processar o dia anterior
