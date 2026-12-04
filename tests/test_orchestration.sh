@@ -30,8 +30,10 @@ expect_value "cada filho rodou uma vez no mesmo dia, com o run_type da run mãe"
 expect_value "runs filhas apontam para a run do orquestrador (parent_run_id)" "3" \
     "SELECT COUNT(*) FROM pgflow.runs c JOIN pgflow.runs p ON p.run_id = c.parent_run_id
      WHERE p.dag_name = 'or_main' AND p.run_date = '2024-10-01' AND c.run_date = '2024-10-01'"
-expect_value "a task final roda depois dos filhos" "or_a,or_b,or_end" \
-    "SELECT string_agg(a, ',' ORDER BY id) FROM t.log WHERE run_date = '2024-10-01' AND a LIKE 'or_%'"
+# or_child_a e or_child_b rodam em paralelo: a ordem entre eles não é garantida
+expect_value "a task final roda depois dos filhos" "or_a,or_b|or_end" \
+    "SELECT string_agg(a, ',' ORDER BY a) FILTER (WHERE a <> 'or_end') || '|' || (array_agg(a ORDER BY id DESC))[1]
+     FROM t.log WHERE run_date = '2024-10-01' AND a LIKE 'or_%'"
 expect_ok "catchup do orquestrador" "CALL pgflow.catchup('or_main', '2024-10-01', '2024-10-02')"
 expect_value "filhos de um catchup são BACKFILL" "BACKFILL,BACKFILL,BACKFILL" \
     "SELECT string_agg(run_type, ',' ORDER BY dag_name) FROM pgflow.runs WHERE dag_name LIKE 'or_child_%' AND run_date = '2024-10-02'"
