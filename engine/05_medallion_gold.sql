@@ -62,7 +62,9 @@ CREATE OR REPLACE VIEW dag_medallion.gold_sla_breach AS
 WITH sla_calc AS (
     SELECT
         task_name,
-        ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)::NUMERIC, 2) AS sla_p95_ms
+        -- Sem arredondar: o alvo arredondado para baixo faria a duração logo abaixo
+        -- do p95 contar como breach. O arredondamento é só na saída (sla_target_ms).
+        PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)::NUMERIC AS sla_p95_ms
     FROM dag_medallion.fato_task_exec
     WHERE final_status = 'SUCCESS'
     GROUP BY task_name
@@ -81,7 +83,7 @@ SELECT
     f.run_date,
     f.task_name,
     f.duration_ms           AS actual_ms,
-    sf.sla_limit_ms         AS sla_target_ms,
+    CASE WHEN sf.is_manual THEN sf.sla_limit_ms ELSE ROUND(sf.sla_limit_ms, 2) END AS sla_target_ms,
     sf.is_manual            AS is_manual_sla,
     ROUND(f.duration_ms - sf.sla_limit_ms, 2)              AS breach_ms,
     ROUND((f.duration_ms / NULLIF(sf.sla_limit_ms, 0) - 1) * 100, 2) AS breach_pct,
