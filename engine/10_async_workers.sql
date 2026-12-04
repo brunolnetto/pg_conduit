@@ -243,8 +243,8 @@ BEGIN
         RAISE EXCEPTION 'DAG Spec Error: spec vazio. Operação abortada.';
     END IF;
 
-    -- ── GUARDA L0: Grafo único ─────────────────────────────────────────────
-    PERFORM dag_engine.fn_validate_single_graph(p_spec);
+    -- ── GUARDA L0: spec válido (dependências, chunking, nomes, grafo único) ──
+    PERFORM dag_engine.fn_validate_spec(p_spec);
 
     DELETE FROM dag_engine.tasks
     WHERE dag_name = v_dag_name

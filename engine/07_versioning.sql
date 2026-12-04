@@ -531,8 +531,8 @@ BEGIN
         RAISE EXCEPTION 'Manifest Error: campo "name" é obrigatório no manifest.';
     END IF;
 
-    -- ── GUARDA S0: Grafo único ─────────────────────────────────────────────
-    PERFORM dag_engine.fn_validate_single_graph(p_spec);
+    -- ── GUARDA S0: spec válido (dependências, chunking, nomes, grafo único) ──
+    PERFORM dag_engine.fn_validate_spec(p_spec);
 
     SELECT spec_hash, version_id
     INTO v_current_hash, v_parent_id
