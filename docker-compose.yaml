@@ -1,6 +1,7 @@
 services:
   postgres:
-    image: postgres:15-alpine
+    build: .
+    image: pgflow-postgres:15
     container_name: curso_modelagem_postgres
     environment:
       POSTGRES_USER: aluno
@@ -10,9 +11,15 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      # Mapeia a pasta de scripts e o entrypoint
-      - ./scripts:/scripts
-      - ./scripts/setup_database.sql:/docker-entrypoint-initdb.d/init.sql
+      # Repositório inteiro (engine/, examples/, scripts/) disponível em /pgflow
+      - .:/pgflow:ro
+      # Executados apenas na primeira inicialização (volume vazio), em ordem alfabética
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aluno -d curso_modelagem"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
 volumes:
   postgres_data:
