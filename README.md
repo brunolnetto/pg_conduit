@@ -60,7 +60,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 02_runtime_tables.sql   # dag_runs, task_instances, state_transitions, dag_versions
 │   ├── 03_runner_helpers.sql   # Schedule helper, task health/percentile views, spec validation
 │   ├── 04_medallion_bronze_silver.sql
-│   ├── 05_medallion_gold.sql   # Gold views, materialized views, partitioning, proc_run_medallion
+│   ├── 05_medallion_gold.sql   # Gold views, materialized views, proc_run_medallion
 │   ├── 06_semantic.sql         # dag_semantic reports and views
 │   ├── 07_versioning.sql       # Semver, proc_deploy_dag, version diff/lineage
 │   ├── 08_lineage_mermaid.sql  # Table lineage, topological sort, Mermaid rendering
@@ -233,13 +233,14 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Remove one run to reprocess it | `CALL pgflow.clear_run(dag_name, run_date)` |
 | Remove all state of one DAG | `CALL pgflow.reset_dag(dag_name)` |
 | Run another DAG from a task (DAG of DAGs) | `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "child_dag"}, "$1"]` |
+| Report rows processed, from inside a task | `PERFORM pgflow.report_rows(n)` |
 
 | Query | Returns |
 |---|---|
 | `pgflow.dags` | one row per DAG: active version, schedule, task count, last run |
 | `pgflow.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id` |
 | `pgflow.versions` | version history with the published spec |
-| `pgflow.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest) |
+| `pgflow.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `pgflow.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
 | `pgflow.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
 
@@ -349,6 +350,32 @@ SELECT * FROM dag_engine.v_task_percentiles ORDER BY p99_ms DESC;
 `clear_run` does not undo what tasks wrote: tasks must be idempotent (e.g. delete-then-insert
 for the run date).
 
+### Volume telemetry
+
+The engine cannot count the rows a task touches, so the task reports them. The total
+lands in `rows_processed` (`pgflow.run_status`, `dag_medallion.fato_task_exec`) and feeds
+`silver_throughput` and the volume anomaly detection.
+
+```sql
+CREATE PROCEDURE sales.load_day(p_date DATE) LANGUAGE plpgsql AS $$
+DECLARE v_n BIGINT;
+BEGIN
+    DELETE FROM sales.fact WHERE sale_date = p_date;
+    INSERT INTO sales.fact SELECT ... WHERE sale_date = p_date;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);      -- sums when called more than once
+END $$;
+```
+
+A task that is a function returning `smallint`, `integer` or `bigint` reports its return
+value without calling anything; `pgflow.report_rows` takes precedence over it. Failed
+attempts are not counted, and tasks that report nothing keep `rows_processed` null.
+
+Throughput (`dag_engine.v_throughput_metrics`) and cross-task correlation
+(`dag_medallion.gold_cross_run_correlation`) are computed per DAG: one row per
+`(dag_name, run_date)`, and pairs only between tasks of the same DAG, so DAGs that run
+on the same day do not mix.
+
 ---
 
 ## Validation / Testing
@@ -415,8 +442,10 @@ ALTER DATABASE pgflow SET dag_engine.worker_timeout = '2 hours';
 ## Important Caveats
 
 - `pgflow.run` and `pgflow.catchup` `COMMIT` between steps, so they cannot run inside a
-  transaction block. Inside `BEGIN ... COMMIT` they fail fast with an explanatory error;
-  `psql -c "CALL a; CALL b"` is also one implicit transaction — use one `CALL` per command.
+  transaction block. Inside `BEGIN ... COMMIT` they fail fast with an explanatory error,
+  and so does `psql -c "CALL a; CALL b"` (several commands in one message run as one
+  implicit transaction): send one command per message (`psql -c "CALL a" -c "CALL b"`,
+  or a file with `psql -f`).
 - Cycle-prevention logic is enforced by trigger (`trg_prevent_cycles`) to block circular dependencies.
 - Scheduling behavior depends on correct `pg_cron` environment/configuration.
 

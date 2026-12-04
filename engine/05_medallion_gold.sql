@@ -366,32 +366,40 @@ ORDER BY run_date DESC;
 -- pearson_r > 0.8 entre task A e B = gargalo de infra compartilhado (CPU/IO/lock).
 -- r_vs_pipeline_total > 0.7 = indicador antecipado: task lenta → run toda será lenta.
 -- Requer ≥ 5 runs em comum para calcular correlação estável.
-CREATE OR REPLACE VIEW dag_medallion.gold_cross_run_correlation AS
+-- Grão: pares de tasks do mesmo DAG, comparadas run a run (run_id). Tasks de DAGs
+-- diferentes que rodam no mesmo dia não formam par, e o total do pipeline é o da run.
+-- dag_name entrou como 1ª coluna: CREATE OR REPLACE não reordena colunas (o CASCADE
+-- leva mgold_cross_run_correlation, recriada logo abaixo).
+DROP VIEW IF EXISTS dag_medallion.gold_cross_run_correlation CASCADE;
+CREATE VIEW dag_medallion.gold_cross_run_correlation AS
 WITH run_matrix AS (
     SELECT
-        f.run_date,
+        r.dag_name,
+        f.run_id,
         f.task_name,
         f.duration_ms
     FROM dag_medallion.fato_task_exec f
+    JOIN dag_engine.dag_runs r ON r.run_id = f.run_id
     WHERE f.final_status = 'SUCCESS'
       AND f.duration_ms  IS NOT NULL
 ),
 pipeline_total AS (
-    SELECT run_date, SUM(duration_ms) AS total_ms
+    SELECT run_id, SUM(duration_ms) AS total_ms
     FROM run_matrix
-    GROUP BY run_date
+    GROUP BY run_id
 ),
 pairs AS (
     SELECT
+        a.dag_name,
         a.task_name                                                         AS task_a,
         b.task_name                                                         AS task_b,
         ROUND(CORR(a.duration_ms, b.duration_ms)::NUMERIC, 4)              AS pearson_r,
         COUNT(*)                                                            AS shared_runs
     FROM run_matrix a
     JOIN run_matrix b
-      ON b.run_date   = a.run_date
+      ON b.run_id     = a.run_id
      AND b.task_name  > a.task_name
-    GROUP BY a.task_name, b.task_name
+    GROUP BY a.dag_name, a.task_name, b.task_name
     HAVING COUNT(*) >= 5
 ),
 task_vs_total AS (
@@ -399,11 +407,12 @@ task_vs_total AS (
         rm.task_name,
         ROUND(CORR(rm.duration_ms, pt.total_ms)::NUMERIC, 4)               AS r_vs_pipeline_total
     FROM run_matrix rm
-    JOIN pipeline_total pt ON pt.run_date = rm.run_date
+    JOIN pipeline_total pt ON pt.run_id = rm.run_id
     GROUP BY rm.task_name
     HAVING COUNT(*) >= 5
 )
 SELECT
+    p.dag_name,
     p.task_a,
     p.task_b,
     p.pearson_r,
@@ -448,7 +457,7 @@ DROP MATERIALIZED VIEW IF EXISTS dag_medallion.mgold_cross_run_correlation CASCA
 CREATE MATERIALIZED VIEW dag_medallion.mgold_cross_run_correlation AS
     SELECT * FROM dag_medallion.gold_cross_run_correlation
 WITH DATA;
-CREATE UNIQUE INDEX ON dag_medallion.mgold_cross_run_correlation (task_a, task_b);
+CREATE UNIQUE INDEX ON dag_medallion.mgold_cross_run_correlation (dag_name, task_a, task_b);
 
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_refresh_gold_views()
 LANGUAGE plpgsql AS $$
@@ -461,59 +470,11 @@ BEGIN
 END;
 $$;
 
--- ============================================================
--- PARTICIONAMENTO (Melhoria 4: fato_task_exec por run_date)
--- Em produção, migrar com:
---   INSERT INTO dag_medallion.fato_task_exec_partitioned SELECT * FROM dag_medallion.fato_task_exec;
---   DROP TABLE dag_medallion.fato_task_exec;
---   ALTER TABLE dag_medallion.fato_task_exec_partitioned RENAME TO fato_task_exec;
--- ============================================================
-CREATE TABLE IF NOT EXISTS dag_medallion.fato_task_exec_partitioned (
-    exec_sk             SERIAL,
-    run_id              INT NOT NULL,
-    run_date            DATE NOT NULL,
-    task_name           VARCHAR(100) NOT NULL,
-    task_sk             INT REFERENCES dag_medallion.dim_task(task_sk),
-    error_class_sk      INT REFERENCES dag_medallion.dim_error_class(error_class_sk),
-    attempt             INT,
-    final_status        VARCHAR(20),
-    duration_ms         NUMERIC,
-    queue_wait_ms       NUMERIC,
-    had_retry           BOOLEAN,
-    is_upstream_victim  BOOLEAN,
-    run_type            VARCHAR(20),
-    rows_processed      BIGINT,
-    error_text          TEXT,
-    start_ts            TIMESTAMP,
-    end_ts              TIMESTAMP,
-    PRIMARY KEY (run_id, task_name, run_date)  -- partition key run_date deve fazer parte do PK
-) PARTITION BY RANGE (run_date);
-
--- Procedure que cria a partição mensal automaticamente antes de cada run
-CREATE OR REPLACE PROCEDURE dag_medallion.proc_ensure_partition(p_date DATE)
-LANGUAGE plpgsql AS $$
-DECLARE
-    v_start      DATE := DATE_TRUNC('month', p_date)::DATE;
-    v_end        DATE := (DATE_TRUNC('month', p_date) + INTERVAL '1 month')::DATE;
-    v_part_name  TEXT := 'fato_task_exec_' || TO_CHAR(p_date, 'YYYY_MM');
-BEGIN
-    -- Runs que terminam juntas (DAGs concorrentes, pgflow.trigger_dag) criariam a mesma
-    -- partição ao mesmo tempo ("already exists"): serializa a verificação + criação.
-    PERFORM pg_advisory_xact_lock(hashtext('dag_medallion.proc_ensure_partition'));
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'dag_medallion' AND c.relname = v_part_name
-    ) THEN
-        EXECUTE format(
-            'CREATE TABLE dag_medallion.%I PARTITION OF dag_medallion.fato_task_exec_partitioned
-             FOR VALUES FROM (%L) TO (%L)',
-            v_part_name, v_start, v_end
-        );
-        RAISE DEBUG '📦 Partição % criada (% → %)', v_part_name, v_start, v_end;
-    END IF;
-END;
-$$;
+-- fato_task_exec_partitioned e proc_ensure_partition foram removidas: a tabela
+-- particionada nunca era alimentada (a fato é fato_task_exec, uma linha por task por
+-- run) e criar partições a cada run só acrescentava DDL concorrente. Migração:
+DROP PROCEDURE IF EXISTS dag_medallion.proc_ensure_partition(DATE);
+DROP TABLE IF EXISTS dag_medallion.fato_task_exec_partitioned CASCADE;   -- leva as partições
 
 -- ============================================================
 -- O META-DAG PROCESSOR (Chamado Autônomo pelo Motor Principal da DAG)
@@ -521,13 +482,10 @@ $$;
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_run_medallion(p_run_id INT)
 LANGUAGE plpgsql AS $$
 DECLARE
-    v_run_date DATE;
     v_run_type TEXT;
 BEGIN
-    SELECT run_date, run_type INTO v_run_date, v_run_type FROM dag_engine.dag_runs WHERE run_id = p_run_id;
+    SELECT run_type INTO v_run_type FROM dag_engine.dag_runs WHERE run_id = p_run_id;
 
-    -- Melhoria 4: garante partição do mês antes de qualquer escrita
-    CALL dag_medallion.proc_ensure_partition(v_run_date);
     CALL dag_medallion.proc_ingest_bronze(p_run_id);
     CALL dag_medallion.proc_upsert_dim_task();
     CALL dag_medallion.proc_upsert_fato_task_exec(p_run_id);

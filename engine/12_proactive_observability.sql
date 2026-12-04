@@ -97,9 +97,14 @@ ORDER BY run_id, transition_ts;
 -- tasks_per_run_hour: tasks completadas por hora de pipeline wall time.
 -- throughput_7d_avg: média móvel de 7 dias — tendência suave de capacidade.
 -- throughput_dod_pct: variação percentual dia-a-dia — detecta degradação abrupta.
-CREATE OR REPLACE VIEW dag_engine.v_throughput_metrics AS
+-- Grão: uma linha por run (dag_name, run_date). DAGs que rodam no mesmo dia não se
+-- misturam, e média móvel e variação diária comparam runs do mesmo DAG.
+-- dag_name entrou como 1ª coluna: CREATE OR REPLACE não reordena colunas.
+DROP VIEW IF EXISTS dag_engine.v_throughput_metrics;
+CREATE VIEW dag_engine.v_throughput_metrics AS
 WITH per_run AS (
     SELECT
+        r.dag_name,
         f.run_date,
         COUNT(*)                                                              AS tasks_total,
         COUNT(*) FILTER (WHERE f.final_status = 'SUCCESS')                   AS tasks_succeeded,
@@ -113,9 +118,11 @@ WITH per_run AS (
     -- Sem filtro de timestamps: UPSTREAM_FAILED nunca começa, mas entra nas contagens.
     -- Somas/MIN/MAX de tempo ignoram NULL.
     FROM dag_medallion.fato_task_exec f
-    GROUP BY f.run_date
+    JOIN dag_engine.dag_runs r ON r.run_id = f.run_id
+    GROUP BY r.dag_name, f.run_date
 )
 SELECT
+    dag_name,
     run_date,
     tasks_total,
     tasks_succeeded,
@@ -131,16 +138,17 @@ SELECT
     ROUND(tasks_succeeded / NULLIF(wall_min / 60.0, 0), 2)                    AS tasks_per_run_hour,
     -- Tendência de throughput: média móvel 7 dias
     ROUND(AVG(tasks_succeeded / NULLIF(wall_min / 60.0, 0))
-          OVER (ORDER BY run_date::TIMESTAMP RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW), 2) AS throughput_7d_avg,
+          OVER (PARTITION BY dag_name ORDER BY run_date::TIMESTAMP
+                RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW), 2)       AS throughput_7d_avg,
     -- Variação diária de throughput (detecta regressões de capacidade)
     ROUND(
         (  (tasks_succeeded / NULLIF(wall_min / 60.0, 0))
          / NULLIF(LAG(tasks_succeeded / NULLIF(wall_min / 60.0, 0))
-                  OVER (ORDER BY run_date), 0) - 1
+                  OVER (PARTITION BY dag_name ORDER BY run_date), 0) - 1
         ) * 100
     , 2)                                                                       AS throughput_dod_pct
 FROM per_run
-ORDER BY run_date DESC;
+ORDER BY run_date DESC, dag_name;
 
 -- ============================================================
 -- 10.3 GAP 3: Alertas Proativos (pg_cron + pg_notify)
