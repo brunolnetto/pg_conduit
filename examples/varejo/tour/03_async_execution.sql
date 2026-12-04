@@ -1,19 +1,22 @@
 -- ==============================================================================
 -- Domínio varejo — tour/03_async_execution
 -- ==============================================================================
--- Expansão de chunks, linhagem via catálogo, workers órfãos e waves paralelas.
---
--- Pré-requisito: tour/02_versioning.sql (os passos são cumulativos)
--- ==============================================================================
-
--- Testa expansão de chunks manualmente
-SELECT * FROM dag_engine.fn_expand_chunk_tasks(
-    'ingestao_fato_vendas',
-    'CALL varejo.proc_ingestao_fato_vendas($1, $range_start::TIMESTAMP, $range_end::TIMESTAMP)',
-    ARRAY['upsert_clientes_scd2', 'upsert_produtos_scd3'],
-    '{"column": "data_venda", "buckets": 4}'::JSONB,
-    '2024-05-04'::DATE
-);
+-- Expansão de chunks: as linhas de task que uma run deste spec grava em
+-- task_instances, com a chamada SQL de cada chunk na data (o tour/05 aplica
+-- chunking ao DAG de verdade)
+SELECT r.task_name, r.parent_task, r.chunk_index, r.dependencies,
+       dag_engine.fn_build_call_sql(r.call_fn, r.call_args, '2024-05-04', r.chunk_index, r.chunk_config) AS call_sql
+FROM dag_engine.fn_spec_task_rows('{
+  "name": "exemplo_chunks",
+  "tasks": [
+    {"task_name": "ingestao", "call_fn": "varejo.proc_ingestao_fato_vendas",
+     "call_args": ["$1", "$range_start::TIMESTAMP", "$range_end::TIMESTAMP"],
+     "chunk_config": {"column": "data_venda", "buckets": 4}},
+    {"task_name": "acumular", "call_fn": "varejo.proc_acumular_atividade",
+     "dependencies": ["ingestao"]}
+  ]
+}'::JSONB) r
+ORDER BY r.task_order;
 
 -- Testa extração de tabelas via catálogo
 SELECT * FROM dag_engine.fn_extract_tables_from_proc('varejo.proc_ingestao_fato_vendas');

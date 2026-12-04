@@ -65,7 +65,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 07_versioning.sql       # Semver, proc_deploy_dag, version diff/lineage
 │   ├── 08_lineage_mermaid.sql  # Table lineage, topological sort, Mermaid rendering
 │   ├── 09_catchup.sql          # Backfill
-│   ├── 10_async_workers.sql    # Worker wrapper, chunking, proc_load_dag_spec
+│   ├── 10_async_workers.sql    # Worker wrapper, spec → task rows (chunking), proc_load_dag_spec
 │   ├── 11_scheduler_runner.sql # pg_cron registration, dblink dispatch, proc_run_dag, clear run
 │   ├── 12_proactive_observability.sql  # Queue depth, throughput, alerts
 │   └── 13_public_api.sql       # pgflow schema: the public, documented API
@@ -357,6 +357,20 @@ SELECT * FROM dag_engine.v_task_percentiles ORDER BY p99_ms DESC;
 
 `clear_run` does not undo what tasks wrote: tasks must be idempotent (e.g. delete-then-insert
 for the run date).
+
+### Versions and runs
+
+Each run executes the spec of one version (`dag_runs.version_id`): at start, the run copies
+that version's topology (functions, arguments, dependencies, chunks, retries) into its own
+`task_instances`, and dispatch, retries and the dependency cascade read only that copy.
+
+- A `deploy` while a run is in progress does not change it: the run finishes with the
+  topology it started with, and the next run uses the new active version.
+- `pgflow.catchup(..., version_id => id)` runs the range with that version (it must belong to
+  the DAG) without touching the active version or `dag_engine.tasks`; an interrupted catchup
+  leaves nothing to restore.
+- `dag_engine.tasks` mirrors the active version only (deploy, Mermaid, reports); it is not
+  read during execution.
 
 ### Volume telemetry
 

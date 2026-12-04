@@ -51,13 +51,12 @@ WITH snapshots AS (
         COUNT(*) FILTER (
             WHERE (ti.start_ts IS NULL OR ti.start_ts > st.transition_ts)
               AND (ti.retry_after_ts IS NULL OR ti.retry_after_ts <= st.transition_ts)
+              -- dependências da topologia fixada na run (task_instances), não da versão ativa
               AND NOT EXISTS (
                   SELECT 1
-                  FROM dag_engine.tasks t2
-                  JOIN dag_engine.task_instances dep_ti
-                      ON dep_ti.run_id = st.run_id
-                     AND dep_ti.task_name = ANY(t2.dependencies)
-                  WHERE t2.task_name = ti.task_name
+                  FROM dag_engine.task_instances dep_ti
+                  WHERE dep_ti.run_id = st.run_id
+                    AND dep_ti.task_name = ANY(ti.dependencies)
                     AND (dep_ti.end_ts IS NULL OR dep_ti.end_ts > st.transition_ts)
               )
         ) AS queued_pending,

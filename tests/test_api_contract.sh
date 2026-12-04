@@ -42,9 +42,11 @@ expect_error "dependência inexistente (typo) é recusada com mensagem clara" 'a
     "$(deploy_sql "$(spec t_typo '[{"task_name":"t_typo_a","call_fn":"pgflow_test.ok"},{"task_name":"t_typo_b","call_fn":"pgflow_test.ok","dependencies":["t_typo_x"]}]')")"
 expect_error "task_name duplicado no spec é recusado" 'task_name duplicado no DAG "t_typo": t_typo_a' \
     "$(deploy_sql "$(spec t_typo '[{"task_name":"t_typo_a","call_fn":"pgflow_test.ok"},{"task_name":"t_typo_a","call_fn":"pgflow_test.ok"}]')")"
-# Dependência que escapa da validação (ex.: edição manual) não pode ser ignorada no run
+# Dependência que escapa da validação (ex.: edição manual do spec gravado) não pode ser
+# ignorada no run: a run executa o spec da versão, não dag_engine.tasks
 expect_ok "deploy de DAG para teste de dependência órfã" "$(deploy_sql "$(spec t_ghost '[{"task_name":"t_ghost_a","call_fn":"pgflow_test.ok"}]')")"
-sql "UPDATE dag_engine.tasks SET dependencies = '{t_fantasma}' WHERE task_name = 't_ghost_a'" >/dev/null
+sql "UPDATE dag_engine.dag_versions SET spec = jsonb_set(spec, '{tasks,0,dependencies}', '[\"t_fantasma\"]')
+     WHERE dag_name = 't_ghost' AND is_active" >/dev/null
 expect_error "dependência sem instância na run gera DEADLOCK e erro" 'terminou com status DEADLOCK' \
     "CALL dag_engine.proc_run_dag('t_ghost', '2024-01-01', false)"
 expect_value "task com dependência órfã não foi executada" "0" \
