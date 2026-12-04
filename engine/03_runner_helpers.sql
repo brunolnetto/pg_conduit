@@ -114,6 +114,71 @@ ORDER BY pipeline_name, step_name;
 -- ==============================================================================
 -- Permite carregar a topologia do DAG via um payload JSON (estilo dbt/Airflow configs).
 
+-- fn_normalize_spec: forma canônica de um spec, lida por todo o motor (validação, load,
+-- semver, diff de versões, Mermaid de versão histórica). dag_versions.spec guarda o que o
+-- usuário escreveu; comparações entre versões usam esta forma, então escrever o mesmo
+-- spec de outro jeito (atalho, defaults explícitos) não cria versão.
+--   - atalho "trigger": "<dag>" → "call_fn": "pgflow.trigger_dag",
+--     "call_args": [{"literal": "<dag>"}, "$1"]; exclusivo com call_fn/call_args/chunk_config
+--   - defaults da task: call_args ["$1"], dependencies [], max_retries 0, retry_delay_seconds 5
+--   - defaults de chunk_config: buckets 4, method "range"
+--   - default do manifest: allow_disconnected false
+-- Chaves opcionais sem default (layer, medallion_layer, sla_ms_override, chunk_config,
+-- schedule, description) não são criadas. Idempotente e tolerante a specs malformados:
+-- não converte tipos (isso é de fn_validate_spec, que valida o resultado desta função).
+CREATE OR REPLACE FUNCTION dag_engine.fn_normalize_spec(p_spec JSONB)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_tasks    JSONB := COALESCE(p_spec->'tasks', p_spec);
+    v_out      JSONB := '[]';
+    v_task     JSONB;
+    v_tname    TEXT;
+    v_conflict TEXT;
+    v_idx      INT   := 0;
+BEGIN
+    IF jsonb_typeof(v_tasks) IS DISTINCT FROM 'array' THEN
+        RETURN p_spec;
+    END IF;
+
+    FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks) LOOP
+        v_idx := v_idx + 1;
+        IF jsonb_typeof(v_task) = 'object' THEN
+            v_tname := COALESCE(v_task->>'task_name', format('#%s', v_idx));
+
+            IF v_task ? 'trigger' THEN
+                IF jsonb_typeof(v_task->'trigger') IS DISTINCT FROM 'string' OR btrim(v_task->>'trigger') = '' THEN
+                    RAISE EXCEPTION 'DAG Spec Error: "trigger" da task "%" deve ser o nome de um DAG (texto).', v_tname;
+                END IF;
+                SELECT string_agg(format('"%s"', k), ', ' ORDER BY k) INTO v_conflict
+                FROM unnest(ARRAY['call_fn', 'call_args', 'chunk_config']) k WHERE v_task ? k;
+                IF v_conflict IS NOT NULL THEN
+                    RAISE EXCEPTION 'DAG Spec Error: a task "%" usa "trigger" junto com %.', v_tname, v_conflict
+                        USING HINT = '"trigger": "<dag>" equivale a "call_fn": "pgflow.trigger_dag" com '
+                                  || '"call_args": [{"literal": "<dag>"}, "$1"]: use uma das duas formas.';
+                END IF;
+                v_task := (v_task - 'trigger') || jsonb_build_object(
+                    'call_fn',   'pgflow.trigger_dag',
+                    'call_args', jsonb_build_array(jsonb_build_object('literal', v_task->'trigger'), '$1'));
+            END IF;
+
+            v_task := jsonb_build_object('call_args', '["$1"]'::JSONB, 'dependencies', '[]'::JSONB,
+                                         'max_retries', 0, 'retry_delay_seconds', 5) || v_task;
+
+            IF jsonb_typeof(v_task->'chunk_config') = 'object' THEN
+                v_task := jsonb_set(v_task, '{chunk_config}',
+                                    '{"buckets": 4, "method": "range"}'::JSONB || (v_task->'chunk_config'));
+            END IF;
+        END IF;
+        v_out := v_out || jsonb_build_array(v_task);
+    END LOOP;
+
+    IF jsonb_typeof(p_spec) = 'object' THEN
+        RETURN '{"allow_disconnected": false}'::JSONB || jsonb_set(p_spec, '{tasks}', v_out);
+    END IF;
+    RETURN v_out;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION dag_engine.fn_validate_single_graph(
     p_spec JSONB
 ) RETURNS VOID
@@ -187,7 +252,9 @@ END;
 $$;
 
 -- fn_validate_spec: validação completa de um manifest ANTES de qualquer escrita.
--- Chamada por proc_deploy_dag e proc_load_dag_spec. Recusa, com mensagem explícita:
+-- Chamada por proc_deploy_dag e proc_load_dag_spec. Valida o spec normalizado
+-- (fn_normalize_spec: atalho "trigger" expandido, defaults explícitos). Recusa, com mensagem explícita:
+--   - "trigger" que não é texto, ou combinado com call_fn/call_args/chunk_config
 --   - chaves desconhecidas (manifest e tasks) e tipos errados
 --   - task sem task_name/call_fn, task_name duplicado ou longo demais
 --   - call_fn inexistente ou com aridade incompatível (lista as assinaturas existentes)
@@ -204,10 +271,10 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_validate_spec(p_spec JSONB)
 RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
     c_spec_keys CONSTANT TEXT[] := ARRAY['name', 'description', 'schedule', 'tasks', 'allow_disconnected'];
-    c_task_keys CONSTANT TEXT[] := ARRAY['task_name', 'call_fn', 'call_args', 'dependencies',
+    c_task_keys CONSTANT TEXT[] := ARRAY['task_name', 'call_fn', 'call_args', 'trigger', 'dependencies',
                                          'medallion_layer', 'layer', 'max_retries',
                                          'retry_delay_seconds', 'sla_ms_override', 'chunk_config'];
-    v_tasks    JSONB := COALESCE(p_spec->'tasks', p_spec);
+    v_tasks    JSONB;
     v_dag_name TEXT  := COALESCE(p_spec->>'name', 'default');
     v_names    TEXT[];
     v_all      TEXT[];
@@ -225,6 +292,9 @@ DECLARE
     v_bad      TEXT;
     v_child    TEXT;
 BEGIN
+    p_spec  := dag_engine.fn_normalize_spec(p_spec);
+    v_tasks := COALESCE(p_spec->'tasks', p_spec);
+
     IF jsonb_typeof(p_spec) = 'object' THEN
         SELECT string_agg(k, ', ') INTO v_bad
         FROM jsonb_object_keys(p_spec) k WHERE k <> ALL (c_spec_keys);
@@ -260,7 +330,8 @@ BEGIN
 
         IF jsonb_typeof(v_task->'task_name') IS DISTINCT FROM 'string' OR btrim(v_task->>'task_name') = ''
            OR jsonb_typeof(v_task->'call_fn') IS DISTINCT FROM 'string' THEN
-            RAISE EXCEPTION 'DAG Spec Error: "task_name" e "call_fn" são obrigatórios e devem ser texto (task %).', v_tname;
+            RAISE EXCEPTION 'DAG Spec Error: "task_name" e "call_fn" são obrigatórios e devem ser texto (task %).', v_tname
+                USING HINT = 'Para disparar outro DAG, "trigger": "<dag>" dispensa call_fn e call_args.';
         END IF;
 
         SELECT string_agg(k, ', ') INTO v_bad
@@ -326,7 +397,7 @@ BEGIN
             RAISE EXCEPTION 'DAG Spec Error: call_fn "%" (task "%") deve ter a forma "schema.rotina".',
                 v_task->>'call_fn', v_tname;
         END IF;
-        v_nargs := jsonb_array_length(COALESCE(v_task->'call_args', '["$1"]'));
+        v_nargs := jsonb_array_length(v_task->'call_args');
         IF NOT EXISTS (
             SELECT 1 FROM pg_catalog.pg_proc
             WHERE proname = split_part(v_task->>'call_fn', '.', 2)
@@ -352,7 +423,7 @@ BEGIN
 
         -- call_args: forma de cada argumento + análise sintática/semântica sem executar
         v_idx := 0;
-        FOR v_arg IN SELECT * FROM jsonb_array_elements(COALESCE(v_task->'call_args', '[]')) LOOP
+        FOR v_arg IN SELECT * FROM jsonb_array_elements(v_task->'call_args') LOOP
             v_idx := v_idx + 1;
             IF jsonb_typeof(v_arg) = 'object' AND NOT (
                    (v_arg ?& ARRAY['literal'] AND (SELECT COUNT(*) FROM jsonb_object_keys(v_arg)) = 1
@@ -386,7 +457,7 @@ BEGIN
                                                         '2000-01-01 00:00:00', '2000-01-01 05:59:59'),
                           ', ' ORDER BY o)
         INTO v_expr
-        FROM jsonb_array_elements(COALESCE(v_task->'call_args', '["$1"]')) WITH ORDINALITY AS x(a, o);
+        FROM jsonb_array_elements(v_task->'call_args') WITH ORDINALITY AS x(a, o);
         BEGIN
             EXECUTE format('PREPARE pgflow_validate_call AS SELECT %s(%s)', v_task->>'call_fn', COALESCE(v_expr, ''));
             DEALLOCATE pgflow_validate_call;
@@ -429,20 +500,20 @@ BEGIN
             RAISE EXCEPTION 'DAG Spec Error: chunk_config.buckets da task "%" deve ser inteiro (recebido: %).',
                 v_task->>'task_name', v_cfg->'buckets';
         END IF;
-        v_buckets := COALESCE((v_cfg->>'buckets')::INT, 4);
+        v_buckets := (v_cfg->>'buckets')::INT;
         IF v_buckets NOT BETWEEN 2 AND 64 THEN
             RAISE EXCEPTION 'DAG Spec Error: chunk_config.buckets da task "%" deve estar entre 2 e 64 (recebido: %).',
                 v_task->>'task_name', v_buckets;
         END IF;
 
-        v_method := COALESCE(v_cfg->>'method', 'range');
+        v_method := v_cfg->>'method';
         IF v_method NOT IN ('hash', 'range') THEN
             RAISE EXCEPTION 'DAG Spec Error: chunk_config.method da task "%" inválido: "%".',
                 v_task->>'task_name', v_method USING HINT = 'Métodos aceitos: hash, range (padrão).';
         END IF;
 
         -- Sem o token, todos os chunks recebem os mesmos argumentos e processam tudo.
-        v_args := COALESCE(v_task->'call_args', '["$1"]')::TEXT;
+        v_args := (v_task->'call_args')::TEXT;
         IF v_method = 'hash' AND strpos(v_args, '$chunk_filter') = 0 THEN
             RAISE EXCEPTION 'DAG Spec Error: task "%" usa chunking hash mas call_args não contém "$chunk_filter".',
                 v_task->>'task_name';
@@ -473,7 +544,7 @@ BEGIN
         IF v_child IS NULL THEN
             RAISE EXCEPTION 'DAG Spec Error: a task "%" chama pgflow.trigger_dag sem o nome do DAG como 1º argumento literal.',
                 v_task->>'task_name'
-                USING HINT = 'Ex.: "call_args": [{"literal": "outro_dag"}, "$1"].';
+                USING HINT = 'Use "trigger": "outro_dag" (ou "call_args": [{"literal": "outro_dag"}, "$1"]).';
         END IF;
         IF v_child = v_dag_name THEN
             RAISE EXCEPTION 'DAG Spec Error: a task "%" dispara o próprio DAG "%".', v_task->>'task_name', v_dag_name;

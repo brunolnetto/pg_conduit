@@ -15,7 +15,7 @@
 --       disparar_engajamento ──────────────────┴→ reconciliar_clientes_ativos
 --
 -- Os DAGs filhos são deployados antes do orquestrador: o deploy recusa
--- pgflow.trigger_dag apontando para um DAG que não existe.
+-- "trigger" apontando para um DAG que não existe.
 --
 -- Pré-requisitos: pgflow_engine.sql, setup.sql, procedures*.sql
 -- ==============================================================================
@@ -91,12 +91,9 @@ CALL pgflow.deploy('{
     "description": "Orquestra o dia do varejo: dimensões → vendas, engajamento e reconciliação",
     "schedule": "0 2 * * *",
     "tasks": [
-    {"task_name": "disparar_dimensoes", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "varejo_dimensoes"}, "$1"]},
-    {"task_name": "disparar_vendas", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "varejo_vendas"}, "$1"], "dependencies": ["disparar_dimensoes"]},
-    {"task_name": "disparar_engajamento", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "varejo_engajamento"}, "$1"]},
+    {"task_name": "disparar_dimensoes", "trigger": "varejo_dimensoes"},
+    {"task_name": "disparar_vendas", "trigger": "varejo_vendas", "dependencies": ["disparar_dimensoes"]},
+    {"task_name": "disparar_engajamento", "trigger": "varejo_engajamento"},
     {"task_name": "reconciliar_clientes_ativos", "call_fn": "varejo.proc_reconciliar_clientes_ativos",
      "medallion_layer": "GOLD", "dependencies": ["disparar_vendas", "disparar_engajamento"]}
     ]

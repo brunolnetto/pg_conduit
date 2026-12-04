@@ -2,7 +2,7 @@
 
 Cada domínio parte de um *raw* (o sistema de origem) e deriva tudo o mais com vários
 DAGs, coordenados por um orquestrador: um **DAG de DAGs** cujas tasks disparam os
-outros DAGs com `pgflow.trigger_dag`.
+outros DAGs (`"trigger"` no manifest, que chama `pgflow.trigger_dag`).
 
 **Regra:** o único dado de entrada é o raw (`setup.sql`). Toda camada intermediária é
 **derivada** por tasks — nenhum dado é inventado no meio do caminho.
@@ -30,9 +30,11 @@ psql -v ON_ERROR_STOP=1 -f examples/<domínio>/run_all.sql   # um domínio
 Uma task do orquestrador dispara outro DAG na mesma data:
 
 ```json
-{"task_name": "disparar_vendas", "call_fn": "pgflow.trigger_dag",
- "call_args": [{"literal": "varejo_vendas"}, "$1"], "dependencies": ["disparar_dimensoes"]}
+{"task_name": "disparar_vendas", "trigger": "varejo_vendas", "dependencies": ["disparar_dimensoes"]}
 ```
+
+`"trigger"` é um atalho para `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal":
+"varejo_vendas"}, "$1"]`; a forma longa continua aceita e trocar uma pela outra não cria versão.
 
 - O DAG filho roda numa sessão própria; a task espera o fim e **falha se ele falhar**
   (a falha propaga no orquestrador como em qualquer task, com retries se configurados).

@@ -232,9 +232,14 @@ DECLARE
     v_missing_dep TEXT;
     v_expanded    RECORD;
     v_chunk_names VARCHAR(100)[];
-    v_tasks       JSONB  := COALESCE(p_spec->'tasks', p_spec);  -- suporta manifest envelope E array legado
+    v_tasks       JSONB;
     v_dag_name    TEXT   := COALESCE(p_spec->>'name', 'default');
 BEGIN
+    -- Spec normalizado: atalho "trigger" expandido e defaults explícitos (fn_normalize_spec).
+    -- Suporta manifest envelope E array legado.
+    p_spec  := dag_engine.fn_normalize_spec(p_spec);
+    v_tasks := COALESCE(p_spec->'tasks', p_spec);
+
     IF jsonb_array_length(v_tasks) = 0 THEN
         RAISE EXCEPTION 'DAG Spec Error: spec vazio. Operação abortada.';
     END IF;
@@ -263,12 +268,12 @@ BEGIN
             v_task->>'task_name',
             v_dag_name,
             v_task->>'call_fn',
-            COALESCE(v_task->'call_args', '["$1"]'::JSONB),
+            v_task->'call_args',
             v_task->>'medallion_layer',
             v_task->>'layer',
             '{}',
-            COALESCE((v_task->>'max_retries')::INT, 0),
-            COALESCE((v_task->>'retry_delay_seconds')::INT, 5),
+            (v_task->>'max_retries')::INT,
+            (v_task->>'retry_delay_seconds')::INT,
             v_task->'chunk_config',
             (v_task->>'sla_ms_override')::BIGINT
         )

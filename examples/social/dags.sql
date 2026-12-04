@@ -66,10 +66,8 @@ CALL pgflow.deploy('{
     "description": "Orquestra o grafo de leitores e as recomendações derivadas dele",
     "schedule": "0 5 * * *",
     "tasks": [
-    {"task_name": "disparar_grafo", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "social_grafo"}, "$1"]},
-    {"task_name": "disparar_recomendacoes", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "social_recomendacoes"}, "$1"], "dependencies": ["disparar_grafo"]}
+    {"task_name": "disparar_grafo", "trigger": "social_grafo"},
+    {"task_name": "disparar_recomendacoes", "trigger": "social_recomendacoes", "dependencies": ["disparar_grafo"]}
     ]
 }', 'Spec inicial — orquestrador social');
 

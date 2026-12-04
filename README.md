@@ -169,7 +169,7 @@ When you no longer need it, remove the old volume: `docker volume ls` then
 
 Each domain starts from the raw data of a source system and derives every other layer
 with several DAGs, coordinated by an orchestrator DAG whose tasks trigger the others
-(`pgflow.trigger_dag`).
+(`"trigger"` in the manifest).
 
 | Domain | DAGs | Raw → derived |
 |---|---|---|
@@ -232,7 +232,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Backfill a range (inclusive) | `CALL pgflow.catchup(dag_name, date_from, date_to, show_progress => false, version_id => NULL)` |
 | Remove one run to reprocess it | `CALL pgflow.clear_run(dag_name, run_date)` |
 | Remove all state of one DAG | `CALL pgflow.reset_dag(dag_name)` |
-| Run another DAG from a task (DAG of DAGs) | `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "child_dag"}, "$1"]` |
+| Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
 | Report rows processed, from inside a task | `PERFORM pgflow.report_rows(n)` |
 
 | Query | Returns |
@@ -272,7 +272,8 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 |---|---|
 | `name` *(required)*, `description`, `schedule` | `schedule`: 5-field cron, `@daily`-style macro or `N seconds` |
 | `allow_disconnected` | `true` accepts independent chains in one DAG (default: a single connected graph) |
-| `tasks[].task_name`, `tasks[].call_fn` *(required)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique across the engine: prefix it with the DAG name |
+| `tasks[].task_name`, `tasks[].call_fn` *(required; `call_fn` unless `trigger`)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique across the engine: prefix it with the DAG name |
+| `tasks[].trigger` | name of a DAG to run for the same date (DAG of DAGs), instead of `call_fn`/`call_args`. Shorthand for `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1"]`; cannot be combined with `call_fn`, `call_args` or `chunk_config` |
 | `tasks[].call_args` | default `["$1"]` (the run date). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
 | `tasks[].dependencies` | names of tasks of the same DAG |
 | `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
@@ -284,18 +285,21 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 `pgflow.deploy` (and `pgflow.validate_spec`) check the whole manifest before writing
 anything, and reject with a message naming the task and the fix:
 
-- unknown keys (e.g. `depends_on`), wrong types, missing `name`/`task_name`/`call_fn`;
+- unknown keys (e.g. `depends_on`), wrong types, missing `name`/`task_name`/`call_fn`
+  (or `trigger`), `trigger` combined with `call_fn`/`call_args`/`chunk_config`;
 - a `call_fn` that does not exist, or does not accept those arguments (the hint lists its signatures);
 - `call_args` that are not valid SQL or do not match the routine's parameter types — every
   argument and the full call are analysed with `PREPARE`, nothing is executed;
 - dependencies that are not tasks of the same spec, duplicate task names, task names
   owned by another DAG, cycles, disconnected graphs;
-- `pgflow.trigger_dag` tasks without a literal child DAG, with a child that does not
-  exist, triggering their own DAG or closing a cycle across DAGs;
+- DAG of DAGs tasks whose child DAG does not exist, that trigger their own DAG or close
+  a cycle across DAGs, and `pgflow.trigger_dag` calls without a literal child DAG;
 - invalid `chunk_config`, or `call_args` without the method's token;
 - an invalid `schedule` (checked even without pg_cron).
 
-A redeploy that changes nothing (or only task order / explicit defaults) creates no version.
+A redeploy that changes nothing (or only task order, explicit defaults or `trigger` written
+in the long form) creates no version: versions are compared on the normalized spec, while
+`pgflow.versions` keeps the manifest as written.
 
 ### Failures are errors
 
@@ -314,20 +318,24 @@ A failed task marks every downstream task `UPSTREAM_FAILED`; independent branche
 
 ### DAG of DAGs
 
-A task whose `call_fn` is `pgflow.trigger_dag` runs another DAG for the same date:
+A task with `"trigger": "<dag>"` runs another DAG for the same date:
 
 ```sql
 CALL pgflow.deploy('{
   "name": "daily",
   "schedule": "0 2 * * *",
   "tasks": [
-    {"task_name": "daily_dimensions", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "dimensions"}, "$1"]},
-    {"task_name": "daily_sales", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "sales"}, "$1"], "dependencies": ["daily_dimensions"]}
+    {"task_name": "daily_dimensions", "trigger": "dimensions"},
+    {"task_name": "daily_sales", "trigger": "sales", "dependencies": ["daily_dimensions"]},
+    {"task_name": "daily_check", "call_fn": "sales.reconcile",
+     "dependencies": ["daily_sales"]}
   ]
 }');
 ```
+
+`"trigger": "sales"` is shorthand for `"call_fn": "pgflow.trigger_dag", "call_args":
+[{"literal": "sales"}, "$1"]`; the long form is still accepted, and switching between the
+two creates no version.
 
 - The child DAG runs in its own session; the task waits for it and fails if it fails,
   so failures propagate (and retries apply) like any other task.

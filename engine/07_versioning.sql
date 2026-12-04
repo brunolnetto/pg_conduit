@@ -134,10 +134,14 @@ DECLARE
     v_diff_lines        TEXT[] := '{}';
     v_rec               RECORD;
 BEGIN
-    SELECT version_id, version_tag, spec
+    SELECT version_id, version_tag, dag_engine.fn_normalize_spec(spec)
     INTO v_active_version_id, v_current_tag, v_active_spec
     FROM dag_engine.dag_versions
     WHERE dag_name = p_dag_name AND is_active = TRUE;
+
+    -- Compara specs normalizados (fn_normalize_spec): atalho "trigger" e defaults
+    -- explícitos ou omitidos não contam como mudança.
+    p_new_spec := dag_engine.fn_normalize_spec(p_new_spec);
 
     IF NOT FOUND THEN
         recommended_bump := 'INITIAL';
@@ -165,13 +169,13 @@ BEGIN
             COALESCE(p_new_spec->>'schedule',    'null')));
     END IF;
 
-    IF COALESCE((v_active_spec->>'allow_disconnected')::BOOLEAN, FALSE)
-       IS DISTINCT FROM COALESCE((p_new_spec->>'allow_disconnected')::BOOLEAN, FALSE) THEN
+    IF (v_active_spec->>'allow_disconnected')::BOOLEAN
+       IS DISTINCT FROM (p_new_spec->>'allow_disconnected')::BOOLEAN THEN
         v_bump       := dag_engine.fn_higher_bump(v_bump, 'PATCH');
         v_diff_lines := array_append(v_diff_lines, format(
             '  [PATCH] allow_disconnected: %s → %s',
-            COALESCE(v_active_spec->>'allow_disconnected', 'false'),
-            COALESCE(p_new_spec->>'allow_disconnected',    'false')));
+            v_active_spec->>'allow_disconnected',
+            p_new_spec->>'allow_disconnected'));
     END IF;
 
     -- ── Diff de tasks ──────────────────────────────────────────────────────
@@ -181,13 +185,13 @@ BEGIN
             SELECT
                 elem->>'task_name'                                AS task_name,
                 elem->>'call_fn'                                  AS call_fn,
-                -- Normalizado: ausente = [] e a ordem não importa
+                -- A ordem das dependências não importa
                 (SELECT COALESCE(jsonb_agg(d ORDER BY d), '[]'::jsonb)
-                 FROM jsonb_array_elements_text(COALESCE(elem->'dependencies', '[]')) d) AS deps,
-                COALESCE(elem->'call_args', '["$1"]')             AS call_args,
+                 FROM jsonb_array_elements_text(elem->'dependencies') d) AS deps,
+                elem->'call_args'                                 AS call_args,
                 elem->>'medallion_layer'                          AS medallion_layer,
-                COALESCE((elem->>'max_retries')::INT,        0)  AS max_retries,
-                COALESCE((elem->>'retry_delay_seconds')::INT, 5) AS retry_delay,
+                (elem->>'max_retries')::INT                       AS max_retries,
+                (elem->>'retry_delay_seconds')::INT               AS retry_delay,
                 (elem->>'sla_ms_override')::BIGINT               AS sla_ms,
                 elem->>'layer'                                    AS layer,
                 elem->'chunk_config'                              AS chunk_cfg
@@ -199,13 +203,13 @@ BEGIN
             SELECT
                 elem->>'task_name'                                AS task_name,
                 elem->>'call_fn'                                  AS call_fn,
-                -- Normalizado: ausente = [] e a ordem não importa
+                -- A ordem das dependências não importa
                 (SELECT COALESCE(jsonb_agg(d ORDER BY d), '[]'::jsonb)
-                 FROM jsonb_array_elements_text(COALESCE(elem->'dependencies', '[]')) d) AS deps,
-                COALESCE(elem->'call_args', '["$1"]')             AS call_args,
+                 FROM jsonb_array_elements_text(elem->'dependencies') d) AS deps,
+                elem->'call_args'                                 AS call_args,
                 elem->>'medallion_layer'                          AS medallion_layer,
-                COALESCE((elem->>'max_retries')::INT,        0)  AS max_retries,
-                COALESCE((elem->>'retry_delay_seconds')::INT, 5) AS retry_delay,
+                (elem->>'max_retries')::INT                       AS max_retries,
+                (elem->>'retry_delay_seconds')::INT               AS retry_delay,
                 (elem->>'sla_ms_override')::BIGINT               AS sla_ms,
                 elem->>'layer'                                    AS layer,
                 elem->'chunk_config'                              AS chunk_cfg
@@ -632,8 +636,9 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_diff_versions(
     task_name   TEXT,
     detail      TEXT
 ) LANGUAGE sql AS $$
+    -- Specs normalizados (fn_normalize_spec): atalho "trigger" e defaults não geram diferença.
     -- proc: "call_fn(call_args)" no formato atual; procedure_call em specs legados.
-    -- deps normalizadas (ausente = [], ordem irrelevante); config = demais chaves da task.
+    -- deps com ordem irrelevante; config = demais chaves da task.
     WITH
     tasks AS (
         SELECT v.version_id,
@@ -641,15 +646,16 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_diff_versions(
                COALESCE(
                    (elem->>'call_fn') || '(' || (
                        SELECT string_agg(a #>> '{}', ', ' ORDER BY o)
-                       FROM jsonb_array_elements(COALESCE(elem->'call_args', '["$1"]')) WITH ORDINALITY x(a, o)
+                       FROM jsonb_array_elements(elem->'call_args') WITH ORDINALITY x(a, o)
                    ) || ')',
                    elem->>'call_fn',
                    elem->>'procedure_call')                                    AS proc,
                (SELECT COALESCE(jsonb_agg(d ORDER BY d), '[]'::jsonb)
-                FROM jsonb_array_elements_text(COALESCE(elem->'dependencies', '[]')) d) AS deps,
+                FROM jsonb_array_elements_text(elem->'dependencies') d) AS deps,
                elem - 'task_name' - 'call_fn' - 'call_args' - 'dependencies' - 'procedure_call' AS config
         FROM dag_engine.dag_versions v,
-             jsonb_array_elements(COALESCE(v.spec->'tasks', v.spec)) AS elem
+             dag_engine.fn_normalize_spec(v.spec) AS n(spec),
+             jsonb_array_elements(COALESCE(n.spec->'tasks', n.spec)) AS elem
         WHERE v.version_id IN (p_v1, p_v2)
     ),
     v1_tasks AS (SELECT * FROM tasks WHERE version_id = p_v1),
@@ -670,10 +676,14 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_diff_versions(
     FROM v1_tasks v1 JOIN v2_tasks v2 ON v1.task_name = v2.task_name
     WHERE v1.deps IS DISTINCT FROM v2.deps
     UNION ALL
+    -- Só as chaves que mudaram (os defaults explícitos do spec normalizado ficam de fora)
     SELECT 'CONFIG_CHANGED'::TEXT, v1.task_name,
-           'era: ' || v1.config::text || ' → agora: ' || v2.config::text
+           'era: ' || COALESCE(jsonb_object_agg(k, v1.config->k) FILTER (WHERE v1.config ? k), '{}')::text
+           || ' → agora: ' || COALESCE(jsonb_object_agg(k, v2.config->k) FILTER (WHERE v2.config ? k), '{}')::text
     FROM v1_tasks v1 JOIN v2_tasks v2 ON v1.task_name = v2.task_name
-    WHERE v1.config IS DISTINCT FROM v2.config;
+    CROSS JOIN LATERAL (SELECT jsonb_object_keys(v1.config) UNION SELECT jsonb_object_keys(v2.config)) ks(k)
+    WHERE v1.config->k IS DISTINCT FROM v2.config->k
+    GROUP BY v1.task_name;
 $$;
 
 -- 8.5 vw_version_lineage: árvore genealógica do pipeline com contagem de runs por versão

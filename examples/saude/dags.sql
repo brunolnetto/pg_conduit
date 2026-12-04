@@ -43,10 +43,8 @@ CALL pgflow.deploy('{
     "description": "Orquestra as duas alocações do dia e reconcilia os resultados",
     "schedule": "0 4 * * *",
     "tasks": [
-    {"task_name": "disparar_alocacao_bridge", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "saude_alocacao_bridge"}, "$1"]},
-    {"task_name": "disparar_alocacao_array", "call_fn": "pgflow.trigger_dag",
-     "call_args": [{"literal": "saude_alocacao_array"}, "$1"]},
+    {"task_name": "disparar_alocacao_bridge", "trigger": "saude_alocacao_bridge"},
+    {"task_name": "disparar_alocacao_array", "trigger": "saude_alocacao_array"},
     {"task_name": "reconciliar_alocacao", "call_fn": "saude.proc_reconciliar_alocacao",
      "medallion_layer": "GOLD", "dependencies": ["disparar_alocacao_bridge", "disparar_alocacao_array"]}
     ]

@@ -134,7 +134,7 @@ expect_value "dependências alteradas → MAJOR" 'MAJOR|  [MAJOR] [DEPS_CHANGED]
 expect_value "call_fn alterado → MAJOR" "MAJOR|  [MAJOR] [CALL_FN_CHANGED] vl_sv_a: call_fn: t.ok → t.echo" \
     "SELECT recommended_bump, diff_summary FROM dag_engine.fn_suggest_semver_bump('vl_sv',
        '$(spec vl_sv "[{\"task_name\":\"vl_sv_a\",\"call_fn\":\"t.echo\"},$SV_B]" "$SV_KEYS")')"
-expect_value "chunk_config alterado → MINOR" 'MINOR|v1.1.0|  [MINOR] [CHUNK_CHANGED] vl_sv_a: chunk_config: null → {"column": "x"}' \
+expect_value "chunk_config alterado → MINOR" 'MINOR|v1.1.0|  [MINOR] [CHUNK_CHANGED] vl_sv_a: chunk_config: null → {"column": "x", "method": "range", "buckets": 4}' \
     "SELECT recommended_bump, suggested_tag, diff_summary FROM dag_engine.fn_suggest_semver_bump('vl_sv',
        '$(spec vl_sv "[{\"task_name\":\"vl_sv_a\",\"call_fn\":\"t.ok\",\"chunk_config\":{\"column\":\"x\"}},$SV_B]" "$SV_KEYS")')"
 expect_value "max_retries / retry_delay / sla / layer → PATCH" \
