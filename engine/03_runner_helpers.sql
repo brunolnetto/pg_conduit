@@ -452,6 +452,18 @@ RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS $$
     );
 $$;
 
+-- fn_cron_field_int: n-ésimo campo (1 = minuto, 2 = hora, ...) de um cron de 5 campos
+-- quando é um inteiro simples; NULL para '*', listas, faixas, passos, atalhos (@daily)
+-- e "N seconds". Usado pelas views de aderência ao schedule e freshness.
+CREATE OR REPLACE FUNCTION dag_engine.fn_cron_field_int(p_schedule TEXT, p_field INT)
+RETURNS INT LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE
+        WHEN btrim(p_schedule) ~ '^(\S+\s+){4}\S+$'
+         AND (regexp_split_to_array(btrim(p_schedule), '\s+'))[p_field] ~ '^\d+$'
+        THEN (regexp_split_to_array(btrim(p_schedule), '\s+'))[p_field]::INT
+    END;
+$$;
+
 -- fn_render_call_arg: converte um elemento de call_args em expressão SQL.
 --   string            → fragmento SQL (formato legado), com tokens substituídos
 --   {"sql": "..."}    → fragmento SQL explícito, com tokens substituídos

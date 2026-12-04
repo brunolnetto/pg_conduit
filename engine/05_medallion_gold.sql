@@ -273,8 +273,8 @@ WITH scheduled AS (
         dr.dag_name,
         dr.start_ts,
         dv.schedule,
-        NULLIF(TRIM(SPLIT_PART(dv.schedule, ' ', 2)), '*')::INT AS sched_hour,
-        NULLIF(TRIM(SPLIT_PART(dv.schedule, ' ', 1)), '*')::INT AS sched_minute
+        dag_engine.fn_cron_field_int(dv.schedule, 2) AS sched_hour,
+        dag_engine.fn_cron_field_int(dv.schedule, 1) AS sched_minute
     FROM dag_engine.dag_runs dr
     JOIN dag_engine.dag_versions dv ON dv.version_id = dr.version_id
     WHERE dr.start_ts IS NOT NULL
@@ -333,10 +333,10 @@ WITH leaf_done AS (
 ),
 with_sla AS (
     SELECT *,
-        NULLIF(TRIM(SPLIT_PART(schedule, ' ', 2)), '*')::INT                AS sched_hour,
-        CASE WHEN NULLIF(TRIM(SPLIT_PART(schedule, ' ', 2)), '*') IS NOT NULL THEN
+        dag_engine.fn_cron_field_int(schedule, 2)                          AS sched_hour,
+        CASE WHEN dag_engine.fn_cron_field_int(schedule, 2) IS NOT NULL THEN
             (run_date + INTERVAL '1 day'
-                + (NULLIF(TRIM(SPLIT_PART(schedule, ' ', 2)), '*')::INT || ' hours')::INTERVAL
+                + dag_engine.fn_cron_field_int(schedule, 2) * INTERVAL '1 hour'
                 + INTERVAL '2 hours'
             )::TIMESTAMP
         END                                                                 AS sla_deadline_ts
