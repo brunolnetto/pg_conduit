@@ -106,7 +106,7 @@ expect_error "escritor só por SQL dinâmico: a linhagem não vê" 'nenhuma task
 expect_ok "… e \"tasks\" explícito resolve" \
     "SELECT pgflow.validate_spec('$(spec ct_val '[{"task_name":"ct_dyn","call_fn":"t_ct.dinamica"}]' '"contracts":[{"table":"t_ct.fato","tasks":["ct_dyn"]}]')')"
 deploy "$(spec ct_other '[{"task_name":"ct_main__contract_fato","call_fn":"t_ct.consome"}]')"
-expect_error "nome da portão que pertence a outro DAG" 'task_name já pertence a outro DAG: ct_main__contract_fato' \
+expect_ok "o nome da portão pode existir em outro DAG (escopo de DAG, #28)" \
     "SELECT pgflow.validate_spec('$(main_spec | sed "s/'/''/g")')"
 reset_dags ct_other
 

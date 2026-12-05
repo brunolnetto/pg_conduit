@@ -132,7 +132,8 @@ WITH RECURSIVE topo_sort AS (
     SELECT t.task_name, t.dag_name, t.call_fn, t.call_args, t.procedure_call,
            t.dependencies, t.layer, ts.execution_level + 1
     FROM dag_engine.tasks t
-    JOIN topo_sort ts ON ts.task_name = ANY(t.dependencies)
+    JOIN topo_sort ts ON ts.dag_name IS NOT DISTINCT FROM t.dag_name   -- dependências são do mesmo DAG
+                     AND ts.task_name = ANY(t.dependencies)
     WHERE ts.execution_level < 100
 )
 SELECT
@@ -500,7 +501,7 @@ BEGIN
         v_lines := array_append(v_lines, '    classDef health_ok fill:#2ecc71,stroke:#27ae60,color:#000');
         v_lines := array_append(v_lines, '    classDef health_warn fill:#f39c12,stroke:#d68910,color:#000');
         v_lines := array_append(v_lines, '    classDef health_critical fill:#e74c3c,stroke:#cb4335,color:#fff');
-        FOR v_rec IN SELECT t.task_name, g.health_label FROM _dag_mermaid_topo t JOIN dag_medallion.gold_pipeline_health g ON g.task_name = t.task_name LOOP
+        FOR v_rec IN SELECT t.task_name, g.health_label FROM _dag_mermaid_topo t JOIN dag_medallion.gold_pipeline_health g ON g.dag_name = p_dag_name AND g.task_name = t.task_name LOOP
             v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
             v_lines := array_append(v_lines, '    class ' || v_node_id || ' ' || CASE WHEN v_rec.health_label LIKE '%ANOMALIA%' THEN 'health_critical' WHEN v_rec.health_label LIKE '%MODERADO%' THEN 'health_warn' ELSE 'health_ok' END);
         END LOOP;

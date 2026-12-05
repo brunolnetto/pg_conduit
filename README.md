@@ -299,7 +299,7 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 | `allow_disconnected` | `true` accepts independent chains in one DAG (default: a single connected graph) |
 | `contracts` | data contracts on the tables the DAG writes, checked at deploy and on every run, see [Data contracts](#data-contracts) |
 | `lineage_check` | `"warn"` (default), `"strict"` or `"off"`: how the deploy treats `dependencies` that disagree with the tables the routines read and write, see [Dependencies and table lineage](#dependencies-and-table-lineage) |
-| `tasks[].task_name`, `tasks[].call_fn` *(required; `call_fn` unless `trigger`)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique across the engine: prefix it with the DAG name |
+| `tasks[].task_name`, `tasks[].call_fn` *(required; `call_fn` unless `trigger`)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique within the DAG; other DAGs may reuse it (see [Versions and runs](#versions-and-runs)) |
 | `tasks[].trigger` | name of a DAG to run for the same date (DAG of DAGs), instead of `call_fn`/`call_args`. Shorthand for `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1"]`; cannot be combined with `call_fn`, `call_args` or `chunk_config` |
 | `tasks[].call_args` | when omitted, resolved from the routine's arity: `["$1"]` (the run date) if it accepts one argument, `[]` if it accepts only zero (a `WARNING` flags a single non-date parameter). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
 | `tasks[].dependencies` | names of tasks of the same DAG |
@@ -497,6 +497,11 @@ that version's topology (functions, arguments, dependencies, chunks, retries) in
   leaves nothing to restore.
 - `dag_engine.tasks` mirrors the active version only (deploy, Mermaid, reports); it is not
   read during execution.
+- A task is identified by `(dag_name, task_name)`: two DAGs can both have a `load` task.
+  Dependencies always refer to tasks of the same DAG, and the telemetry keeps them apart:
+  `dim_task`, `fato_task_exec`, `alert_log` and the gold/semantic views carry `dag_name`, and
+  their baselines (p95 SLA, z-scores, health score, version regression) are per DAG and task.
+  Group or join those views by `dag_name, task_name`, not by `task_name` alone.
 
 ### Run context
 

@@ -171,9 +171,18 @@ CREATE TABLE IF NOT EXISTS dag_engine.alert_log (
     fired_at   TIMESTAMP DEFAULT clock_timestamp()
 );
 
+-- DAG da task do alerta (#28: task_name só é único dentro do DAG). Alertas antigos
+-- recebem o DAG da task viva de mesmo nome (os nomes eram únicos no motor).
+ALTER TABLE dag_engine.alert_log ADD COLUMN IF NOT EXISTS dag_name VARCHAR(100);
+UPDATE dag_engine.alert_log a SET dag_name = t.dag_name
+FROM (SELECT task_name, min(dag_name) AS dag_name FROM dag_engine.tasks
+      GROUP BY task_name HAVING count(DISTINCT dag_name) = 1) t
+WHERE a.dag_name IS NULL AND a.task_name = t.task_name;
+
 -- Índice para consulta de cooldown: não re-disparar o mesmo alerta dentro de 1h
-CREATE INDEX IF NOT EXISTS idx_alert_log_dedup
-ON dag_engine.alert_log (alert_type, task_name, fired_at);
+DROP INDEX IF EXISTS dag_engine.idx_alert_log_dedup;
+CREATE INDEX IF NOT EXISTS idx_alert_log_dedup_dag
+ON dag_engine.alert_log (alert_type, dag_name, task_name, fired_at);
 
 -- fn_check_alerts: verifica condições de alerta e dispara pg_notify + log
 -- Retorna o número de novos alertas disparados nesta invocação.
@@ -192,7 +201,7 @@ BEGIN
     -- CONDIÇÃO 1: Health Score abaixo do threshold
     -- --------------------------------------------------------
     FOR v_rec IN
-        SELECT task_name, health_score, health_label, total_runs, success_rate, retry_rate
+        SELECT dag_name, task_name, health_score, health_label, total_runs, success_rate, retry_rate
         FROM dag_medallion.gold_pipeline_health
         WHERE health_score < p_health_threshold
           AND health_label != '🔵 CALIBRANDO'  -- NOVO: ignora tasks ainda sem histórico suficiente
@@ -201,12 +210,14 @@ BEGIN
         CONTINUE WHEN EXISTS (
             SELECT 1 FROM dag_engine.alert_log
             WHERE alert_type = 'HEALTH_DEGRADED'
+              AND dag_name   IS NOT DISTINCT FROM v_rec.dag_name
               AND task_name  = v_rec.task_name
               AND fired_at   > v_cutoff
         );
 
         v_payload := jsonb_build_object(
             'alert_type',   'HEALTH_DEGRADED',
+            'dag',          v_rec.dag_name,
             'task',         v_rec.task_name,
             'health_score', v_rec.health_score,
             'label',        v_rec.health_label,
@@ -218,8 +229,8 @@ BEGIN
 
         PERFORM pg_notify('dag_alerts', v_payload::TEXT);
 
-        INSERT INTO dag_engine.alert_log (alert_type, task_name, payload)
-        VALUES ('HEALTH_DEGRADED', v_rec.task_name, v_payload);
+        INSERT INTO dag_engine.alert_log (alert_type, dag_name, task_name, payload)
+        VALUES ('HEALTH_DEGRADED', v_rec.dag_name, v_rec.task_name, v_payload);
 
         v_count := v_count + 1;
     END LOOP;
@@ -228,7 +239,7 @@ BEGIN
     -- CONDIÇÃO 2: SLA Breach nas últimas 24h
     -- --------------------------------------------------------
     FOR v_rec IN
-        SELECT run_date, task_name, sla_status, actual_ms, sla_target_ms, breach_pct
+        SELECT run_date, dag_name, task_name, sla_status, actual_ms, sla_target_ms, breach_pct
         FROM dag_medallion.gold_sla_breach
         WHERE run_date >= CURRENT_DATE - 1
           AND sla_status NOT LIKE '%DENTRO%'   -- qualquer nível de breach
@@ -237,6 +248,7 @@ BEGIN
         CONTINUE WHEN EXISTS (
             SELECT 1 FROM dag_engine.alert_log
             WHERE alert_type = 'SLA_BREACH'
+              AND dag_name   IS NOT DISTINCT FROM v_rec.dag_name
               AND task_name  = v_rec.task_name
               AND run_date   = v_rec.run_date   -- um alerta por (run, task), não por hora
         );
@@ -244,6 +256,7 @@ BEGIN
         v_payload := jsonb_build_object(
             'alert_type', 'SLA_BREACH',
             'run_date',   v_rec.run_date,
+            'dag',        v_rec.dag_name,
             'task',       v_rec.task_name,
             'status',     v_rec.sla_status,
             'actual_ms',  v_rec.actual_ms,
@@ -254,8 +267,8 @@ BEGIN
 
         PERFORM pg_notify('dag_alerts', v_payload::TEXT);
 
-        INSERT INTO dag_engine.alert_log (alert_type, task_name, run_date, payload)
-        VALUES ('SLA_BREACH', v_rec.task_name, v_rec.run_date, v_payload);
+        INSERT INTO dag_engine.alert_log (alert_type, dag_name, task_name, run_date, payload)
+        VALUES ('SLA_BREACH', v_rec.dag_name, v_rec.task_name, v_rec.run_date, v_payload);
 
         v_count := v_count + 1;
     END LOOP;
@@ -264,18 +277,19 @@ BEGIN
     -- CONDIÇÃO 3: Degradação contínua por N dias (não detectável por cooldown)
     -- ──────────────────────────────────────────────────────────────────────────────
     FOR v_rec IN
-        SELECT task_name, version_id, streak_days, streak_start
-        FROM dag_medallion.gold_degradation_streaks
+        SELECT s.task_name, s.version_id, s.streak_days, s.streak_start, v.dag_name
+        FROM dag_medallion.gold_degradation_streaks s
+        JOIN dag_engine.dag_versions v ON v.version_id = s.version_id
         WHERE health_state = 'DEGRADADO'
           AND is_current   = TRUE
           AND streak_days  >= 3
-          -- Correlaciona version_id com a versão mais recente que rodou esta task
-          -- (correto em ambientes multi-DAG: cada task aponta para o seu próprio DAG)
-          AND version_id = (
+          -- Correlaciona version_id com a versão mais recente do DAG que rodou esta task
+          AND s.version_id = (
               SELECT dr.version_id
               FROM dag_engine.dag_runs dr
               JOIN dag_engine.task_instances ti ON ti.run_id = dr.run_id
-              WHERE ti.task_name  = gold_degradation_streaks.task_name
+              WHERE dr.dag_name   = v.dag_name
+                AND ti.task_name  = s.task_name
                 AND dr.version_id IS NOT NULL
               ORDER BY dr.run_date DESC
               LIMIT 1
@@ -284,12 +298,14 @@ BEGIN
         CONTINUE WHEN EXISTS (
             SELECT 1 FROM dag_engine.alert_log
             WHERE alert_type = 'DEGRADATION_STREAK'
+              AND dag_name   IS NOT DISTINCT FROM v_rec.dag_name
               AND task_name  = v_rec.task_name
               AND fired_at   > v_cutoff
         );
 
         v_payload := jsonb_build_object(
             'alert_type',   'DEGRADATION_STREAK',
+            'dag',          v_rec.dag_name,
             'task',         v_rec.task_name,
             'version_id',   v_rec.version_id,
             'streak_days',  v_rec.streak_days,
@@ -299,8 +315,8 @@ BEGIN
 
         PERFORM pg_notify('dag_alerts', v_payload::TEXT);
 
-        INSERT INTO dag_engine.alert_log (alert_type, task_name, payload)
-        VALUES ('DEGRADATION_STREAK', v_rec.task_name, v_payload);
+        INSERT INTO dag_engine.alert_log (alert_type, dag_name, task_name, payload)
+        VALUES ('DEGRADATION_STREAK', v_rec.dag_name, v_rec.task_name, v_payload);
 
         v_count := v_count + 1;
     END LOOP;
@@ -337,6 +353,7 @@ SELECT
     payload->>'status'      AS sla_status,
     fired_at,
     -- Agrupamento temporal para contagem de frequência (alertas/hora)
-    date_trunc('hour', fired_at) AS fired_hour
+    date_trunc('hour', fired_at) AS fired_hour,
+    dag_name
 FROM dag_engine.alert_log
 ORDER BY fired_at DESC;

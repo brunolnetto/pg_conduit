@@ -421,6 +421,7 @@ BEGIN
             END
         FROM dag_medallion.gold_pipeline_health g
         WHERE thc.task_name     = g.task_name
+          AND g.dag_name        = (SELECT v.dag_name FROM dag_engine.dag_versions v WHERE v.version_id = v_version_id)
           AND thc.version_id    = v_version_id
           AND thc.data_snapshot = v_run_date;
         RETURN;
@@ -445,7 +446,8 @@ BEGIN
                health_score >= 95
                AND health_label != '🔵 CALIBRANDO' AS is_healthy
         FROM dag_medallion.gold_pipeline_health
-        WHERE task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
+        WHERE dag_name = (SELECT r.dag_name FROM dag_engine.dag_runs r WHERE r.run_id = p_run_id)
+          AND task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
     ),
     merged AS (
         SELECT
@@ -514,7 +516,8 @@ BEGIN
         -- gold_pipeline_health cobre todos os DAGs: só as tasks desta run entram
         SELECT task_name, health_score
         FROM dag_medallion.gold_pipeline_health
-        WHERE task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
+        WHERE dag_name = (SELECT r.dag_name FROM dag_engine.dag_runs r WHERE r.run_id = p_run_id)
+          AND task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
     ),
     merged AS (
         SELECT

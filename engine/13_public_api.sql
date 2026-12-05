@@ -430,7 +430,7 @@ LANGUAGE sql STABLE AS $$
     SELECT ft.dag_name, h.task_name::TEXT, h.total_runs::BIGINT, h.success_rate::NUMERIC, h.retry_rate::NUMERIC,
            h.p50_ms::NUMERIC, h.p95_ms::NUMERIC, h.health_score::NUMERIC, h.health_label::TEXT
     FROM dag_engine.fn_dag_family_tasks(health.dag_name) ft
-    JOIN dag_medallion.gold_pipeline_health h ON h.task_name = ft.task_name
+    JOIN dag_medallion.gold_pipeline_health h ON h.dag_name = ft.dag_name AND h.task_name = ft.task_name
     ORDER BY ft.dag_name, h.health_score, h.task_name;
 $$;
 
@@ -463,7 +463,8 @@ LANGUAGE sql STABLE AS $$
         SELECT fe.queue_wait_ms FROM dag_medallion.fato_task_exec fe
         WHERE fe.run_id = ti.run_id AND fe.task_name = ti.task_name
         ORDER BY fe.attempt DESC LIMIT 1) f ON TRUE
-    LEFT JOIN dag_medallion.gold_sla_breach s ON s.run_date = r.run_date AND s.task_name = ti.task_name
+    LEFT JOIN dag_medallion.gold_sla_breach s ON s.run_date = r.run_date AND s.dag_name = r.dag_name
+                                             AND s.task_name = ti.task_name
     LEFT JOIN dag_semantic.vw_anomaly_feed a  ON a.run_id = ti.run_id AND a.task_name = ti.task_name
     ORDER BY ti.start_ts NULLS LAST, r.dag_name, ti.task_name;
 $$;
@@ -606,7 +607,7 @@ COMMENT ON VIEW pgflow.runs IS
 COMMENT ON VIEW pgflow.versions IS
     'Histórico de versões de todos os DAGs, com o spec publicado e a versão pai.';
 
-COMMENT ON TABLE dag_engine.tasks          IS 'Interno: tasks da versão ativa de cada DAG (task_name é único no motor).';
+COMMENT ON TABLE dag_engine.tasks          IS 'Interno: tasks da versão ativa de cada DAG (chave: dag_name, task_name).';
 COMMENT ON TABLE dag_engine.dag_runs       IS 'Interno: uma linha por (DAG, data). Consulte pgflow.runs.';
 COMMENT ON TABLE dag_engine.task_instances IS 'Interno: execução de cada task em cada run. Consulte pgflow.run_status().';
 COMMENT ON TABLE dag_engine.dag_versions   IS 'Interno: versões publicadas. Consulte pgflow.versions.';

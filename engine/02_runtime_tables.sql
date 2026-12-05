@@ -31,7 +31,7 @@ EXCEPTION WHEN duplicate_table THEN NULL; END $$;
 CREATE TABLE IF NOT EXISTS dag_engine.task_instances (
     instance_id SERIAL PRIMARY KEY,
     run_id INT REFERENCES dag_engine.dag_runs(run_id),
-    task_name VARCHAR(100) REFERENCES dag_engine.tasks(task_name),
+    task_name VARCHAR(100),  -- sem FK: task_name só é único dentro do DAG (#28)
     status VARCHAR(20) DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'RUNNING', 'SUCCESS', 'FAILED', 'UPSTREAM_FAILED', 'SKIPPED')),
     attempt INT DEFAULT 1,
     start_ts TIMESTAMP,

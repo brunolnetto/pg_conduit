@@ -26,16 +26,14 @@ section "Caminho feliz"
 expect_ok "deploy + run de DAG válido" "$(deploy_sql "$(spec t_ok '[{"task_name":"t_ok_a","call_fn":"pgflow_test.ok"},{"task_name":"t_ok_b","call_fn":"pgflow_test.ok","dependencies":["t_ok_a"]}]')")"
 expect_ok "run com sucesso retorna exit 0" "CALL dag_engine.proc_run_dag('t_ok', '2024-01-01', false)"
 
-section "P0.1 task_name de outro DAG"
+section "P0.1 task_name com escopo de DAG (#28)"
 expect_ok "deploy do DAG dono" "$(deploy_sql "$(spec t_dono '[{"task_name":"t_compartilhada","call_fn":"pgflow_test.ok"}]')")"
-expect_error "deploy que reutiliza task de outro DAG é recusado" 'já pertence a outro DAG: t_compartilhada \(DAG "t_dono"\)' \
-    "$(deploy_sql "$(spec t_intruso '[{"task_name":"t_compartilhada","call_fn":"pgflow_test.ok"}]')")"
-expect_value "task continua pertencendo ao DAG original" "t_dono" \
-    "SELECT dag_name FROM dag_engine.tasks WHERE task_name = 't_compartilhada'"
-# O dono passa a ter uma task chamada como a sub-task que a expansão do intruso geraria
-sql "UPDATE dag_engine.tasks SET task_name = 't_compartilhada_chunk_0' WHERE task_name = 't_compartilhada'" >/dev/null
-expect_error "conflito também é detectado para sub-tasks de chunking" 'já pertence a outro DAG: t_compartilhada_chunk_0 \(DAG "t_dono"\)' \
+expect_ok "outro DAG pode usar o mesmo task_name" \
     "$(deploy_sql "$(spec t_intruso '[{"task_name":"t_compartilhada","call_fn":"pgflow_test.com_filtro","call_args":["$1","$chunk_filter"],"chunk_config":{"column":"x","method":"hash","buckets":2}}]')")"
+expect_value "cada DAG com a sua task (chunks expandidos só no DAG que particiona)" \
+    "t_dono:t_compartilhada,t_intruso:t_compartilhada_chunk_0,t_intruso:t_compartilhada_chunk_1" \
+    "SELECT string_agg(dag_name || ':' || task_name, ',' ORDER BY dag_name, task_name) FROM dag_engine.tasks
+     WHERE dag_name IN ('t_dono', 't_intruso')"
 
 section "P0.2 dependências"
 expect_error "dependência inexistente (typo) é recusada com mensagem clara" 'a task "t_typo_b" depende de "t_typo_x", que não existe no DAG "t_typo"' \

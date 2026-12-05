@@ -552,8 +552,9 @@ BEGIN
     DELETE FROM dag_medallion.dim_dependency_edge         WHERE dag_name = p_dag_name;
     DELETE FROM dag_medallion.task_health_cumulative      WHERE version_id = ANY(v_versions);
     DELETE FROM dag_medallion.task_health_array_mensal    WHERE version_id = ANY(v_versions);
-    DELETE FROM dag_medallion.dim_task                    WHERE task_name = ANY(v_tasks);
-    DELETE FROM dag_engine.alert_log                      WHERE task_name = ANY(v_tasks);
+    -- task_name só é único dentro do DAG (#28): linhas sem DAG são de bancos antigos
+    DELETE FROM dag_medallion.dim_task  WHERE dag_name = p_dag_name OR (dag_name IS NULL AND task_name = ANY(v_tasks));
+    DELETE FROM dag_engine.alert_log    WHERE dag_name = p_dag_name OR (dag_name IS NULL AND task_name = ANY(v_tasks));
 
     -- Estado operacional
     DELETE FROM dag_engine.async_workers     WHERE run_id = ANY(v_runs);

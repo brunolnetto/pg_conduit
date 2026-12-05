@@ -64,25 +64,28 @@ $$;
 -- NOVO: 4.2. VIEW DE ANOMALIAS E CRITICAL PATH (Health & Performance Z-Score)
 -- ==============================================================================
 CREATE OR REPLACE VIEW dag_engine.v_task_health AS
+-- Estatística por (DAG, task): task_name só é único dentro do DAG (#28)
 WITH stats AS (
     SELECT
-        task_name, run_id, duration_ms,
-        ROUND(AVG(duration_ms)    OVER (PARTITION BY task_name), 2) AS media_ms,
-        ROUND(STDDEV(duration_ms) OVER (PARTITION BY task_name), 2) AS stddev_ms
-    FROM dag_engine.task_instances
-    WHERE status = 'SUCCESS'
+        ti.task_name, ti.run_id, ti.duration_ms, dr.dag_name,
+        ROUND(AVG(ti.duration_ms)    OVER (PARTITION BY dr.dag_name, ti.task_name), 2) AS media_ms,
+        ROUND(STDDEV(ti.duration_ms) OVER (PARTITION BY dr.dag_name, ti.task_name), 2) AS stddev_ms
+    FROM dag_engine.task_instances ti
+    JOIN dag_engine.dag_runs dr ON dr.run_id = ti.run_id
+    WHERE ti.status = 'SUCCESS'
 ),
 scored AS (
     SELECT *,
         ROUND((duration_ms - media_ms) / NULLIF(stddev_ms, 0), 2) AS z_score
     FROM stats
 )
-SELECT *,
+SELECT task_name, run_id, duration_ms, media_ms, stddev_ms, z_score,
     CASE
         WHEN z_score > 2.0 THEN '🔴 ANOMALIA ESTATISTICA (Lento)'
         WHEN z_score > 1.0 THEN '🟡 DEGRADACAO LENTA'
         ELSE                    '🟢 OK / DENTRO DO NORMAL'
-    END AS health_flag
+    END AS health_flag,
+    dag_name
 FROM scored;
 
 -- ==============================================================================
@@ -411,7 +414,6 @@ DECLARE
     v_tasks    JSONB;
     v_dag_name TEXT  := COALESCE(p_spec->>'name', 'default');
     v_names    TEXT[];
-    v_all      TEXT[];
     v_task     JSONB;
     v_tname    TEXT;
     v_cfg      JSONB;
@@ -646,7 +648,6 @@ BEGIN
     END LOOP;
 
     -- chunk_config
-    v_all := v_names;
     FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks) WHERE value ? 'chunk_config' LOOP
         v_cfg := v_task->'chunk_config';
         IF jsonb_typeof(v_cfg) <> 'object' THEN
@@ -710,23 +711,11 @@ BEGIN
                 v_task->>'task_name';
         END IF;
 
-        v_all := v_all || ARRAY(SELECT (v_task->>'task_name') || '_chunk_' || i
-                                FROM generate_series(0, v_buckets - 1) i);
     END LOOP;
 
-    -- Data contracts (engine/14): catálogo, escritores e nomes das tasks-portão
+    -- Data contracts (engine/14): catálogo, escritores e nomes das tasks-portão.
+    -- task_name só precisa ser único dentro do DAG (#28): outro DAG pode usar os mesmos nomes.
     PERFORM dag_engine.fn_validate_contracts(p_spec);
-    v_all := v_all || ARRAY(SELECT c->>'name' FROM jsonb_array_elements(COALESCE(p_spec->'contracts', '[]')) c);
-
-    -- Nomes já usados por outro DAG (task_name é único no motor)
-    SELECT string_agg(format('%s (DAG "%s")', t.task_name, t.dag_name), ', ') INTO v_bad
-    FROM dag_engine.tasks t
-    WHERE t.task_name = ANY (v_all)
-      AND t.dag_name IS DISTINCT FROM v_dag_name;
-    IF v_bad IS NOT NULL THEN
-        RAISE EXCEPTION 'DAG Spec Error: task_name já pertence a outro DAG: %.', v_bad
-            USING HINT = 'task_name é único em todo o motor. Renomeie a task (ex.: prefixe com o nome do DAG).';
-    END IF;
 
     -- DAG de DAGs: pgflow.trigger_dag recebe o DAG filho como literal; ele precisa
     -- existir e não pode (direta ou indiretamente) disparar este DAG.

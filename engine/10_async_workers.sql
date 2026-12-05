@@ -267,8 +267,7 @@ BEGIN
            '{}', r.max_retries, r.retry_delay_seconds, r.chunk_config, r.sla_ms_override
     FROM dag_engine.fn_spec_task_rows(p_spec) r
     ORDER BY r.task_order
-    ON CONFLICT (task_name) DO UPDATE SET
-        dag_name            = EXCLUDED.dag_name,
+    ON CONFLICT (dag_name, task_name) DO UPDATE SET
         call_fn             = EXCLUDED.call_fn,
         call_args           = EXCLUDED.call_args,
         medallion_layer     = EXCLUDED.medallion_layer,
@@ -282,7 +281,7 @@ BEGIN
     -- PASSO 2: dependências (o trigger de ciclo protege a integridade)
     UPDATE dag_engine.tasks t SET dependencies = r.dependencies
     FROM dag_engine.fn_spec_task_rows(p_spec) r
-    WHERE t.task_name = r.task_name AND cardinality(r.dependencies) > 0;
+    WHERE t.dag_name = v_dag_name AND t.task_name = r.task_name AND cardinality(r.dependencies) > 0;
 
     RAISE NOTICE '✅ DAG Spec carregada! % tasks interpretadas.', jsonb_array_length(v_tasks);
 

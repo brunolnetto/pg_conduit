@@ -25,10 +25,11 @@ WITH base AS (
                                                                          AS p50_ms,
         ROUND(STDDEV(f.duration_ms), 2)                                  AS stddev_ms,
         ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY f.duration_ms)::NUMERIC, 2)
-                                                                         AS p95_ms
+                                                                         AS p95_ms,
+        f.dag_name                                                       -- task_name é único só no DAG (#28)
     FROM dag_medallion.fato_task_exec f
     JOIN dag_medallion.dim_task dt ON dt.task_sk = f.task_sk
-    GROUP BY f.task_name
+    GROUP BY f.dag_name, f.task_name
 ),
 scored AS (
     SELECT *,
@@ -61,23 +62,25 @@ DROP VIEW IF EXISTS dag_medallion.gold_sla_breach CASCADE;
 CREATE OR REPLACE VIEW dag_medallion.gold_sla_breach AS
 WITH sla_calc AS (
     SELECT
+        dag_name,
         task_name,
         -- Sem arredondar: o alvo arredondado para baixo faria a duração logo abaixo
         -- do p95 contar como breach. O arredondamento é só na saída (sla_target_ms).
         PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)::NUMERIC AS sla_p95_ms
     FROM dag_medallion.fato_task_exec
     WHERE final_status = 'SUCCESS'
-    GROUP BY task_name
+    GROUP BY dag_name, task_name
 ),
 sla_final AS (
     SELECT 
         dt.task_sk,
+        dt.dag_name,
         dt.task_name,
         COALESCE(t.sla_ms_override, sc.sla_p95_ms) AS sla_limit_ms,
         CASE WHEN t.sla_ms_override IS NOT NULL THEN TRUE ELSE FALSE END AS is_manual
     FROM dag_medallion.dim_task dt
-    LEFT JOIN dag_engine.tasks t ON t.task_name = dt.task_name
-    LEFT JOIN sla_calc sc ON sc.task_name = dt.task_name
+    LEFT JOIN dag_engine.tasks t ON t.dag_name IS NOT DISTINCT FROM dt.dag_name AND t.task_name = dt.task_name
+    LEFT JOIN sla_calc sc ON sc.dag_name IS NOT DISTINCT FROM dt.dag_name AND sc.task_name = dt.task_name
 )
 SELECT
     f.run_date,
@@ -92,9 +95,10 @@ SELECT
         WHEN f.duration_ms > sf.sla_limit_ms * 1.5 THEN '🟠 SLA SEVERO (>1.5x)'
         WHEN f.duration_ms > sf.sla_limit_ms       THEN '🟡 SLA BREACH'
         ELSE                                           '🟢 DENTRO DO SLA'
-    END AS sla_status
+    END AS sla_status,
+    f.dag_name
 FROM dag_medallion.fato_task_exec f
-JOIN sla_final sf ON sf.task_name = f.task_name
+JOIN sla_final sf ON sf.dag_name IS NOT DISTINCT FROM f.dag_name AND sf.task_name = f.task_name
 WHERE f.final_status = 'SUCCESS'
 ORDER BY f.run_date DESC, breach_pct DESC;
 
@@ -106,7 +110,7 @@ SELECT
     ec.error_class_name,
     ec.description,
     COUNT(*)                                                   AS total_failures,
-    COUNT(DISTINCT f.task_name)                                AS tasks_afetadas,
+    COUNT(DISTINCT (f.dag_name, f.task_name))                  AS tasks_afetadas,
     COUNT(DISTINCT f.run_date)                                 AS runs_afetadas,
     MAX(f.run_date)                                            AS ultima_ocorrencia,
     STRING_AGG(DISTINCT f.task_name, ', ' ORDER BY f.task_name) AS tasks_lista,
@@ -166,15 +170,18 @@ ORDER BY dag_name, topological_layer, avg_duration_ms DESC;
 CREATE OR REPLACE VIEW dag_medallion.gold_blast_radius AS
 WITH RECURSIVE downstream AS (
     SELECT
+        t_root.dag_name,
         t_root.task_name  AS source_task,
         t_child.task_name AS affected_task,
         1                 AS hops
     FROM dag_engine.tasks t_root
-    JOIN dag_engine.tasks t_child ON t_root.task_name = ANY(t_child.dependencies)
+    JOIN dag_engine.tasks t_child ON t_child.dag_name IS NOT DISTINCT FROM t_root.dag_name
+                                 AND t_root.task_name = ANY(t_child.dependencies)
     UNION ALL
-    SELECT ds.source_task, t.task_name, ds.hops + 1
+    SELECT ds.dag_name, ds.source_task, t.task_name, ds.hops + 1
     FROM downstream ds
-    JOIN dag_engine.tasks t ON ds.affected_task = ANY(t.dependencies)
+    JOIN dag_engine.tasks t ON t.dag_name IS NOT DISTINCT FROM ds.dag_name
+                           AND ds.affected_task = ANY(t.dependencies)
     WHERE ds.hops < 100
 )
 SELECT
@@ -184,15 +191,16 @@ SELECT
     MAX(hops)                                                   AS max_cascade_depth,
     COALESCE(f.total_failures, 0)                               AS historical_failures,
     ROUND(COALESCE(f.total_failures, 0) * COUNT(DISTINCT affected_task), 2)
-                                                                AS risk_score
+                                                                AS risk_score,
+    downstream.dag_name
 FROM downstream
 LEFT JOIN (
-    SELECT task_name, COUNT(*) AS total_failures
+    SELECT dag_name, task_name, COUNT(*) AS total_failures
     FROM dag_medallion.fato_task_exec
     WHERE final_status = 'FAILED'
-    GROUP BY task_name
-) f ON f.task_name = source_task
-GROUP BY source_task, f.total_failures
+    GROUP BY dag_name, task_name
+) f ON f.dag_name IS NOT DISTINCT FROM downstream.dag_name AND f.task_name = source_task
+GROUP BY downstream.dag_name, source_task, f.total_failures
 ORDER BY risk_score DESC;
 
 -- ============================================================
@@ -206,12 +214,13 @@ SELECT
     f.duration_ms AS actual_duration,
     -- Média móvel dos últimos 7 dias para visualizar a linha de tendência suave
     ROUND(AVG(f.duration_ms) OVER(
-        PARTITION BY f.task_name 
+        PARTITION BY f.dag_name, f.task_name
         ORDER BY f.run_date::TIMESTAMP
         RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW
     ), 2) AS moving_avg_7d,
     -- Variação percentual versus a execução de ontem (Rápida detecção de saltos em tempo real)
-    ROUND((f.duration_ms / NULLIF(LAG(f.duration_ms) OVER(PARTITION BY f.task_name ORDER BY f.run_date), 0) - 1) * 100, 2) AS day_over_day_pct
+    ROUND((f.duration_ms / NULLIF(LAG(f.duration_ms) OVER(PARTITION BY f.dag_name, f.task_name ORDER BY f.run_date), 0) - 1) * 100, 2) AS day_over_day_pct,
+    f.dag_name
 FROM dag_medallion.fato_task_exec f
 JOIN dag_medallion.dim_task dt ON dt.task_sk = f.task_sk
 WHERE f.final_status = 'SUCCESS';
@@ -227,6 +236,7 @@ WITH per_version AS (
     SELECT
         dv.version_tag,
         dv.version_id,
+        dv.dag_name,
         f.task_name,
         COUNT(*)                          AS run_count,
         ROUND(AVG(f.duration_ms),    2)   AS avg_ms,
@@ -236,13 +246,13 @@ WITH per_version AS (
     JOIN dag_engine.dag_versions dv ON dv.version_id = dr.version_id
     WHERE f.final_status  = 'SUCCESS'
       AND dr.version_id  IS NOT NULL
-    GROUP BY dv.version_tag, dv.version_id, f.task_name
+    GROUP BY dv.version_tag, dv.version_id, dv.dag_name, f.task_name
 ),
 versioned AS (
     SELECT *,
-        LAG(version_tag) OVER (PARTITION BY task_name ORDER BY version_id) AS prev_version_tag,
-        LAG(avg_ms)      OVER (PARTITION BY task_name ORDER BY version_id) AS prev_avg_ms,
-        LAG(stddev_ms)   OVER (PARTITION BY task_name ORDER BY version_id) AS prev_stddev_ms
+        LAG(version_tag) OVER (PARTITION BY dag_name, task_name ORDER BY version_id) AS prev_version_tag,
+        LAG(avg_ms)      OVER (PARTITION BY dag_name, task_name ORDER BY version_id) AS prev_avg_ms,
+        LAG(stddev_ms)   OVER (PARTITION BY dag_name, task_name ORDER BY version_id) AS prev_stddev_ms
     FROM per_version
 )
 SELECT
@@ -262,7 +272,8 @@ SELECT
         WHEN (avg_ms - prev_avg_ms) / NULLIF(prev_stddev_ms, 0) < -2.0    THEN '🚀 MELHORIA SIGNIFICATIVA'
         WHEN (avg_ms - prev_avg_ms) / NULLIF(prev_stddev_ms, 0) < -1.0    THEN '🟢 MELHORIA'
         ELSE                                                                     '⬜ ESTÁVEL'
-    END                                                                     AS regression_label
+    END                                                                     AS regression_label,
+    dag_name
 FROM versioned
 WHERE prev_version_tag IS NOT NULL
 ORDER BY ABS(COALESCE((avg_ms - prev_avg_ms) / NULLIF(prev_stddev_ms, 0), 0)) DESC;
@@ -409,11 +420,12 @@ pairs AS (
 ),
 task_vs_total AS (
     SELECT
+        rm.dag_name,
         rm.task_name,
         ROUND(CORR(rm.duration_ms, pt.total_ms)::NUMERIC, 4)               AS r_vs_pipeline_total
     FROM run_matrix rm
     JOIN pipeline_total pt ON pt.run_id = rm.run_id
-    GROUP BY rm.task_name
+    GROUP BY rm.dag_name, rm.task_name
     HAVING COUNT(*) >= 5
 )
 SELECT
@@ -431,8 +443,8 @@ SELECT
         ELSE                         '⬜ SEM CORRELAÇÃO'
     END                                                                     AS correlation_label
 FROM pairs p
-LEFT JOIN task_vs_total tvt_a ON tvt_a.task_name = p.task_a
-LEFT JOIN task_vs_total tvt_b ON tvt_b.task_name = p.task_b
+LEFT JOIN task_vs_total tvt_a ON tvt_a.dag_name IS NOT DISTINCT FROM p.dag_name AND tvt_a.task_name = p.task_a
+LEFT JOIN task_vs_total tvt_b ON tvt_b.dag_name IS NOT DISTINCT FROM p.dag_name AND tvt_b.task_name = p.task_b
 ORDER BY ABS(p.pearson_r) DESC NULLS LAST;
 
 -- ============================================================
@@ -444,19 +456,19 @@ DROP MATERIALIZED VIEW IF EXISTS dag_medallion.mgold_pipeline_health CASCADE;
 CREATE MATERIALIZED VIEW dag_medallion.mgold_pipeline_health AS
     SELECT * FROM dag_medallion.gold_pipeline_health
 WITH DATA;
-CREATE UNIQUE INDEX ON dag_medallion.mgold_pipeline_health (task_name);
+CREATE UNIQUE INDEX ON dag_medallion.mgold_pipeline_health (dag_name, task_name);
 
 DROP MATERIALIZED VIEW IF EXISTS dag_medallion.mgold_sla_breach CASCADE;
 CREATE MATERIALIZED VIEW dag_medallion.mgold_sla_breach AS
     SELECT * FROM dag_medallion.gold_sla_breach
 WITH DATA;
-CREATE UNIQUE INDEX ON dag_medallion.mgold_sla_breach (run_date, task_name);
+CREATE UNIQUE INDEX ON dag_medallion.mgold_sla_breach (run_date, dag_name, task_name);
 
 DROP MATERIALIZED VIEW IF EXISTS dag_medallion.mgold_version_regression CASCADE;
 CREATE MATERIALIZED VIEW dag_medallion.mgold_version_regression AS
     SELECT * FROM dag_medallion.gold_version_regression
 WITH DATA;
-CREATE UNIQUE INDEX ON dag_medallion.mgold_version_regression (task_name, curr_version);
+CREATE UNIQUE INDEX ON dag_medallion.mgold_version_regression (dag_name, task_name, curr_version);
 
 DROP MATERIALIZED VIEW IF EXISTS dag_medallion.mgold_cross_run_correlation CASCADE;
 CREATE MATERIALIZED VIEW dag_medallion.mgold_cross_run_correlation AS
