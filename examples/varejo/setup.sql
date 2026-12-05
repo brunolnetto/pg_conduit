@@ -50,12 +50,12 @@ INSERT INTO varejo.origem_produto (produto_id, nome_produto, categoria, preco_su
 
 -- Vendas determinísticas do João para demonstrar o Point-In-Time:
 INSERT INTO varejo.origem_venda (data_venda, produto_id, cliente_id, quantidade, valor_total) VALUES
-('2024-05-04', 'PROD001', 101, 1, 3500.00),
-('2024-05-05', 'PROD001', 101, 2, 7000.00),
-('2024-06-15', 'PROD003', 101, 1,  350.00),
-('2024-06-28', 'PROD002', 101, 1,  250.00),
-('2024-07-01', 'PROD002', 101, 1,  250.00),
-('2024-07-03', 'PROD001', 101, 1, 3500.00);
+('2024-05-29', 'PROD001', 101, 1, 3500.00),
+('2024-05-30', 'PROD001', 101, 2, 7000.00),
+('2024-05-31', 'PROD003', 101, 1,  350.00),
+('2024-06-01', 'PROD002', 101, 1,  250.00),
+('2024-06-03', 'PROD002', 101, 1,  250.00),
+('2024-06-04', 'PROD001', 101, 1, 3500.00);
 
 -- ==============================================================================
 -- 3. SÍNTESE DE CLIENTES (2.000 clientes simulando volume suficiente para análises)
@@ -75,16 +75,16 @@ SELECT
 FROM generate_series(200, 2000) AS gs;
 
 -- ==============================================================================
--- 4. SÍNTESE DE VENDAS (30.000 transações mapeando o período de 2 meses)
+-- 4. SÍNTESE DE VENDAS (3.500 transações numa semana que vira o mês)
 -- ==============================================================================
--- Vendas espalhadas num intervalo de 60 dias para clientes sintéticos (>= 200)
+-- Vendas espalhadas de 2024-05-29 a 2024-06-04 (7 dias) para clientes sintéticos (>= 200)
 INSERT INTO varejo.origem_venda (data_venda, produto_id, cliente_id, quantidade, valor_total)
 SELECT
-    (DATE '2024-05-04' + FLOOR(random() * 62)::INT),
+    (DATE '2024-05-29' + FLOOR(random() * 7)::INT),
     'PROD00' || (floor(random() * 3 + 1))::TEXT,
     (random() * 1800 + 200)::INT,
     (floor(random() * 5 + 1))::INT,
     0
-FROM generate_series(1, 30000) AS id;
+FROM generate_series(1, 3500) AS id;
 
 UPDATE varejo.origem_venda SET valor_total = quantidade * 100 WHERE valor_total = 0;
