@@ -127,7 +127,7 @@ expect_value "sc_b intacto: tasks, dim_task, telemetria, alertas" "2|2|10|1" \
     "SELECT (SELECT count(*) FROM dag_engine.tasks WHERE dag_name = 'sc_b') || '|'
          || (SELECT count(*) FROM dag_medallion.dim_task WHERE dag_name = 'sc_b') || '|'
          || (SELECT count(*) FROM dag_medallion.fato_task_exec WHERE dag_name = 'sc_b') || '|'
-         || (SELECT count(*) FROM dag_engine.alert_log WHERE dag_name = 'sc_b' AND alert_type = 'SLA_BREACH')"
+         || (SELECT count(*) FROM dag_engine.alert_log WHERE dag_name = 'sc_b' AND task_name = 'carregar' AND alert_type = 'SLA_BREACH')"
 expect_value "sc_a sem resto" "0|0|0" \
     "SELECT (SELECT count(*) FROM dag_medallion.dim_task WHERE dag_name = 'sc_a') || '|'
          || (SELECT count(*) FROM dag_medallion.fato_task_exec WHERE dag_name = 'sc_a') || '|'
