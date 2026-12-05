@@ -523,6 +523,90 @@ BEGIN
 END;
 $$;
 
+-- ------------------------------------------------------------------------------
+-- Semver pela compatibilidade do contrato (#37)
+-- ------------------------------------------------------------------------------
+-- fn_contract_rules: um contrato normalizado como garantias atômicas (path, kind, val).
+-- kind diz como comparar duas versões da mesma garantia:
+--   flag      presente = garantia (not_null, unique, strict_columns, coluna declarada)
+--   min/max   número: subir o mínimo / baixar o máximo aperta
+--   set       conjunto: menor aperta (accepted_values; colunas de unique composto)
+--   severity  error é mais restrito que warn
+--   exact     só igual ou diferente (type, references, matches, sql, role, janela)
+--   scope     partition: presente restringe as checagens à data (afrouxa)
+--   meta      name, tasks: não mudam a garantia
+CREATE OR REPLACE FUNCTION dag_engine.fn_contract_rules(p_c JSONB)
+RETURNS TABLE (path TEXT, kind TEXT, val JSONB) LANGUAGE sql IMMUTABLE STRICT AS $$   -- STRICT: não é inlined (cobertura)
+    SELECT 'severity', 'severity', p_c->'severity' WHERE p_c ? 'severity'
+    UNION ALL SELECT 'role', 'exact', p_c->'role' WHERE p_c ? 'role'
+    UNION ALL SELECT 'partition', 'scope', p_c->'partition' WHERE p_c ? 'partition'
+    UNION ALL SELECT k, 'meta', p_c->k FROM unnest(ARRAY['name', 'tasks']) k WHERE p_c ? k
+    UNION ALL SELECT 'strict_columns', 'flag', 'true' WHERE (p_c->>'strict_columns')::BOOLEAN
+    UNION ALL SELECT 'unique', 'set', p_c->'unique' WHERE p_c ? 'unique'
+    UNION ALL SELECT 'rows.' || e.key, e.key, e.value FROM jsonb_each(COALESCE(p_c->'rows', '{}')) e
+    UNION ALL SELECT 'volume.' || e.key,
+                     CASE e.key WHEN 'min_pct' THEN 'min' WHEN 'window_days' THEN 'exact' ELSE 'max' END, e.value
+              FROM jsonb_each(COALESCE(p_c->'volume', '{}')) e
+    UNION ALL SELECT 'freshness.max_age_days', 'max', p_c->'freshness'->'max_age_days' WHERE p_c ? 'freshness'
+    UNION ALL SELECT 'columns.' || c.key, 'flag', 'true' FROM jsonb_each(COALESCE(p_c->'columns', '{}')) c
+    UNION ALL SELECT 'columns.' || c.key || '.' || r.key,
+                     CASE WHEN r.key IN ('not_null', 'unique') THEN 'flag'
+                          WHEN r.key IN ('min', 'max') THEN r.key
+                          WHEN r.key = 'accepted_values' THEN 'set'
+                          ELSE 'exact' END,
+                     r.value
+              FROM jsonb_each(COALESCE(p_c->'columns', '{}')) c, jsonb_each(c.value) r
+              WHERE NOT (r.key IN ('not_null', 'unique') AND r.value = 'false')
+    UNION ALL SELECT 'expressions.' || (e->>'name'), 'exact', e->'sql'
+              FROM jsonb_array_elements(COALESCE(p_c->'expressions', '[]')) e
+    UNION ALL SELECT 'expressions.' || (e->>'name') || '.severity', 'severity',
+                     COALESCE(e->'severity', p_c->'severity')
+              FROM jsonb_array_elements(COALESCE(p_c->'expressions', '[]')) e;
+$$;
+
+-- fn_contract_changes: o que muda entre duas versões de um contrato (normalizadas;
+-- NULL = não existe) e o bump de cada mudança, pela compatibilidade com quem lê a tabela:
+--   afrouxar (garantia removida ou mais fraca)  MAJOR: quem confiava nela quebra
+--   apertar (garantia nova ou mais forte)       MINOR: runs que passavam podem falhar
+--   mudar sem comparação possível               MAJOR (outra regex, tipo, SQL, janela...)
+--   name, tasks                                 PATCH
+CREATE OR REPLACE FUNCTION dag_engine.fn_contract_changes(p_old JSONB, p_new JSONB)
+RETURNS TABLE (bump TEXT, change TEXT, detail TEXT) LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_rec  RECORD;
+    v_dir  TEXT;
+BEGIN
+    IF p_old IS NULL AND p_new IS NULL THEN
+        RETURN;
+    ELSIF p_old IS NULL THEN
+        RETURN QUERY SELECT 'MINOR'::TEXT, 'aperta'::TEXT, 'contrato adicionado'::TEXT; RETURN;
+    ELSIF p_new IS NULL THEN
+        RETURN QUERY SELECT 'MAJOR'::TEXT, 'afrouxa'::TEXT, 'contrato removido'::TEXT; RETURN;
+    END IF;
+    FOR v_rec IN
+        SELECT COALESCE(o.path, n.path) AS path, COALESCE(o.kind, n.kind) AS kind, o.val AS old, n.val AS new
+        FROM dag_engine.fn_contract_rules(p_old) o
+        FULL JOIN dag_engine.fn_contract_rules(p_new) n ON n.path = o.path
+        WHERE o.val IS DISTINCT FROM n.val
+        ORDER BY 1
+    LOOP
+        v_dir := CASE
+            WHEN v_rec.kind = 'meta' THEN 'meta'
+            WHEN v_rec.old IS NULL THEN CASE WHEN v_rec.kind = 'scope' THEN 'afrouxa' ELSE 'aperta' END
+            WHEN v_rec.new IS NULL THEN CASE WHEN v_rec.kind = 'scope' THEN 'aperta' ELSE 'afrouxa' END
+            WHEN v_rec.kind = 'severity' THEN CASE WHEN v_rec.new = '"error"' THEN 'aperta' ELSE 'afrouxa' END
+            WHEN v_rec.kind IN ('min', 'max') AND jsonb_typeof(v_rec.old) = 'number' AND jsonb_typeof(v_rec.new) = 'number' THEN
+                CASE WHEN ((v_rec.new)::NUMERIC > (v_rec.old)::NUMERIC) = (v_rec.kind = 'min') THEN 'aperta' ELSE 'afrouxa' END
+            WHEN v_rec.kind = 'set' AND jsonb_typeof(v_rec.old) = 'array' AND jsonb_typeof(v_rec.new) = 'array' THEN
+                CASE WHEN v_rec.old @> v_rec.new THEN 'aperta' WHEN v_rec.new @> v_rec.old THEN 'afrouxa' ELSE 'muda' END
+            ELSE 'muda' END;
+        RETURN QUERY SELECT CASE v_dir WHEN 'meta' THEN 'PATCH' WHEN 'aperta' THEN 'MINOR' ELSE 'MAJOR' END,
+                            CASE v_dir WHEN 'meta' THEN 'muda' ELSE v_dir END,
+                            format('%s: %s → %s', v_rec.path, COALESCE(v_rec.old::TEXT, '—'), COALESCE(v_rec.new::TEXT, '—'));
+    END LOOP;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION dag_engine.fn_contract_status(p_severity TEXT, p_failing BIGINT)
 RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$
     SELECT CASE WHEN COALESCE(p_failing, 0) = 0 THEN 'PASS'
