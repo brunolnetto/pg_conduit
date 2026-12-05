@@ -12,7 +12,7 @@
 -- PARTE B. TRANSAÇÕES E RESOLUÇÃO POINT-IN-TIME
 -- ------------------------------------------------------------------------------
 -- B.1 A Fato e a Mágica do Point-In-Time (SCD2)
--- Observe como as vendas do dia 04 e 05 se ligam a SKs diferentes, 
+-- Observe como as vendas dos dias 29 e 30/05 se ligam a SKs diferentes, 
 -- preservando o "estado_venda" correto da época, não o atual!
 SELECT 
     f.venda_id, 
@@ -22,7 +22,7 @@ SELECT
 FROM varejo.fato_vendas f
 JOIN varejo.dim_cliente_type2 c 
     ON c.cliente_sk = f.cliente_sk
-WHERE f.data_venda IN ('2024-05-04', '2024-05-05')
+WHERE f.data_venda IN ('2024-05-29', '2024-05-30')
   AND c.cliente_id = :p_cliente_id
 ORDER BY f.venda_id;
 

@@ -110,7 +110,8 @@ Uma task do orquestrador dispara outro DAG na mesma data:
 - **`varejo_diario` (orquestrador):** `disparar_dimensoes → disparar_vendas`, em paralelo
   com `disparar_engajamento`, e `reconciliar_clientes_ativos`, que exige que a fato de
   vendas e a fato de atividade enxerguem os mesmos clientes no dia.
-- **Execução:** 2024-05-04, mudança no OLTP (SCD), 2024-05-05 e backfill até 2024-07-04.
+- **Execução:** 2024-05-29, mudança no OLTP (SCD), 2024-05-30 e backfill até 2024-06-04 — uma semana,
+  virando o mês (o array mensal recomeça em junho).
 - `tour/` mostra recursos do motor sobre esses DAGs pela API pública: diagnóstico,
   redeploy com versionamento, alertas, chunking e camada semântica.
 
