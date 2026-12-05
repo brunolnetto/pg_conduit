@@ -11,6 +11,7 @@
 --              pgflow.lineage_check()
 --   Diagnóstico: pgflow.health, pgflow.run_profile, pgflow.version_performance,
 --              pgflow.diff_versions(dag), pgflow.report (por DAG, com os DAGs disparados)
+--   Data contracts (engine/14): pgflow.contracts, pgflow.contract_results, pgflow.check_contract()
 --
 -- dag_engine, dag_medallion e dag_semantic são internos: podem mudar entre versões.
 -- As rotinas dag_engine.proc_* continuam disponíveis por compatibilidade.
@@ -520,7 +521,8 @@ ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN
 COMMENT ON SCHEMA pgflow IS
     'API pública do pgflow (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
     'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check(). '
-    'Diagnóstico por DAG: health(), run_profile(), version_performance(), diff_versions(dag), report().';
+    'Diagnóstico por DAG: health(), run_profile(), version_performance(), diff_versions(dag), report(). '
+    'Data contracts: contracts, contract_results, check_contract().';
 COMMENT ON SCHEMA dag_engine IS
     'Interno do pgflow: metadados, execução e versionamento. Use o schema pgflow; '
     'as rotinas proc_* daqui são mantidas por compatibilidade.';
@@ -530,7 +532,7 @@ COMMENT ON SCHEMA dag_semantic IS
     'Interno do pgflow: relatórios operacionais e gerenciais sobre a telemetria (somente leitura).';
 
 COMMENT ON PROCEDURE pgflow.deploy(JSONB, TEXT) IS
-    'Valida e publica um manifest {name, description?, schedule?, allow_disconnected?, lineage_check?, tasks[]}. '
+    'Valida e publica um manifest {name, description?, schedule?, allow_disconnected?, lineage_check?, contracts?, tasks[]}. '
     'Cria uma nova versão (semver automático) só quando o spec muda; registra o job pg_cron se houver schedule.';
 COMMENT ON PROCEDURE pgflow.run(TEXT, DATE, BOOLEAN, BOOLEAN) IS
     'Executa o DAG para run_date (padrão: ontem). Falha com ERROR se o DAG não existe, se a run '

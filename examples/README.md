@@ -45,6 +45,9 @@ examples/<domínio>/
   `scripts/setup_database.sql` antes de `pgflow_engine.sql`); DAGs depois dele, com os
   filhos antes do orquestrador, porque o deploy recusa `"trigger"` para DAG inexistente.
 - **`executar.sql` é um arquivo só:** cada passo depende do anterior.
+- **Data contracts:** `varejo.fato_vendas`, `saude.alocacao_bridge` e `social.grafo_arestas`
+  têm contrato no manifest (`dags/`); cada run os confere numa task-portão antes das
+  tasks que leem a tabela, e `analise/verificacoes.sql` exige que todos passem.
 - **Cada procedure segue o contrato de task** do README principal
   ([Writing a task](../README.md#writing-a-task)): a data da run como único parâmetro,
   idempotente para a data, sem `COMMIT`, e com o volume escrito reportado por

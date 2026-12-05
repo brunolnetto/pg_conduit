@@ -44,6 +44,17 @@ CALL pgflow.deploy('{
      "dependencies": ["acumular_vendas_mes"]},
     {"task_name": "envio_relatorio", "call_fn": "dag_engine.proc_noop",
      "dependencies": ["ingestao_gold_diaria"]}
+    ],
+    "contracts": [
+    {"table": "varejo.fato_vendas", "partition": "data_venda",
+     "columns": {
+       "venda_id":    {"type": "integer", "not_null": true, "unique": true},
+       "cliente_sk":  {"not_null": true,
+                       "references": {"table": "varejo.dim_cliente_type2", "column": "cliente_sk"}},
+       "produto_id":  {"not_null": true},
+       "quantidade":  {"min": 1},
+       "valor_total": {"type": "numeric", "min": 0}},
+     "rows": {"min": 1}}
     ]
 }', 'Chunking hash 4x em acumular_atividade por cliente_id');
 

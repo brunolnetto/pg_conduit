@@ -68,7 +68,8 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 10_async_workers.sql    # Worker wrapper, spec → task rows (chunking), proc_load_dag_spec
 │   ├── 11_scheduler_runner.sql # pg_cron registration, dblink dispatch, proc_run_dag, clear run
 │   ├── 12_proactive_observability.sql  # Queue depth, throughput, alerts
-│   └── 13_public_api.sql       # pgflow schema: the public, documented API
+│   ├── 13_public_api.sql       # pgflow schema: the public, documented API
+│   └── 14_data_contracts.sql   # Data contracts: deploy checks, gate tasks, results
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
 │   ├── <domain>/
 │   │   ├── setup.sql           # Raw data: the source system's schema + seed (the only input)
@@ -260,6 +261,9 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `pgflow.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score and label |
 | `pgflow.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
 | `pgflow.diff_versions(dag_name)` | the diff between the two latest versions |
+| `pgflow.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
+| `pgflow.contract_results` | every contract check of every run: status, failing rows, detail |
+| `pgflow.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
 | `pgflow.lineage_check(dag_name)` | `dependencies` that disagree with the tables the routines read and write ([details](#dependencies-and-table-lineage)) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
@@ -293,6 +297,7 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 |---|---|
 | `name` *(required)*, `description`, `schedule` | `schedule`: 5-field cron, `@daily`-style macro or `N seconds` |
 | `allow_disconnected` | `true` accepts independent chains in one DAG (default: a single connected graph) |
+| `contracts` | data contracts on the tables the DAG writes, checked at deploy and on every run, see [Data contracts](#data-contracts) |
 | `lineage_check` | `"warn"` (default), `"strict"` or `"off"`: how the deploy treats `dependencies` that disagree with the tables the routines read and write, see [Dependencies and table lineage](#dependencies-and-table-lineage) |
 | `tasks[].task_name`, `tasks[].call_fn` *(required; `call_fn` unless `trigger`)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique across the engine: prefix it with the DAG name |
 | `tasks[].trigger` | name of a DAG to run for the same date (DAG of DAGs), instead of `call_fn`/`call_args`. Shorthand for `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1"]`; cannot be combined with `call_fn`, `call_args` or `chunk_config` |
@@ -319,6 +324,9 @@ anything, and reject with a message naming the task and the fix:
 - invalid `chunk_config`, or a chunked task whose routine does not receive the chunk (no
   direct call to `pgflow.in_chunk` / `pgflow.chunk_window` in its body, and no token in `call_args`);
 - an invalid `schedule` (checked even without pg_cron);
+- `contracts` that disagree with the catalog (missing table or column, a `type` that is not
+  the column's, `min`/`max` that do not cast, invalid regex, `expressions` that do not
+  compile) or whose table no task of the DAG writes ([Data contracts](#data-contracts));
 - with `"lineage_check": "strict"`, a task that reads a table another task writes without
   depending on it ([Dependencies and table lineage](#dependencies-and-table-lineage)).
 
@@ -360,6 +368,64 @@ The parser is regex based. It does not see table names built in dynamic SQL
 `search_path`, follows nothing through other routines a task calls, and gives no
 lineage for overloaded routines or the engine's own (`pgflow.*`, `dag_engine.*`). Child
 DAGs deployed after their orchestrator are checked on the orchestrator's next deploy.
+
+### Data contracts
+
+A contract declares what a table written by the DAG must look like after each run. The
+deploy checks it against the catalog; every run checks it against the data, before the
+tasks that read the table.
+
+```sql
+CALL pgflow.deploy('{
+  "name": "daily_sales",
+  "tasks": [
+    {"task_name": "sales_load", "call_fn": "sales.load"},
+    {"task_name": "sales_by_customer", "call_fn": "sales.aggregate", "dependencies": ["sales_load"]}
+  ],
+  "contracts": [
+    {"table": "sales.fact", "partition": "sale_date",
+     "columns": {
+       "sale_id":     {"type": "integer", "not_null": true, "unique": true},
+       "customer_id": {"references": {"table": "sales.customer", "column": "customer_id"}},
+       "amount":      {"type": "numeric", "min": 0},
+       "status":      {"accepted_values": ["paid", "refunded"]}},
+     "unique": ["sale_date", "sale_id"],
+     "rows": {"min": 1},
+     "expressions": [{"name": "positive_qty", "sql": "quantity > 0", "severity": "warn"}]}
+  ]
+}');
+```
+
+| Key | Fails when |
+|---|---|
+| `columns.<c>.type` | the column has another type. Without a modifier only the base type is compared (`numeric` accepts `numeric(10,2)`); with one, the full type (`varchar(20)`) |
+| `columns.<c>.not_null`, `unique` | there are nulls / repeated values |
+| `columns.<c>.accepted_values`, `min`, `max`, `matches` | values outside the list, the range or the regex |
+| `columns.<c>.references` (`table`, `column`) | values without a match in the other table |
+| `unique` (list of columns) | the composite key repeats |
+| `rows` (`min`, `max`) | the row count is outside the range |
+| `expressions` (`name`, `sql`, `severity`?) | rows where the expression is not true |
+| `strict_columns` | the table has columns the contract does not declare |
+| `partition` | *(scope)* a `DATE`/`TIMESTAMP` column: content checks look only at the run date's rows. Without it, the whole table |
+| `severity` | `"error"` (default) fails the run; `"warn"` records and goes on |
+| `tasks`, `name` | the tasks that write the table (default: from [table lineage](#dependencies-and-table-lineage); declare them for dynamic SQL) and the gate task's name (default `<dag>__contract_<table>`) |
+
+How it runs:
+
+- Each contract becomes a **gate task** in the run's topology: it depends on the tasks
+  that write the table (all chunks of a chunked one), and the tasks that depended
+  directly on a writer now also depend on it. Unless that would close a cycle: a task that
+  is an ancestor of a writer does not wait for the gate. A violation with
+  severity `error` fails the gate, and the readers end `UPSTREAM_FAILED`, as in
+  `dbt build`. The rows the writer wrote stay committed, for investigation; `clear_run`
+  and a new run redo them.
+- The gate checks the contract of the run's own version, and appears in
+  `pgflow.run_profile`, `pgflow.report`, telemetry and Mermaid like any task.
+- Every check of every attempt lands in `pgflow.contract_results` (`PASS`, `WARN`, `FAIL`,
+  failing rows), including the attempts that failed. `pgflow.contracts` lists the active
+  contracts; `SELECT * FROM pgflow.check_contract('daily_sales', 'sales.fact', '2024-05-04')`
+  evaluates one now, without recording.
+- Adding, removing or changing a contract is a MINOR version.
 
 ### Failures are errors
 
@@ -554,6 +620,8 @@ END $$;                                                -- 3. no COMMIT / ROLLBAC
 7. **Shared tables.** Two tasks that write the same table must write disjoint slices
    (e.g. one `tipo_relacao` each, as in `examples/social`), or depend on each other.
    Otherwise their delete-then-insert steps race.
+
+To have the engine check what a task writes, declare a [data contract](#data-contracts) for the table.
 
 **What the deploy checks** ([Validation happens at deploy time](#validation-happens-at-deploy-time)):
 the routine exists and accepts the arguments, the argument types match, a chunked routine

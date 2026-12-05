@@ -34,6 +34,13 @@ SELECT * FROM pgflow.version_performance(:'dag');
 \echo '== O que mudou na última versão (pgflow.diff_versions)'
 SELECT * FROM pgflow.diff_versions(:'dag');
 
+\echo '== Data contracts da última run (pgflow.contract_results)'
+SELECT c.dag_name, c.table_name, c.check_name, c.column_name, c.status, c.failing_rows, c.detail
+FROM pgflow.contract_results c
+JOIN pgflow.report(:'dag') f ON f.dag_name = c.dag_name   -- o DAG e os que ele dispara
+WHERE c.run_id = (SELECT max(r.run_id) FROM pgflow.runs r WHERE r.dag_name = c.dag_name)
+ORDER BY c.dag_name, c.table_name, c.status DESC, c.check_name;
+
 \echo '== dependencies × linhagem de tabelas (pgflow.lineage_check)'
 SELECT * FROM pgflow.lineage_check(:'dag');
 

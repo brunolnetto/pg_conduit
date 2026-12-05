@@ -32,5 +32,14 @@ CALL pgflow.deploy('{
     {"task_name": "validar_grafo", "call_fn": "social.proc_validar_grafo",
      "dependencies": ["arestas_segue", "arestas_recomendou", "arestas_leu",
                       "arestas_pertence_genero", "arestas_interesse"]}
+    ],
+    "contracts": [
+    {"table": "social.grafo_arestas",
+     "columns": {
+       "origem_id":    {"not_null": true, "references": {"table": "social.grafo_vertices", "column": "vertice_id"}},
+       "destino_id":   {"not_null": true, "references": {"table": "social.grafo_vertices", "column": "vertice_id"}},
+       "tipo_relacao": {"accepted_values": ["SEGUE", "RECOMENDOU", "LEU", "PERTENCE_AO_GENERO", "INTERESSE_EM"]},
+       "peso":         {"min": 0, "max": 1}},
+     "expressions": [{"name": "sem_laco", "sql": "origem_id <> destino_id"}]}
     ]
 }', 'Spec inicial — grafo de leitores');

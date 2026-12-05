@@ -62,7 +62,7 @@ END $$;
 
 -- Contrato de task (README, "Escrevendo uma task"): toda task que escreve dados
 -- reporta o volume com pgflow.report_rows. Ficam de fora os disparos de DAG filho,
--- o no-op e as tasks que só validam/reconciliam.
+-- o no-op, as tasks-portão de data contracts e as tasks que só validam/reconciliam.
 DO $$
 DECLARE
     v_sem_volume TEXT;
@@ -74,10 +74,29 @@ BEGIN
     WHERE r.dag_name LIKE 'varejo\_%'
       AND ti.status = 'SUCCESS'
       AND ti.rows_processed IS NULL
-      AND ti.call_fn NOT IN ('pgflow.trigger_dag', 'dag_engine.proc_noop')
+      AND ti.call_fn NOT IN ('pgflow.trigger_dag', 'dag_engine.proc_noop', 'dag_engine.proc_contract_gate')
       AND ti.call_fn !~ '\.proc_(validar|reconciliar)_';
     IF v_sem_volume IS NOT NULL THEN
         RAISE EXCEPTION 'Tasks sem volume reportado (pgflow.report_rows): %', v_sem_volume;
     END IF;
     RAISE NOTICE 'Varejo: todas as tasks de escrita reportam volume ✅';
+END $$;
+
+-- Data contracts: toda task-portão dos DAGs do domínio rodou e passou em todas as checagens
+DO $$
+DECLARE
+    v_falhas TEXT;
+    v_n      INT;
+BEGIN
+    SELECT count(*), string_agg(DISTINCT dag_name || ': ' || table_name || ' ' || check_name || ' ' || status, '; ')
+             FILTER (WHERE status <> 'PASS')
+    INTO v_n, v_falhas
+    FROM pgflow.contract_results WHERE dag_name LIKE 'varejo\_%';
+    IF v_n = 0 THEN
+        RAISE EXCEPTION 'Nenhum resultado de data contract nos DAGs de varejo';
+    END IF;
+    IF v_falhas IS NOT NULL THEN
+        RAISE EXCEPTION 'Data contracts com violação: %', v_falhas;
+    END IF;
+    RAISE NOTICE 'Varejo: % checagens de data contracts, todas PASS ✅', v_n;
 END $$;
