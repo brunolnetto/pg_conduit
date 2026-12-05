@@ -178,6 +178,20 @@ BEGIN
             p_new_spec->>'allow_disconnected'));
     END IF;
 
+    -- Data contracts: um contrato adicionado, removido ou alterado é MINOR (uma linha por tabela)
+    FOR v_rec IN
+        WITH a AS (SELECT c->>'table' AS tbl, c FROM jsonb_array_elements(COALESCE(v_active_spec->'contracts', '[]')) c),
+             b AS (SELECT c->>'table' AS tbl, c FROM jsonb_array_elements(COALESCE(p_new_spec->'contracts', '[]')) c)
+        SELECT COALESCE(a.tbl, b.tbl) AS tbl,
+               CASE WHEN a.tbl IS NULL THEN 'adicionado' WHEN b.tbl IS NULL THEN 'removido' ELSE 'alterado' END AS what
+        FROM a FULL JOIN b ON a.tbl = b.tbl
+        WHERE a.c IS DISTINCT FROM b.c
+        ORDER BY 1
+    LOOP
+        v_bump       := dag_engine.fn_higher_bump(v_bump, 'MINOR');
+        v_diff_lines := array_append(v_diff_lines, format('  [MINOR] contrato de %s: %s', v_rec.tbl, v_rec.what));
+    END LOOP;
+
     IF (v_active_spec->>'lineage_check') IS DISTINCT FROM (p_new_spec->>'lineage_check') THEN
         v_bump       := dag_engine.fn_higher_bump(v_bump, 'PATCH');
         v_diff_lines := array_append(v_diff_lines, format(

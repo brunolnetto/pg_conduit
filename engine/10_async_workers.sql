@@ -65,9 +65,12 @@ DECLARE
     v_rows        BIGINT;
     v_chunk_index INT;
     v_chunk_cfg   JSONB;
+    v_state       TEXT;
+    v_detail      TEXT;
 BEGIN
     -- Run corrente visível para a task (pgflow.trigger_dag liga a run filha a ela)
     PERFORM set_config('pgflow.current_run_id', p_run_id::TEXT, true);
+    PERFORM set_config('pgflow.current_task', p_task_name, true);
     PERFORM set_config('pgflow.rows_processed', '', true);   -- acumulado por pgflow.report_rows
     -- Chunk corrente (pgflow.in_chunk, pgflow.chunk_window), da topologia fixada na run
     SELECT ti.chunk_index, ti.chunk_config INTO v_chunk_index, v_chunk_cfg
@@ -99,6 +102,13 @@ BEGIN
 
 EXCEPTION WHEN OTHERS THEN
     v_err := SQLERRM;
+    -- Task-portão de contrato violado (engine/14): os resultados vêm no DETAIL e são
+    -- gravados aqui, depois que o EXCEPTION desfez a tentativa
+    GET STACKED DIAGNOSTICS v_state = RETURNED_SQLSTATE, v_detail = PG_EXCEPTION_DETAIL;
+    IF v_state = 'PFC01' THEN
+        PERFORM dag_engine.fn_record_contract_results(p_run_id, p_task_name,
+            v_detail::JSONB->>'table', v_detail::JSONB->'results');
+    END IF;
 
     -- Retries e cascata vêm da topologia fixada na run (task_instances), não de
     -- dag_engine.tasks: um deploy no meio da run não muda o que ela executa.
@@ -148,7 +158,8 @@ DROP FUNCTION IF EXISTS dag_engine.fn_exec_task(TEXT);
 
 -- 9.5 fn_spec_task_rows: topologia executável de um spec — as linhas de task que o
 -- deploy grava em dag_engine.tasks e que cada run fixa em task_instances. Lê o spec
--- normalizado (fn_normalize_spec) e expande chunk_config em N sub-tasks "<task>_chunk_<i>"
+-- normalizado (fn_normalize_spec), com as tasks-portão de contracts (fn_tasks_with_contracts),
+-- e expande chunk_config em N sub-tasks "<task>_chunk_<i>"
 -- (mesmos call_fn/call_args/chunk_config; o índice sai do sufixo em fn_build_call_sql);
 -- uma dependência de uma task particionada vira dependência de todos os seus chunks.
 -- Única expansão do motor: deploy e run produzem a mesma topologia para o mesmo spec.
@@ -177,7 +188,7 @@ RETURNS TABLE (
     ),
     spec_tasks AS (
         SELECT x.o, x.e
-        FROM normalized n, jsonb_array_elements(COALESCE(n.s->'tasks', n.s)) WITH ORDINALITY AS x(e, o)
+        FROM normalized n, jsonb_array_elements(dag_engine.fn_tasks_with_contracts(n.s)) WITH ORDINALITY AS x(e, o)
     ),
     expanded AS (
         SELECT st.o, st.e,

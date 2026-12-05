@@ -25,3 +25,4 @@
 \ir engine/11_scheduler_runner.sql
 \ir engine/12_proactive_observability.sql
 \ir engine/13_public_api.sql
+\ir engine/14_data_contracts.sql

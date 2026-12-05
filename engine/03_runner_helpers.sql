@@ -158,6 +158,8 @@ $$;
 --   - defaults da task: dependencies [], max_retries 0, retry_delay_seconds 5
 --   - defaults de chunk_config: buckets 4, method "range"
 --   - defaults do manifest: allow_disconnected false, lineage_check "warn"
+--   - contracts: severity "error", name "<dag>__contract_<tabela>", tasks = escritores
+--     da tabela pela linhagem (fn_contract_writers)
 -- Chaves opcionais sem default (layer, medallion_layer, sla_ms_override, chunk_config,
 -- schedule, description) não são criadas. Idempotente e tolerante a specs malformados:
 -- não converte tipos (isso é de fn_validate_spec, que valida o resultado desta função).
@@ -230,9 +232,72 @@ BEGIN
     END LOOP;
 
     IF jsonb_typeof(p_spec) = 'object' THEN
+        -- contracts: severity "error", name "<dag>__contract_<tabela>" e tasks (escritores,
+        -- pela linhagem: fn_contract_writers) quando ausentes
+        IF jsonb_typeof(p_spec->'contracts') = 'array' THEN
+            p_spec := jsonb_set(p_spec, '{contracts}', COALESCE((
+                SELECT jsonb_agg(CASE
+                    WHEN jsonb_typeof(c) = 'object' AND jsonb_typeof(c->'table') = 'string' THEN
+                        jsonb_build_object(
+                            'severity', 'error',
+                            'name', format('%s__contract_%s', COALESCE(p_spec->>'name', 'default'),
+                                           regexp_replace(c->>'table', '^.*\.', '')),
+                            'tasks', dag_engine.fn_contract_writers(v_out, c->>'table')) || c
+                    ELSE c END ORDER BY o)
+                FROM jsonb_array_elements(p_spec->'contracts') WITH ORDINALITY AS x(c, o)), '[]'));
+        END IF;
         RETURN '{"allow_disconnected": false, "lineage_check": "warn"}'::JSONB || jsonb_set(p_spec, '{tasks}', v_out);
     END IF;
     RETURN v_out;
+END;
+$$;
+
+-- fn_tasks_with_contracts: as tasks de um spec normalizado com uma task-portão por
+-- contrato (data contracts, engine/14). A portão chama dag_engine.proc_contract_gate,
+-- depende dos escritores da tabela e passa a ser dependência dos consumidores diretos
+-- deles (tasks que dependem de um escritor), exceto dos que são ancestrais de um
+-- escritor (criaria ciclo). Sem contracts: as tasks do spec.
+CREATE OR REPLACE FUNCTION dag_engine.fn_tasks_with_contracts(p_spec JSONB)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_tasks   JSONB := COALESCE(p_spec->'tasks', p_spec);
+    v_c       JSONB;
+    v_writers TEXT[];
+    v_anc     TEXT[];
+BEGIN
+    IF jsonb_typeof(p_spec) <> 'object' OR jsonb_typeof(p_spec->'contracts') IS DISTINCT FROM 'array' THEN
+        RETURN v_tasks;
+    END IF;
+    FOR v_c IN SELECT * FROM jsonb_array_elements(p_spec->'contracts') LOOP
+        v_writers := ARRAY(SELECT jsonb_array_elements_text(v_c->'tasks'));
+        -- ancestrais dos escritores: não podem esperar pela portão
+        WITH RECURSIVE anc(n) AS (
+            SELECT d FROM jsonb_array_elements(v_tasks) t, jsonb_array_elements_text(t->'dependencies') d
+            WHERE t->>'task_name' = ANY (v_writers)
+            UNION
+            SELECT d FROM anc JOIN jsonb_array_elements(v_tasks) t ON t->>'task_name' = anc.n,
+                 jsonb_array_elements_text(t->'dependencies') d
+        )
+        SELECT array_agg(n) INTO v_anc FROM anc;
+
+        SELECT jsonb_agg(CASE
+                   WHEN NOT (t->>'task_name' = ANY (v_writers))
+                    AND NOT (t->>'task_name' = ANY (COALESCE(v_anc, '{}')))
+                    AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(t->'dependencies') d WHERE d = ANY (v_writers))
+                   THEN jsonb_set(t, '{dependencies}', (t->'dependencies') || to_jsonb(v_c->>'name'))
+                   ELSE t END ORDER BY o)
+        INTO v_tasks
+        FROM jsonb_array_elements(v_tasks) WITH ORDINALITY AS x(t, o);
+
+        v_tasks := v_tasks || jsonb_build_array(jsonb_build_object(
+            'task_name', v_c->>'name',
+            'call_fn', 'dag_engine.proc_contract_gate',
+            'call_args', jsonb_build_array(jsonb_build_object('literal', v_c->>'table'), '$1'),
+            'dependencies', v_c->'tasks',
+            'max_retries', 0,
+            'retry_delay_seconds', 5));
+    END LOOP;
+    RETURN v_tasks;
 END;
 $$;
 
@@ -323,7 +388,8 @@ $$;
 --     não recebe o chunk: nem o token do método em call_args, nem uma chamada direta a
 --     pgflow.in_chunk (hash) / pgflow.chunk_window (range) no corpo da rotina
 --     (senão cada chunk processaria TODOS os dados)
---   - task_name (inclusive sub-tasks _chunk_N) que já pertence a OUTRO DAG
+--   - contracts inválidos (fn_validate_contracts: tabela, colunas, tipos, regras, escritores)
+--   - task_name (inclusive sub-tasks _chunk_N e tasks-portão de contrato) que já pertence a OUTRO DAG
 -- Por fim valida que o grafo é único e conexo (fn_validate_single_graph), a menos
 -- que o manifest declare "allow_disconnected": true, e confere as dependencies com a
 -- linhagem de tabelas (fn_lineage_findings), conforme "lineage_check":
@@ -338,7 +404,7 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_validate_spec(p_spec JSONB, p_warn BOOL
 RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
     c_spec_keys CONSTANT TEXT[] := ARRAY['name', 'description', 'schedule', 'tasks', 'allow_disconnected',
-                                         'lineage_check'];
+                                         'lineage_check', 'contracts'];
     c_task_keys CONSTANT TEXT[] := ARRAY['task_name', 'call_fn', 'call_args', 'trigger', 'dependencies',
                                          'medallion_layer', 'layer', 'max_retries',
                                          'retry_delay_seconds', 'sla_ms_override', 'chunk_config'];
@@ -647,6 +713,10 @@ BEGIN
         v_all := v_all || ARRAY(SELECT (v_task->>'task_name') || '_chunk_' || i
                                 FROM generate_series(0, v_buckets - 1) i);
     END LOOP;
+
+    -- Data contracts (engine/14): catálogo, escritores e nomes das tasks-portão
+    PERFORM dag_engine.fn_validate_contracts(p_spec);
+    v_all := v_all || ARRAY(SELECT c->>'name' FROM jsonb_array_elements(COALESCE(p_spec->'contracts', '[]')) c);
 
     -- Nomes já usados por outro DAG (task_name é único no motor)
     SELECT string_agg(format('%s (DAG "%s")', t.task_name, t.dag_name), ', ') INTO v_bad
