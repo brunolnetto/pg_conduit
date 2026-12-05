@@ -58,22 +58,13 @@ run_diagnostico() {
     expand_sql "$EXAMPLES_DIR/diagnostico.sql" | $PSQL -X -q -v ON_ERROR_STOP=1 -v dag="$1" >> "$LOG_FILE" 2>&1
 }
 
-# Falha cedo, com orientação, se o banco não responde. Caso comum: ambiente criado
-# antes da troca de nomes (container curso_modelagem_postgres, banco curso_modelagem,
-# usuário aluno). Veja "Upgrading an existing environment" no README.
+# Falha cedo, com orientação, se o banco não responde.
 check_connection() {
     local out
     if out=$(echo "SELECT 1" | $PSQL -X -q -At 2>&1); then return 0; fi
     echo "  ❌ Sem conexão com o banco: $PSQL"
     echo "$out" | head -3 | sed 's/^/     │ /'
-    if grep -qE 'role "conduit" does not exist|database "conduit" does not exist' <<<"$out"; then
-        echo "     → O volume foi criado com os nomes antigos (usuário aluno, banco curso_modelagem)."
-        echo "       Recrie o ambiente: docker compose up -d --build (veja "Upgrading" no README)"
-    elif grep -q 'No such container' <<<"$out" \
-         && old=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -x curso_modelagem_postgres); then
-        echo "     → Container antigo ($old) encontrado; o atual é conduit_postgres."
-        echo "       Recrie o ambiente: docker compose up -d --build (veja "Upgrading" no README)"
-    elif grep -qiE 'docker API|docker daemon|response from daemon|Cannot connect' <<<"$out"; then
+    if grep -qiE 'docker API|docker daemon|response from daemon|Cannot connect' <<<"$out"; then
         echo "     → O Docker não está rodando. Inicie-o ou aponte PSQL para outro servidor."
     else
         echo "     → Suba o banco (docker compose up -d --build) ou aponte PSQL para outro servidor."
