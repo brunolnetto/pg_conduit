@@ -162,7 +162,7 @@ $$;
 --   - defaults de chunk_config: buckets 4, method "range"
 --   - defaults do manifest: allow_disconnected false, lineage_check "warn"
 --   - contracts: severity "error", name "<dag>__contract_<tabela>", tasks = escritores
---     da tabela pela linhagem (fn_contract_writers)
+--     (ou leitoras, com role consumer) da tabela pela linhagem (fn_contract_tasks)
 -- Chaves opcionais sem default (layer, medallion_layer, sla_ms_override, chunk_config,
 -- schedule, description) não são criadas. Idempotente e tolerante a specs malformados:
 -- não converte tipos (isso é de fn_validate_spec, que valida o resultado desta função).
@@ -235,17 +235,20 @@ BEGIN
     END LOOP;
 
     IF jsonb_typeof(p_spec) = 'object' THEN
-        -- contracts: severity "error", name "<dag>__contract_<tabela>" e tasks (escritores,
-        -- pela linhagem: fn_contract_writers) quando ausentes
+        -- contracts: severity "error", role "producer", name "<dag>__contract_<tabela>" e
+        -- tasks (escritores ou, com role "consumer", leitores, pela linhagem:
+        -- fn_contract_tasks) quando ausentes
         IF jsonb_typeof(p_spec->'contracts') = 'array' THEN
             p_spec := jsonb_set(p_spec, '{contracts}', COALESCE((
                 SELECT jsonb_agg(CASE
                     WHEN jsonb_typeof(c) = 'object' AND jsonb_typeof(c->'table') = 'string' THEN
                         jsonb_build_object(
                             'severity', 'error',
+                            'role', 'producer',
                             'name', format('%s__contract_%s', COALESCE(p_spec->>'name', 'default'),
                                            regexp_replace(c->>'table', '^.*\.', '')),
-                            'tasks', dag_engine.fn_contract_writers(v_out, c->>'table')) || c
+                            'tasks', dag_engine.fn_contract_tasks(v_out, c->>'table',
+                                                                  COALESCE(c->>'role', 'producer'))) || c
                     ELSE c END ORDER BY o)
                 FROM jsonb_array_elements(p_spec->'contracts') WITH ORDINALITY AS x(c, o)), '[]'));
         END IF;
@@ -256,10 +259,13 @@ END;
 $$;
 
 -- fn_tasks_with_contracts: as tasks de um spec normalizado com uma task-portão por
--- contrato (data contracts, engine/14). A portão chama dag_engine.proc_contract_gate,
--- depende dos escritores da tabela e passa a ser dependência dos consumidores diretos
--- deles (tasks que dependem de um escritor), exceto dos que são ancestrais de um
--- escritor (criaria ciclo). Sem contracts: as tasks do spec.
+-- contrato (data contracts, engine/14). A portão chama dag_engine.proc_contract_gate.
+--   - role "producer": depende dos escritores da tabela e passa a ser dependência dos
+--     consumidores diretos deles (tasks que dependem de um escritor), exceto dos que
+--     são ancestrais de um escritor (criaria ciclo);
+--   - role "consumer": não depende de nada (roda no início da run) e passa a ser
+--     dependência das tasks que leem a tabela.
+-- Sem contracts: as tasks do spec.
 CREATE OR REPLACE FUNCTION dag_engine.fn_tasks_with_contracts(p_spec JSONB)
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
 DECLARE
@@ -272,6 +278,21 @@ BEGIN
         RETURN v_tasks;
     END IF;
     FOR v_c IN SELECT * FROM jsonb_array_elements(p_spec->'contracts') LOOP
+        IF v_c->>'role' = 'consumer' THEN
+            SELECT jsonb_agg(CASE WHEN t->>'task_name' IN (SELECT jsonb_array_elements_text(v_c->'tasks'))
+                                  THEN jsonb_set(t, '{dependencies}', COALESCE(t->'dependencies', '[]') || to_jsonb(v_c->>'name'))
+                                  ELSE t END ORDER BY o)
+            INTO v_tasks
+            FROM jsonb_array_elements(v_tasks) WITH ORDINALITY AS x(t, o);
+            v_tasks := v_tasks || jsonb_build_array(jsonb_build_object(
+                'task_name', v_c->>'name',
+                'call_fn', 'dag_engine.proc_contract_gate',
+                'call_args', jsonb_build_array(jsonb_build_object('literal', v_c->>'table'), '$1'),
+                'dependencies', '[]'::JSONB,
+                'max_retries', 0,
+                'retry_delay_seconds', 5));
+            CONTINUE;
+        END IF;
         v_writers := ARRAY(SELECT jsonb_array_elements_text(v_c->'tasks'));
         -- ancestrais dos escritores: não podem esperar pela portão
         WITH RECURSIVE anc(n) AS (
@@ -754,6 +775,22 @@ BEGIN
     -- dependencies × linhagem de tabelas (fn_lineage_findings): "warn" avisa, "strict"
     -- recusa as dependências faltando (no DAG e, num orquestrador, entre os DAGs filhos)
     IF COALESCE(p_spec->>'lineage_check', 'warn') <> 'off' THEN
+        -- Tabela com data contract de produtor (#35): num orquestrador, o DAG que a lê precisa
+        -- rodar depois do DAG que a escreve, também com "warn" (o contrato é declarado)
+        SELECT string_agg(format('%s lê %s, escrita por %s (contrato no DAG %s)',
+                                 f.task_name, f.table_name, f.dependency, c.dag_name), '; ')
+        INTO v_bad
+        FROM dag_engine.fn_lineage_findings(p_spec) f
+        JOIN LATERAL (SELECT k.dag_name FROM pgflow.contracts k
+                      WHERE k.role = 'producer' AND to_regclass(k.table_name) = to_regclass(f.table_name)
+                      ORDER BY k.dag_name LIMIT 1) c ON TRUE
+        WHERE f.finding = 'MISSING_DAG_ORDER';
+        IF v_bad IS NOT NULL THEN
+            RAISE EXCEPTION 'DAG Spec Error: DAGs fora de ordem para tabela(s) com data contract: %.', v_bad
+                USING HINT = 'Faça a task que dispara o DAG leitor depender da que dispara o DAG escritor, '
+                          || 'para que ele leia a tabela já conferida pelo contrato.';
+        END IF;
+
         SELECT string_agg(format('%s lê %s, escrita por %s%s', f.task_name, f.table_name, f.dependency,
                                  CASE WHEN f.finding = 'MISSING_DAG_ORDER' THEN ' (' || f.detail || ')' ELSE '' END),
                           '; ')

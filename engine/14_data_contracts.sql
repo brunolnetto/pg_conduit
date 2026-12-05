@@ -6,8 +6,11 @@
 -- references) e regras de tabela (unique composto, rows, expressions,
 -- strict_columns). O deploy confere o contrato contra o catálogo
 -- (fn_validate_contracts); cada run o confere contra os dados numa task-portão
--- gerada pelo motor (fn_tasks_with_contracts, em 03), que depende dos escritores
--- e bloqueia os consumidores. Desenho: issue #31.
+-- gerada pelo motor (fn_tasks_with_contracts, em 03). Desenho: issues #31 e #35.
+--   - "role": "producer" (padrão): contrato de uma tabela que o DAG escreve. A portão
+--     depende dos escritores e bloqueia os consumidores deles.
+--   - "role": "consumer": contrato de uma tabela que o DAG só lê (fonte, ou tabela de
+--     outro DAG). A portão roda no início da run e bloqueia as tasks que leem a tabela.
 -- ==============================================================================
 
 -- Resultado de cada checagem de cada tentativa de uma task-portão
@@ -27,13 +30,16 @@ CREATE TABLE IF NOT EXISTS dag_engine.contract_results (
 );
 CREATE INDEX IF NOT EXISTS idx_contract_results_run ON dag_engine.contract_results (run_id, task_name);
 
--- fn_contract_writers: tasks do spec cuja rotina escreve a tabela (fn_task_lineage).
--- Usada pela normalização quando o contrato não declara "tasks". Tolerante: tabela
--- inexistente ou tasks malformadas dão lista vazia (a validação explica o erro).
-CREATE OR REPLACE FUNCTION dag_engine.fn_contract_writers(p_tasks JSONB, p_table TEXT)
+-- fn_contract_tasks: tasks do spec ligadas à tabela pela linhagem (fn_task_lineage):
+-- as que a escrevem (role "producer") ou as que a leem (role "consumer"; FK_READ não
+-- conta). Usada pela normalização quando o contrato não declara "tasks". Tolerante:
+-- tabela inexistente ou tasks malformadas dão lista vazia (a validação explica o erro).
+DROP FUNCTION IF EXISTS dag_engine.fn_contract_writers(JSONB, TEXT);
+CREATE OR REPLACE FUNCTION dag_engine.fn_contract_tasks(p_tasks JSONB, p_table TEXT, p_role TEXT DEFAULT 'producer')
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
 DECLARE
     v_rel REGCLASS;
+    v_dir TEXT := CASE WHEN p_role = 'consumer' THEN 'READ' ELSE 'WRITE' END;
 BEGIN
     BEGIN
         v_rel := to_regclass(p_table);
@@ -48,7 +54,7 @@ BEGIN
         FROM jsonb_array_elements(p_tasks) WITH ORDINALITY AS x(t, o)
         WHERE jsonb_typeof(t) = 'object' AND jsonb_typeof(t->'call_fn') = 'string'
           AND EXISTS (SELECT 1 FROM dag_engine.fn_task_lineage(t->>'call_fn') l
-                      WHERE l.direction = 'WRITE'
+                      WHERE l.direction = v_dir
                         AND to_regclass(format('%I.%I', l.table_schema, l.table_name)) = v_rel)
     ), '[]');
 END;
@@ -59,7 +65,7 @@ $$;
 CREATE OR REPLACE FUNCTION dag_engine.fn_validate_contracts(p_spec JSONB)
 RETURNS VOID LANGUAGE plpgsql AS $$   -- volátil: EXPLAIN não roda em função STABLE
 DECLARE
-    c_keys     CONSTANT TEXT[] := ARRAY['table', 'name', 'partition', 'columns', 'unique', 'rows',
+    c_keys     CONSTANT TEXT[] := ARRAY['table', 'name', 'role', 'partition', 'columns', 'unique', 'rows',
                                         'expressions', 'strict_columns', 'severity', 'tasks'];
     c_col_keys CONSTANT TEXT[] := ARRAY['type', 'not_null', 'unique', 'accepted_values', 'min', 'max',
                                         'matches', 'references'];
@@ -126,19 +132,37 @@ BEGIN
         IF v_c->>'severity' NOT IN ('error', 'warn') OR jsonb_typeof(v_c->'severity') <> 'string' THEN
             RAISE EXCEPTION 'DAG Spec Error: contrato de %: "severity" deve ser "error" ou "warn".', v_label;
         END IF;
+        IF jsonb_typeof(v_c->'role') IS DISTINCT FROM 'string' OR v_c->>'role' NOT IN ('producer', 'consumer') THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: "role" deve ser "producer" ou "consumer".', v_label;
+        END IF;
         IF v_c ? 'strict_columns' AND jsonb_typeof(v_c->'strict_columns') <> 'boolean' THEN
             RAISE EXCEPTION 'DAG Spec Error: contrato de %: "strict_columns" deve ser true ou false.', v_label;
         END IF;
 
-        -- tasks: explícitas e do spec, ou encontradas pela linhagem
+        -- tasks: explícitas e do spec, ou encontradas pela linhagem (escritores ou leitores)
         IF jsonb_typeof(v_c->'tasks') IS DISTINCT FROM 'array'
            OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_c->'tasks') t WHERE jsonb_typeof(t) <> 'string') THEN
             RAISE EXCEPTION 'DAG Spec Error: contrato de %: "tasks" deve ser uma lista de nomes de task.', v_label;
         END IF;
-        IF jsonb_array_length(v_c->'tasks') = 0 THEN
+        IF jsonb_array_length(v_c->'tasks') = 0 AND v_c->>'role' = 'producer' THEN
             RAISE EXCEPTION 'DAG Spec Error: contrato de %: nenhuma task do DAG escreve a tabela.', v_label
                 USING HINT = 'A linhagem não viu INSERT/UPDATE/DELETE/TRUNCATE na tabela (SQL dinâmico?): '
-                          || 'declare as tasks que a escrevem em "tasks".';
+                          || 'declare as tasks que a escrevem em "tasks". Para uma tabela que o DAG só lê, '
+                          || 'use "role": "consumer".';
+        ELSIF jsonb_array_length(v_c->'tasks') = 0 THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: nenhuma task do DAG lê a tabela.', v_label
+                USING HINT = 'A linhagem não viu leitura da tabela (SQL dinâmico?): declare em "tasks" as tasks '
+                          || 'que a leem.';
+        END IF;
+        IF v_c->>'role' = 'consumer' THEN
+            SELECT string_agg(t, ', ') INTO v_bad
+            FROM jsonb_array_elements_text(dag_engine.fn_contract_tasks(p_spec->'tasks', v_label, 'producer')) t;
+            IF v_bad IS NOT NULL THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: "role": "consumer", mas a tabela é escrita pelo DAG (%).',
+                    v_label, v_bad
+                    USING HINT = 'O consumidor confere uma tabela que o DAG só lê. Para conferir o que o DAG escreve, '
+                              || 'use "role": "producer".';
+            END IF;
         END IF;
         SELECT string_agg(t, ', ') INTO v_bad
         FROM jsonb_array_elements_text(v_c->'tasks') t WHERE t <> ALL (v_tasks);
@@ -496,10 +520,14 @@ CREATE OR REPLACE VIEW pgflow.contracts AS
 SELECT v.dag_name,
        c->>'table'                                       AS table_name,
        c->>'name'                                        AS gate_task,
-       ARRAY(SELECT jsonb_array_elements_text(c->'tasks')) AS writer_tasks,
+       CASE WHEN c->>'role' = 'producer'
+            THEN ARRAY(SELECT jsonb_array_elements_text(c->'tasks')) ELSE '{}' END AS writer_tasks,
        c->>'partition'                                   AS partition_column,
        c->>'severity'                                    AS severity,
-       c                                                 AS contract
+       c                                                 AS contract,
+       c->>'role'                                        AS role,
+       CASE WHEN c->>'role' = 'consumer'
+            THEN ARRAY(SELECT jsonb_array_elements_text(c->'tasks')) ELSE '{}' END AS reader_tasks
 FROM dag_engine.dag_versions v
 CROSS JOIN LATERAL jsonb_array_elements(COALESCE(dag_engine.fn_normalize_spec(v.spec)->'contracts', '[]')) c
 WHERE v.is_active;
@@ -532,8 +560,8 @@ END;
 $$;
 
 COMMENT ON VIEW pgflow.contracts IS
-    'Data contracts da versão ativa de cada DAG: tabela, task-portão, tasks que escrevem a tabela, '
-    'coluna de partição, severidade e o contrato normalizado.';
+    'Data contracts da versão ativa de cada DAG: tabela, task-portão, tasks que escrevem a tabela '
+    '(role producer) ou que a leem (role consumer), coluna de partição, severidade e o contrato normalizado.';
 COMMENT ON VIEW pgflow.contract_results IS
     'Resultado de cada checagem de contrato em cada run (PASS, WARN, FAIL), com as linhas violadoras. '
     'Inclui as violações que falharam a task-portão.';

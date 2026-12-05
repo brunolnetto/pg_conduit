@@ -371,7 +371,9 @@ DAGs deployed after their orchestrator are checked on the orchestrator's next de
 
 ### Data contracts
 
-A contract declares what a table written by the DAG must look like after each run. The
+A contract declares what a table must look like: a table the DAG writes, checked after the
+tasks that write it (`"role": "producer"`, the default), or a table the DAG only reads, a
+source or another DAG's output, checked at the start of the run (`"role": "consumer"`). The
 deploy checks it against the catalog; every run checks it against the data, before the
 tasks that read the table.
 
@@ -408,7 +410,8 @@ CALL pgflow.deploy('{
 | `strict_columns` | the table has columns the contract does not declare |
 | `partition` | *(scope)* a `DATE`/`TIMESTAMP` column: content checks look only at the run date's rows. Without it, the whole table |
 | `severity` | `"error"` (default) fails the run; `"warn"` records and goes on |
-| `tasks`, `name` | the tasks that write the table (default: from [table lineage](#dependencies-and-table-lineage); declare them for dynamic SQL) and the gate task's name (default `<dag>__contract_<table>`) |
+| `role` | `"producer"` (default): the DAG writes the table. `"consumer"`: the DAG only reads it (refused if a task writes it) |
+| `tasks`, `name` | the tasks that write the table, or read it with `role` `consumer` (default: from [table lineage](#dependencies-and-table-lineage); declare them for dynamic SQL) and the gate task's name (default `<dag>__contract_<table>`) |
 
 How it runs:
 
@@ -419,6 +422,16 @@ How it runs:
   severity `error` fails the gate, and the readers end `UPSTREAM_FAILED`, as in
   `dbt build`. The rows the writer wrote stay committed, for investigation; `clear_run`
   and a new run redo them.
+- A **consumer** contract's gate has no dependencies: it runs at the start, and the tasks that
+  read the table depend on it. Tasks that do not read it run regardless.
+
+  ```json
+  {"table": "raw.orders", "role": "consumer", "partition": "order_date", "rows": {"min": 1}}
+  ```
+- Across DAGs: when an orchestrator triggers a DAG that reads a table with a producer
+  contract in another DAG, the reader must run after the writer. Otherwise the deploy is
+  refused, even with `"lineage_check": "warn"` (without a contract it is a warning, see
+  [Dependencies and table lineage](#dependencies-and-table-lineage)); `"off"` skips the check.
 - The gate checks the contract of the run's own version, and appears in
   `pgflow.run_profile`, `pgflow.report`, telemetry and Mermaid like any task.
 - Every check of every attempt lands in `pgflow.contract_results` (`PASS`, `WARN`, `FAIL`,

@@ -27,6 +27,12 @@ CALL pgflow.deploy('{
        "produto_id":  {"not_null": true},
        "quantidade":  {"min": 1},
        "valor_total": {"type": "numeric", "min": 0}},
-     "rows": {"min": 1}}
+     "rows": {"min": 1}},
+    {"table": "varejo.dim_cliente_type2", "role": "consumer",
+     "columns": {
+       "cliente_sk": {"not_null": true, "unique": true},
+       "cliente_id": {"not_null": true}},
+     "unique": ["cliente_id", "versao"],
+     "expressions": [{"name": "vigencia_ordenada", "sql": "data_fim IS NULL OR data_fim >= data_inicio"}]}
     ]
 }', 'Spec inicial — vendas do varejo');
