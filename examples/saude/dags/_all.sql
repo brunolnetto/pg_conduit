@@ -9,12 +9,12 @@
 --       disparar_alocacao_bridge ─┐
 --       disparar_alocacao_array ──┴→ reconciliar_alocacao
 --
--- Pré-requisitos: pgflow_engine.sql, setup.sql, procedures/_all.sql
+-- Pré-requisitos: pg_conduit.sql, setup.sql, procedures/_all.sql
 -- ==============================================================================
 
-CALL pgflow.reset_dag('saude_diario');
-CALL pgflow.reset_dag('saude_alocacao_bridge');
-CALL pgflow.reset_dag('saude_alocacao_array');
+CALL conduit.reset_dag('saude_diario');
+CALL conduit.reset_dag('saude_alocacao_bridge');
+CALL conduit.reset_dag('saude_alocacao_array');
 
 \ir alocacao_bridge.sql
 \ir alocacao_array.sql

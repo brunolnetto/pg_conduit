@@ -5,7 +5,7 @@
 -- Pré-requisito: dags/_all.sql. Execute fora de transação.
 -- ==============================================================================
 
-CALL pgflow.run('social_diario', CURRENT_DATE);
+CALL conduit.run('social_diario', CURRENT_DATE);
 
-SELECT dag_name, run_date, status, tasks_total, parent_run_id FROM pgflow.runs
+SELECT dag_name, run_date, status, tasks_total, parent_run_id FROM conduit.runs
 WHERE dag_name LIKE 'social_%' ORDER BY run_id;

@@ -7,12 +7,12 @@
 --     disparar_alocacao_array ──┴→ reconciliar_alocacao
 -- ==============================================================================
 
-CALL pgflow.deploy(pgflow.dag('saude_diario',
+CALL conduit.deploy(conduit.dag('saude_diario',
     description => 'Orquestra as duas alocações do dia e reconcilia os resultados',
     schedule => '0 4 * * *',
     tasks => ARRAY[
-        pgflow.trigger('disparar_alocacao_bridge', 'saude_alocacao_bridge'),
-        pgflow.trigger('disparar_alocacao_array', 'saude_alocacao_array'),
-        pgflow.task('reconciliar_alocacao', 'saude.proc_reconciliar_alocacao',
+        conduit.trigger('disparar_alocacao_bridge', 'saude_alocacao_bridge'),
+        conduit.trigger('disparar_alocacao_array', 'saude_alocacao_array'),
+        conduit.task('reconciliar_alocacao', 'saude.proc_reconciliar_alocacao',
             depends_on => '{disparar_alocacao_bridge,disparar_alocacao_array}')]),
     'Spec inicial — orquestrador da saúde');

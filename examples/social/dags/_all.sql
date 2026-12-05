@@ -17,12 +17,12 @@
 --
 --   social_diario (DAG de DAGs): disparar_grafo → disparar_recomendacoes
 --
--- Pré-requisitos: pgflow_engine.sql, setup.sql, procedures/_all.sql
+-- Pré-requisitos: pg_conduit.sql, setup.sql, procedures/_all.sql
 -- ==============================================================================
 
-CALL pgflow.reset_dag('social_diario');
-CALL pgflow.reset_dag('social_grafo');
-CALL pgflow.reset_dag('social_recomendacoes');
+CALL conduit.reset_dag('social_diario');
+CALL conduit.reset_dag('social_grafo');
+CALL conduit.reset_dag('social_recomendacoes');
 
 \ir grafo.sql
 \ir recomendacoes.sql

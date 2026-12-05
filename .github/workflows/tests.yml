@@ -16,16 +16,16 @@ jobs:
       postgres:
         image: postgres:${{ matrix.postgres }}
         env:
-          POSTGRES_USER: pgflow
-          POSTGRES_PASSWORD: pgflow
-          POSTGRES_DB: pgflow
+          POSTGRES_USER: conduit
+          POSTGRES_PASSWORD: conduit
+          POSTGRES_DB: conduit
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U pgflow -d pgflow"
+          --health-cmd "pg_isready -U conduit -d conduit"
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      PGPASSWORD: pgflow
-      PSQL: psql -h localhost -p 5432 -U pgflow -d pgflow
+      PGPASSWORD: conduit
+      PSQL: psql -h localhost -p 5432 -U conduit -d conduit
     steps:
       - uses: actions/checkout@v7
       - name: Install psql client
@@ -50,15 +50,15 @@ jobs:
       - uses: actions/checkout@v7
       - name: Start PostgreSQL with pg_cron
         run: |
-          docker build -t pgflow-postgres .
-          docker run -d --name pgflow_postgres \
-            -e POSTGRES_USER=pgflow -e POSTGRES_PASSWORD=pgflow -e POSTGRES_DB=pgflow \
-            pgflow-postgres postgres \
+          docker build -t conduit-postgres .
+          docker run -d --name conduit_postgres \
+            -e POSTGRES_USER=conduit -e POSTGRES_PASSWORD=conduit -e POSTGRES_DB=conduit \
+            conduit-postgres postgres \
               -c shared_preload_libraries=pg_cron \
-              -c cron.database_name=pgflow_test \
+              -c cron.database_name=conduit_test \
               -c max_worker_processes=16
           for i in $(seq 1 30); do
-            docker exec pgflow_postgres pg_isready -U pgflow -d pgflow -h 127.0.0.1 && break
+            docker exec conduit_postgres pg_isready -U conduit -d conduit -h 127.0.0.1 && break
             sleep 2
           done
       - name: Run pg_cron tests
@@ -67,4 +67,4 @@ jobs:
         run: ./tests/run.sh tests/test_cron.sh
       - name: Show server log on failure
         if: failure()
-        run: docker logs pgflow_postgres | tail -n 60
+        run: docker logs conduit_postgres | tail -n 60

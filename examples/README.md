@@ -1,8 +1,8 @@
-# Exemplos: três domínios orquestrados pelo pgflow
+# Exemplos: três domínios orquestrados pelo pg_conduit
 
 Cada domínio parte de um *raw* (o sistema de origem) e deriva tudo o mais com vários
 DAGs, coordenados por um orquestrador: um **DAG de DAGs** cujas tasks disparam os
-outros DAGs (`"trigger"` no manifest, que chama `pgflow.trigger_dag`).
+outros DAGs (`"trigger"` no manifest, que chama `conduit.trigger_dag`).
 
 **Regra:** o único dado de entrada é o raw (`setup.sql`). Toda camada intermediária é
 **derivada** por tasks — nenhum dado é inventado no meio do caminho.
@@ -29,7 +29,7 @@ examples/<domínio>/
 └── run_all.sql          # setup → procedures → dags → executar → analise
 ```
 
-| dbt | pgflow |
+| dbt | pg_conduit |
 |---|---|
 | `seeds/`, sources | `setup.sql` |
 | `models/` | `procedures/` |
@@ -42,7 +42,7 @@ examples/<domínio>/
   unidade de deploy e de execução. O orquestrador só tem arquivo em `procedures/` quando
   tem tasks além dos `"trigger"`.
 - **`_all.sql` concentra a ordem:** procedures antes do motor (o container carrega
-  `scripts/setup_database.sql` antes de `pgflow_engine.sql`); DAGs depois dele, com os
+  `scripts/setup_database.sql` antes de `pg_conduit.sql`); DAGs depois dele, com os
   filhos antes do orquestrador, porque o deploy recusa `"trigger"` para DAG inexistente.
 - **`executar.sql` é um arquivo só:** cada passo depende do anterior.
 - **Data contracts:** `varejo.fato_vendas`, `saude.alocacao_bridge` e `social.grafo_arestas`
@@ -51,10 +51,10 @@ examples/<domínio>/
 - **Cada procedure segue o contrato de task** do README principal
   ([Writing a task](../README.md#writing-a-task)): a data da run como único parâmetro,
   idempotente para a data, sem `COMMIT`, e com o volume escrito reportado por
-  `pgflow.report_rows` (as que só validam ou reconciliam não reportam).
+  `conduit.report_rows` (as que só validam ou reconciliam não reportam).
   `analise/verificacoes.sql` confere esse último ponto depois das runs.
 
-Pré-requisito comum: o motor (`pgflow_engine.sql`). Execute fora de transação:
+Pré-requisito comum: o motor (`pg_conduit.sql`). Execute fora de transação:
 
 ```bash
 psql -v ON_ERROR_STOP=1 -f examples/run_all.sql            # os três domínios
@@ -78,17 +78,17 @@ Uma task do orquestrador dispara outro DAG na mesma data:
 ```
 
 Nos `dags/` deste diretório os manifests são escritos com as funções SQL
-(`pgflow.dag`, `pgflow.task`, `pgflow.trigger`, `pgflow.contract`); a mesma task fica
-`pgflow.trigger('disparar_vendas', 'varejo_vendas', depends_on => '{disparar_dimensoes}')`.
+(`conduit.dag`, `conduit.task`, `conduit.trigger`, `conduit.contract`); a mesma task fica
+`conduit.trigger('disparar_vendas', 'varejo_vendas', depends_on => '{disparar_dimensoes}')`.
 
-`"trigger"` é um atalho para `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal":
+`"trigger"` é um atalho para `"call_fn": "conduit.trigger_dag", "call_args": [{"literal":
 "varejo_vendas"}, "$1"]`; a forma longa continua aceita e trocar uma pela outra não cria versão.
 
 - O DAG filho roda numa sessão própria; a task espera o fim e **falha se ele falhar**
   (a falha propaga no orquestrador como em qualquer task, com retries se configurados).
 - Run filha já em `SUCCESS` no dia é reaproveitada; `FAILED` é refeita.
 - A run filha herda o `run_type` (`BACKFILL` num catchup) e guarda `parent_run_id`
-  (coluna de `pgflow.runs`). `pgflow.clear_run` no orquestrador limpa também as runs filhas.
+  (coluna de `conduit.runs`). `conduit.clear_run` no orquestrador limpa também as runs filhas.
 - O deploy recusa filho inexistente, autodisparo e ciclos entre DAGs.
 - Só o orquestrador precisa de `schedule`: os filhos rodam quando ele os dispara.
 

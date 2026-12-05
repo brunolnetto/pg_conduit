@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 04_medallion_bronze_silver
+-- pg_conduit engine — 04_medallion_bronze_silver
 -- ==============================================================================
 -- Schema dag_medallion: bitmaps de saúde, tabelas cumulativas,
 -- Bronze (snapshots) e Silver (dim_task, dim_run, fato_task_exec, analytics).

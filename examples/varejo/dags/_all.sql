@@ -17,15 +17,15 @@
 -- Os DAGs filhos são deployados antes do orquestrador: o deploy recusa
 -- "trigger" apontando para um DAG que não existe.
 --
--- Pré-requisitos: pgflow_engine.sql, setup.sql, procedures/_all.sql
+-- Pré-requisitos: pg_conduit.sql, setup.sql, procedures/_all.sql
 -- ==============================================================================
 
 -- Reset do estado DESTES DAGs: a primeira versão carimba as runs iniciais e o tour de
 -- versionamento parte de v1.0.0. Outros DAGs do banco não são afetados.
-CALL pgflow.reset_dag('varejo_diario');
-CALL pgflow.reset_dag('varejo_dimensoes');
-CALL pgflow.reset_dag('varejo_vendas');
-CALL pgflow.reset_dag('varejo_engajamento');
+CALL conduit.reset_dag('varejo_diario');
+CALL conduit.reset_dag('varejo_dimensoes');
+CALL conduit.reset_dag('varejo_vendas');
+CALL conduit.reset_dag('varejo_engajamento');
 
 \ir dimensoes.sql
 \ir vendas.sql

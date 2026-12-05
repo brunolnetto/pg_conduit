@@ -15,29 +15,29 @@
 SELECT dag_name, version_tree, deployed_at, change_summary, total_runs
 FROM dag_engine.vw_version_lineage;
 
--- Versões publicadas (o spec de cada uma fica em pgflow.versions.spec)
+-- Versões publicadas (o spec de cada uma fica em conduit.versions.spec)
 SELECT dag_name, version, is_active, deployed_at, schedule, change_summary
-FROM pgflow.versions
+FROM conduit.versions
 ORDER BY dag_name, version_id;
 
 -- Redeploy com mudança: adiciona uma task de envio de relatório depois do gold.
 -- Tasks novas no fim do grafo = MINOR (v1.1.0), calculado pelo motor.
-CALL pgflow.deploy(pgflow.dag('varejo_vendas',
+CALL conduit.deploy(conduit.dag('varejo_vendas',
     description => 'Fato de vendas point-in-time, acumuladas e métricas diárias (OBT)',
     tasks => ARRAY[
-        pgflow.task('ingestao_fato_vendas', 'varejo.proc_ingestao_fato_vendas',
+        conduit.task('ingestao_fato_vendas', 'varejo.proc_ingestao_fato_vendas',
             retries => 1,
             retry_delay_seconds => 10),
-        pgflow.task('acumular_atividade', 'varejo.proc_acumular_atividade',
+        conduit.task('acumular_atividade', 'varejo.proc_acumular_atividade',
             depends_on => '{ingestao_fato_vendas}'),
-        pgflow.task('acumular_vendas_mes', 'varejo.proc_acumular_vendas_mensal',
+        conduit.task('acumular_vendas_mes', 'varejo.proc_acumular_vendas_mensal',
             depends_on => '{acumular_atividade}'),
-        pgflow.task('ingestao_gold_diaria', 'varejo.proc_ingestao_gold_diaria',
+        conduit.task('ingestao_gold_diaria', 'varejo.proc_ingestao_gold_diaria',
             depends_on => '{acumular_vendas_mes}'),
-        pgflow.task('envio_relatorio', 'dag_engine.proc_noop',
+        conduit.task('envio_relatorio', 'dag_engine.proc_noop',
             depends_on => '{ingestao_gold_diaria}')],
     contracts => ARRAY[
-        pgflow.contract('varejo.fato_vendas',
+        conduit.contract('varejo.fato_vendas',
             partition => 'data_venda',
             columns => '{
                 "venda_id": {"type": "integer", "not_null": true, "unique": true},
@@ -47,7 +47,7 @@ CALL pgflow.deploy(pgflow.dag('varejo_vendas',
                 "valor_total": {"type": "numeric", "min": 0}}',
             rows => '{"min": 1}',
             volume => '{"min_pct": 50, "max_pct": 200}'),
-        pgflow.contract('varejo.dim_cliente_type2',
+        conduit.contract('varejo.dim_cliente_type2',
             role => 'consumer',
             columns => '{
                 "cliente_sk": {"not_null": true, "unique": true},
@@ -57,15 +57,15 @@ CALL pgflow.deploy(pgflow.dag('varejo_vendas',
     'Adicionada task envio_relatorio no downstream do gold');
 
 -- O que mudou na última versão (diff entre as duas últimas, sem IDs)
-SELECT * FROM pgflow.diff_versions('varejo_vendas');
+SELECT * FROM conduit.diff_versions('varejo_vendas');
 
 -- Runs por versão: quantas, sucesso e wall time (separa estrutura de volume)
-SELECT * FROM pgflow.version_performance('varejo_vendas');
+SELECT * FROM conduit.version_performance('varejo_vendas');
 
 -- Diagrama Mermaid da topologia ativa (com health overlay)
 -- Copie a saída e cole em https://mermaid.live para visualizar interativamente
-SELECT pgflow.mermaid('varejo_vendas');
+SELECT conduit.mermaid('varejo_vendas');
 
 -- Diagrama da primeira versão a partir do snapshot histórico (antes da task envio_relatorio)
-SELECT pgflow.mermaid('varejo_vendas',
-    (SELECT min(version_id) FROM pgflow.versions WHERE dag_name = 'varejo_vendas'));
+SELECT conduit.mermaid('varejo_vendas',
+    (SELECT min(version_id) FROM conduit.versions WHERE dag_name = 'varejo_vendas'));

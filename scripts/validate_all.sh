@@ -1,16 +1,16 @@
 #!/bin/bash
 # ==============================================================================
-# Validação ponta a ponta do pgflow
+# Validação ponta a ponta do pg_conduit
 # ==============================================================================
 #   1. Reseta o banco (scripts/setup_database.sql + remove schemas do motor)
-#   2. Aplica pgflow_engine.sql (duas vezes: valida idempotência)
+#   2. Aplica pg_conduit.sql (duas vezes: valida idempotência)
 #   3. Executa cada exemplo a partir do raw (examples/*/run_all.sql)
 #   4. Diagnóstico genérico (examples/diagnostico.sql) no orquestrador de cada domínio
 #   5. Checa invariantes (runs, tasks, workers, versões, camadas derivadas)
 #   6. Suíte de testes do motor com cobertura (tests/run.sh, banco próprio)
 #
 # Por padrão fala com o container do docker-compose. Para outro servidor:
-#   PSQL="psql -h localhost -p 5432 -U pgflow -d pgflow" ./scripts/validate_all.sh
+#   PSQL="psql -h localhost -p 5432 -U conduit -d conduit" ./scripts/validate_all.sh
 # ==============================================================================
 set -euo pipefail
 
@@ -20,8 +20,8 @@ EXAMPLES_DIR="$PROJECT_ROOT/examples"
 # Um diretório por domínio; cada um tem vários DAGs e um orquestrador (DAG de DAGs)
 EXAMPLES=(varejo saude social)
 
-CONTAINER_NAME="${CONTAINER_NAME:-pgflow_postgres}"
-PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U pgflow -d pgflow}"
+CONTAINER_NAME="${CONTAINER_NAME:-conduit_postgres}"
+PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U conduit -d conduit}"
 LOG_FILE="${LOG_FILE:-$PROJECT_ROOT/validation_log.txt}"
 
 # shellcheck source=expand_sql.sh
@@ -46,12 +46,12 @@ step() {
 
 reset_database() {
     {
-        echo "DROP SCHEMA IF EXISTS pgflow, dag_semantic, dag_medallion, dag_engine CASCADE;"
+        echo "DROP SCHEMA IF EXISTS conduit, dag_semantic, dag_medallion, dag_engine CASCADE;"
         expand_sql "$SCRIPT_DIR/setup_database.sql"
     } | run_sql
 }
 
-load_engine()  { expand_sql "$PROJECT_ROOT/pgflow_engine.sql" | run_sql; }
+load_engine()  { expand_sql "$PROJECT_ROOT/pg_conduit.sql" | run_sql; }
 run_example()  { expand_sql "$EXAMPLES_DIR/$1/run_all.sql" | run_sql; }
 # Diagnóstico genérico (examples/diagnostico.sql) sobre o orquestrador do domínio
 run_diagnostico() {
@@ -59,19 +59,19 @@ run_diagnostico() {
 }
 
 # Falha cedo, com orientação, se o banco não responde. Caso comum: ambiente criado
-# antes da troca de nomes (container curso_modelagem_postgres, banco curso_modelagem,
-# usuário aluno). Veja "Upgrading an existing environment" no README.
+# antes de uma troca de nomes (container pgflow_postgres, do tempo em que o projeto se
+# chamava pgflow, ou curso_modelagem_postgres, banco curso_modelagem, usuário aluno). Veja "Upgrading an existing environment" no README.
 check_connection() {
     local out
     if out=$(echo "SELECT 1" | $PSQL -X -q -At 2>&1); then return 0; fi
     echo "  ❌ Sem conexão com o banco: $PSQL"
     echo "$out" | head -3 | sed 's/^/     │ /'
-    if grep -qE 'role "pgflow" does not exist|database "pgflow" does not exist' <<<"$out"; then
+    if grep -qE 'role "conduit" does not exist|database "conduit" does not exist' <<<"$out"; then
         echo "     → O volume foi criado com os nomes antigos (usuário aluno, banco curso_modelagem)."
         echo "       Recrie o ambiente: docker compose up -d --build (veja "Upgrading" no README)"
     elif grep -q 'No such container' <<<"$out" \
-         && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx curso_modelagem_postgres; then
-        echo "     → Container antigo (curso_modelagem_postgres) encontrado; o atual é pgflow_postgres."
+         && old=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -xE 'pgflow_postgres|curso_modelagem_postgres'); then
+        echo "     → Container antigo ($old) encontrado; o atual é conduit_postgres."
         echo "       Recrie o ambiente: docker compose up -d --build (veja "Upgrading" no README)"
     elif grep -qiE 'docker API|docker daemon|response from daemon|Cannot connect' <<<"$out"; then
         echo "     → O Docker não está rodando. Inicie-o ou aponte PSQL para outro servidor."
@@ -139,7 +139,7 @@ BEGIN
         RAISE EXCEPTION 'Há DAG com mais de uma versão ativa';
     END IF;
 
-    -- Volume informado pela task (pgflow.report_rows) = linhas da fato no dia
+    -- Volume informado pela task (conduit.report_rows) = linhas da fato no dia
     SELECT COUNT(*) INTO v_bad_runs
     FROM dag_engine.task_instances ti
     JOIN dag_engine.dag_runs dr ON dr.run_id = ti.run_id
@@ -171,7 +171,7 @@ SQL
 }
 
 echo "==============================================="
-echo "   VALIDAÇÃO PGFLOW (logs em $LOG_FILE)"
+echo "   VALIDAÇÃO PG_CONDUIT (logs em $LOG_FILE)"
 echo "==============================================="
 echo "=== INÍCIO DA VALIDAÇÃO: $(date) ===" > "$LOG_FILE"
 
@@ -190,4 +190,4 @@ step "Testes do motor + cobertura"           run_engine_tests
 
 grep -E "NOTICE:  dag=" "$LOG_FILE" | sed 's/.*NOTICE:  /  📊 /'
 echo ""
-echo "✅ SUCESSO! pgflow validado."
+echo "✅ SUCESSO! pg_conduit validado."

@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# dependencies × linhagem de tabelas (fn_lineage_findings, pgflow.lineage_check e a
+# dependencies × linhagem de tabelas (fn_lineage_findings, conduit.lineage_check e a
 # chave "lineage_check" do manifest): dependência faltando no DAG (A), DAGs fora de
 # ordem num orquestrador (B), dependência sem tabela em comum (C), leitura via view,
 # FK, leitura da tabela que a própria task escreve e tasks particionadas.
@@ -44,7 +44,7 @@ $$;
 -- Yesterday + Today particionado: cada chunk lê e escreve acc
 CREATE PROCEDURE t_lin.accumulate(p DATE) LANGUAGE sql AS $$
     INSERT INTO t_lin.acc
-    SELECT p, k, n + 1 FROM t_lin.acc WHERE d = p - 1 AND pgflow.in_chunk(k);
+    SELECT p, k, n + 1 FROM t_lin.acc WHERE d = p - 1 AND conduit.in_chunk(k);
 $$;
 CREATE PROCEDURE t_lin.load_pai(p DATE) LANGUAGE sql AS $$
     INSERT INTO t_lin.pai VALUES (1) ON CONFLICT DO NOTHING;
@@ -56,8 +56,8 @@ SQL
 
 t() { printf '{"task_name":"%s","call_fn":"t_lin.%s"%s}' "$1" "$2" "${3:+,\"dependencies\":[$3]}"; }
 findings() { echo "SELECT COALESCE(string_agg(finding || ':' || task_name || '>' || dependency || ':' || COALESCE(table_name, '-'), ',' ORDER BY 1), '')
-                   FROM pgflow.lineage_check('$1')"; }
-validate() { sql "SELECT pgflow.validate_spec('${1//\'/\'\'}')"; }
+                   FROM conduit.lineage_check('$1')"; }
+validate() { sql "SELECT conduit.validate_spec('${1//\'/\'\'}')"; }
 
 section "A: dependência faltando no mesmo DAG"
 A_TASKS="[$(t ln_a_raw load_raw),$(t ln_a_stg build_stg)]"
@@ -116,34 +116,34 @@ expect_value "com o escritor antes do leitor: nenhum achado" "" "$(findings ln_o
 
 section "Chave lineage_check e versões"
 expect_error "valor inválido" '"lineage_check" inválido' \
-    "SELECT pgflow.validate_spec('$(spec ln_ver "[$(t ln_ver_a load_raw)]" '"lineage_check": "sim"')')"
+    "SELECT conduit.validate_spec('$(spec ln_ver "[$(t ln_ver_a load_raw)]" '"lineage_check": "sim"')')"
 deploy "$(spec ln_ver "[$(t ln_ver_a load_raw)]")"
 deploy "$(spec ln_ver "[$(t ln_ver_a load_raw)]" '"lineage_check": "warn"')"
 expect_value "\"warn\" explícito é o default: não cria versão" "1" \
-    "SELECT count(*) FROM pgflow.versions WHERE dag_name = 'ln_ver'"
+    "SELECT count(*) FROM conduit.versions WHERE dag_name = 'ln_ver'"
 deploy "$(spec ln_ver "[$(t ln_ver_a load_raw)]" '"lineage_check": "off"')"
 expect_value "mudar lineage_check é PATCH" "v1.0.0,v1.0.1" \
-    "SELECT string_agg(version, ',' ORDER BY version_id) FROM pgflow.versions WHERE dag_name = 'ln_ver'"
-expect_error "lineage_check de DAG inexistente" 'DAG "ln_nada" não encontrado' "SELECT * FROM pgflow.lineage_check('ln_nada')"
+    "SELECT string_agg(version, ',' ORDER BY version_id) FROM conduit.versions WHERE dag_name = 'ln_ver'"
+expect_error "lineage_check de DAG inexistente" 'DAG "ln_nada" não encontrado' "SELECT * FROM conduit.lineage_check('ln_nada')"
 
-section "pgflow.lineage_check(spec): achados antes do deploy (#40)"
+section "conduit.lineage_check(spec): achados antes do deploy (#40)"
 findings_spec() { echo "SELECT COALESCE(string_agg(finding || ':' || task_name || '>' || dependency || ':' || COALESCE(table_name, '-'), ',' ORDER BY 1), '')
-                        FROM pgflow.lineage_check('${1//\'/\'\'}'::jsonb)"; }
+                        FROM conduit.lineage_check('${1//\'/\'\'}'::jsonb)"; }
 NOVO="[$(t ln_n_raw load_raw),$(t ln_n_stg build_stg)]"
 expect_value "spec de um DAG nunca deployado: dependência faltando" "MISSING_DEPENDENCY:ln_n_stg>ln_n_raw:t_lin.raw" \
     "$(findings_spec "$(spec ln_novo "$NOVO" '"allow_disconnected": true')")"
-expect_value "… sem criar versão" "0" "SELECT count(*) FROM pgflow.versions WHERE dag_name = 'ln_novo'"
+expect_value "… sem criar versão" "0" "SELECT count(*) FROM conduit.versions WHERE dag_name = 'ln_novo'"
 expect_value "formato legado (array de tasks)" "MISSING_DEPENDENCY:ln_n_stg>ln_n_raw:t_lin.raw" "$(findings_spec "$NOVO")"
 expect_value "orquestrador com o atalho trigger, fora de ordem" "MISSING_DAG_ORDER:ln_o_r>ln_o_w:t_lin.stg" \
     "$(findings_spec "$(spec ln_orch "$ORCH_TASKS" '"allow_disconnected": true')")"
 deploy "$(spec ln_novo "$NOVO" '"allow_disconnected": true')"
 expect_value "deployado (com aviso): o spec ativo dá o mesmo achado que a consulta por nome" "true|1" \
-    "SELECT ((SELECT array_agg(f ORDER BY f) FROM pgflow.lineage_check('ln_novo') f)
+    "SELECT ((SELECT array_agg(f ORDER BY f) FROM conduit.lineage_check('ln_novo') f)
             IS NOT DISTINCT FROM
-            (SELECT array_agg(f ORDER BY f) FROM pgflow.lineage_check((SELECT spec FROM pgflow.versions
+            (SELECT array_agg(f ORDER BY f) FROM conduit.lineage_check((SELECT spec FROM conduit.versions
                                                                        WHERE dag_name = 'ln_novo' AND is_active)) f))
-           || '|' || (SELECT count(*) FROM pgflow.lineage_check('ln_novo'))"
-expect_error "spec sem tasks" 'pgflow.lineage_check: spec sem "tasks"' "SELECT * FROM pgflow.lineage_check('{\"name\": \"x\"}'::jsonb)"
+           || '|' || (SELECT count(*) FROM conduit.lineage_check('ln_novo'))"
+expect_error "spec sem tasks" 'conduit.lineage_check: spec sem "tasks"' "SELECT * FROM conduit.lineage_check('{\"name\": \"x\"}'::jsonb)"
 
 reset_dags "${DAGS[@]}"
 sql "DROP SCHEMA t_lin CASCADE" >/dev/null

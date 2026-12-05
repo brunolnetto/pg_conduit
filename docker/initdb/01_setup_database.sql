@@ -1,2 +1,2 @@
 -- Executado na primeira inicialização do container (volume vazio).
-\i /pgflow/scripts/setup_database.sql
+\i /pg_conduit/scripts/setup_database.sql

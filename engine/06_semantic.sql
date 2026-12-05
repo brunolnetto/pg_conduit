@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 06_semantic
+-- pg_conduit engine — 06_semantic
 -- ==============================================================================
 -- Schema dag_semantic: relatórios (oncall, weekly, SLA mensal, version impact),
 -- views complementares, vw_master e dashboard_config.

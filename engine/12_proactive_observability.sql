@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 12_proactive_observability
+-- pg_conduit engine — 12_proactive_observability
 -- ==============================================================================
 -- v_queue_depth_timeline, v_throughput_metrics, alert_log,
 -- fn_check_alerts (+ job pg_cron) e v_alert_log.

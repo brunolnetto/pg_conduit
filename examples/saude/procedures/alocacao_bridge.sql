@@ -58,6 +58,6 @@ BEGIN
     WHERE f.data_consulta = p_data
     GROUP BY f.data_consulta, d.codigo_cid, d.descricao;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;

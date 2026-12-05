@@ -51,7 +51,7 @@ bad "layer e medallion_layer com valores diferentes são recusados" \
     'declara "layer" \("Silver"\) e "medallion_layer" \("GOLD"\) com valores diferentes' \
     "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t.ok","layer":"Silver","medallion_layer":"GOLD"}]')"
 expect_ok "layer e medallion_layer com o mesmo valor (caixa diferente) são aceitos" \
-    "SELECT pgflow.validate_spec('$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t.ok","layer":"gold","medallion_layer":"GOLD"}]')')"
+    "SELECT conduit.validate_spec('$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t.ok","layer":"gold","medallion_layer":"GOLD"}]')')"
 
 section "call_fn"
 bad "call_fn sem schema é recusado" 'call_fn "ok" \(task "sv_bad_a"\) deve ter a forma "schema.rotina"' \
@@ -91,7 +91,7 @@ deploy "$(spec sv_args '[
   {"task_name":"sv_args_sql","call_fn":"t.echo","call_args":[{"sql":"$1::date - 1"},"upper('"'"'abc'"'"')",{"literal":null}],"dependencies":["sv_args_literal"]},
   {"task_name":"sv_args_scalar","call_fn":"t.typed","call_args":["$1",7,true],"dependencies":["sv_args_literal"]}
 ]')"
-expect_ok "run com literal, sql, null, número e booleano" "CALL pgflow.run('sv_args', '2024-03-10')"
+expect_ok "run com literal, sql, null, número e booleano" "CALL conduit.run('sv_args', '2024-03-10')"
 expect_value "literal com aspas e ; é passado como texto (sem injeção)" "it's; DROP TABLE t.log|42" \
     "SELECT a || '|' || b FROM t.log WHERE task = 'echo' AND run_date = '2024-03-10'"
 expect_value "{\"sql\": ...} substitui \$1 e é avaliado" "upper=ABC|b=" \
@@ -139,7 +139,7 @@ CHSPEC='{"name":"x","tasks":[{"task_name":"a","call_fn":"t.ok"},
   {"task_name":"x","call_fn":"t.with_filter","call_args":["$1","$chunk_filter"],"dependencies":["a"],"chunk_config":{"column":"id","method":"hash","buckets":2}},
   {"task_name":"z","trigger":"outro","dependencies":["x","a"]}]}'
 expect_value "chunk_config expande em N sub-tasks com as deps do pai; dependentes passam a esperar todos os chunks" \
-    "1:a:{}:t.ok:|2:x_chunk_0:{a}:t.with_filter:x/0|3:x_chunk_1:{a}:t.with_filter:x/1|4:z:{x_chunk_0,x_chunk_1,a}:pgflow.trigger_dag:" \
+    "1:a:{}:t.ok:|2:x_chunk_0:{a}:t.with_filter:x/0|3:x_chunk_1:{a}:t.with_filter:x/1|4:z:{x_chunk_0,x_chunk_1,a}:conduit.trigger_dag:" \
     "SELECT string_agg(task_order || ':' || task_name || ':' || dependencies::text || ':' || call_fn || ':' ||
                        COALESCE(parent_task || '/' || chunk_index, ''), '|' ORDER BY task_order)
      FROM dag_engine.fn_spec_task_rows('$CHSPEC')"
@@ -167,7 +167,7 @@ expect_value "fn_cron_field_int extrai minuto/hora inteiros e ignora o resto" "3
                       COALESCE(dag_engine.fn_cron_field_int(NULL, 1)::text, ''))"
 deploy "$(spec sv_sched '[{"task_name":"sv_sched_a","call_fn":"t.ok"}]' '"schedule": "0 2 * * mon-fri"')"
 expect_value "schedule válido é gravado na versão" "0 2 * * mon-fri" \
-    "SELECT schedule FROM pgflow.versions WHERE dag_name = 'sv_sched' AND is_active"
+    "SELECT schedule FROM conduit.versions WHERE dag_name = 'sv_sched' AND is_active"
 
 section "Conectividade e ciclos"
 bad "componentes desconexos são recusados com dica" 'componentes desconexos. Tasks isoladas: sv_disc_b' \
@@ -177,8 +177,8 @@ expect_error "dica menciona allow_disconnected" 'allow_disconnected' \
 expect_ok "fn_validate_single_graph aceita grafo conexo" \
     "SELECT dag_engine.fn_validate_single_graph('{\"tasks\":[{\"task_name\":\"a\"},{\"task_name\":\"b\",\"dependencies\":[\"a\"]}]}')"
 deploy "$(spec sv_disc '[{"task_name":"sv_disc_a","call_fn":"t.ok"},{"task_name":"sv_disc_b","call_fn":"t.ok"}]' '"allow_disconnected": true')"
-expect_ok "allow_disconnected: true permite cadeias independentes" "CALL pgflow.run('sv_disc', '2024-03-01')"
-expect_value "as duas cadeias rodaram" "2" "SELECT tasks_succeeded FROM pgflow.runs WHERE dag_name = 'sv_disc'"
+expect_ok "allow_disconnected: true permite cadeias independentes" "CALL conduit.run('sv_disc', '2024-03-01')"
+expect_value "as duas cadeias rodaram" "2" "SELECT tasks_succeeded FROM conduit.runs WHERE dag_name = 'sv_disc'"
 bad "ciclo entre duas tasks é recusado" 'Acyclic DAG Error: Cyclic dependency detected' \
     "$(spec sv_cycle '[{"task_name":"sv_cycle_a","call_fn":"t.ok","dependencies":["sv_cycle_b"]},{"task_name":"sv_cycle_b","call_fn":"t.ok","dependencies":["sv_cycle_a"]}]')"
 bad "auto-dependência é recusada" 'Acyclic DAG Error: sv_cycle_a cannot depend on itself' \
@@ -188,11 +188,11 @@ expect_value "spec com ciclo não deixa tasks gravadas" "0" \
 
 section "Rotinas aceitas como call_fn"
 deploy "$(spec sv_fn '[{"task_name":"sv_fn_a","call_fn":"t.fn_ok"}]')"
-expect_ok "função (não procedure) como call_fn roda" "CALL pgflow.run('sv_fn', '2024-03-02')"
+expect_ok "função (não procedure) como call_fn roda" "CALL conduit.run('sv_fn', '2024-03-02')"
 expect_value "função foi chamada com a data da run" "1" \
     "SELECT COUNT(*) FROM t.log WHERE task = 'fn_ok' AND run_date = '2024-03-02'"
 deploy "$(spec sv_noop '[{"task_name":"sv_noop_a","call_fn":"dag_engine.proc_noop"}]')"
-expect_ok "dag_engine.proc_noop serve como task de orquestração" "CALL pgflow.run('sv_noop', '2024-03-02')"
+expect_ok "dag_engine.proc_noop serve como task de orquestração" "CALL conduit.run('sv_noop', '2024-03-02')"
 expect_value "procedure_call é derivado de call_fn (trigger)" "CALL dag_engine.proc_noop(\$1)" \
     "SELECT procedure_call FROM dag_engine.tasks WHERE task_name = 'sv_noop_a'"
 
@@ -223,7 +223,7 @@ expect_ok "procedure e função de 0 parâmetros sem call_args são aceitas" \
 expect_value "call_args resolvidos gravados em dag_engine.tasks" \
     'sv_arity_fzero:[]|sv_arity_opt:["$1"]|sv_arity_ov:["$1"]|sv_arity_zero:[]' \
     "SELECT string_agg(task_name || ':' || call_args::TEXT, '|' ORDER BY task_name) FROM dag_engine.tasks WHERE dag_name = 'sv_arity'"
-expect_ok "run com call_args resolvidos" "CALL pgflow.run('sv_arity', '2024-03-05')"
+expect_ok "run com call_args resolvidos" "CALL conduit.run('sv_arity', '2024-03-05')"
 expect_value "0 parâmetros: sem argumento; DATE DEFAULT NULL e sobrecarga f() + f(date): recebem \$1" \
     "fzero:|opt:2024-03-05|ov(date):2024-03-05|zero:" \
     "SELECT string_agg(task || ':' || COALESCE(arg, ''), '|' ORDER BY task) FROM t_ar.log"
@@ -234,15 +234,15 @@ ARITY_EXPLICIT='[{"task_name":"sv_arity_zero","call_fn":"t_ar.zero","call_args":
 expect_match "call_args [] explícito × ausente-resolvido: mesmo spec, sem versão nova" 'Spec equivalente ao ativo' \
     "$(deploy_sql "$(spec sv_arity "$ARITY_EXPLICIT" '"allow_disconnected": true')")"
 expect_value "continua uma versão só" "1" "SELECT COUNT(*) FROM dag_engine.dag_versions WHERE dag_name = 'sv_arity'"
-out=$(sql "SELECT pgflow.validate_spec('$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t_ar.txt"}]')')")
+out=$(sql "SELECT conduit.validate_spec('$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t_ar.txt"}]')')")
 if grep -qE 'WARNING: .*"sv_bad_a" não declara call_args e recebe a data da run \(\$1\) num parâmetro text de "t_ar.txt"' <<<"$out"; then
     pass "1 parâmetro não-data sem call_args: aceito com WARNING"
 else fail "1 parâmetro não-data sem call_args: aceito com WARNING" "$out"; fi
 expect_value "call_args explícito não gera WARNING" "" \
-    "SELECT pgflow.validate_spec('$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t_ar.txt","call_args":["$1"]}]')')"
+    "SELECT conduit.validate_spec('$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t_ar.txt","call_args":["$1"]}]')')"
 out=$(sql "$(deploy_sql "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t_ar.txt"}]')")")
 expect_value "o deploy avisa uma vez só (proc_load_dag_spec não repete)" "1" "SELECT $(grep -c 'WARNING: .*não declara call_args' <<<"$out")"
-sql "CALL pgflow.reset_dag('sv_bad')" >/dev/null
+sql "CALL conduit.reset_dag('sv_bad')" >/dev/null
 bad "rotina que não aceita 0 nem 1 argumento é recusada" 'não aceita 1 argumento.*|.*recebe \$1 \(a data da run\) se aceita 1 argumento, ou nenhum se aceita só 0' \
     "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t_ar.two"}]')"
 sql "DROP SCHEMA t_ar CASCADE" >/dev/null

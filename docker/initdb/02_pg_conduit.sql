@@ -1,2 +1,2 @@
 -- Executado na primeira inicialização do container, após o setup dos domínios.
-\i /pgflow/pgflow_engine.sql
+\i /pg_conduit/pg_conduit.sql

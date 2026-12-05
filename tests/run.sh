@@ -1,15 +1,15 @@
 #!/bin/bash
 # ==============================================================================
-# Suíte de testes do motor pgflow
+# Suíte de testes do motor pg_conduit
 # ==============================================================================
-#   1. Cria um banco de teste limpo (TEST_DB, padrão pgflow_test) com track_functions=all
-#   2. Carrega pgflow_engine.sql e tests/fixtures.sql
+#   1. Cria um banco de teste limpo (TEST_DB, padrão conduit_test) com track_functions=all
+#   2. Carrega pg_conduit.sql e tests/fixtures.sql
 #   3. Executa cada tests/test_*.sh (ou os passados como argumento)
 #   4. Mede a cobertura: toda rotina dos schemas do motor precisa ter sido executada
 #      e toda view precisa ser verificada por algum teste (exceções justificadas em
 #      tests/coverage_exclusions.txt)
 #
-#   PSQL="psql -h localhost -U pgflow -d pgflow" tests/run.sh
+#   PSQL="psql -h localhost -U conduit -d conduit" tests/run.sh
 #   tests/run.sh tests/test_execution.sh        # um arquivo (sem gate de cobertura)
 #   KEEP_DB=1 tests/run.sh                      # mantém o banco para inspeção
 #
@@ -22,17 +22,17 @@ PROJECT_ROOT="$(dirname "$TESTS_DIR")"
 # shellcheck source=../scripts/expand_sql.sh
 source "$PROJECT_ROOT/scripts/expand_sql.sh"
 
-CONTAINER_NAME="${CONTAINER_NAME:-pgflow_postgres}"
-BASE_PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U pgflow -d pgflow}"
-TEST_DB="${TEST_DB:-pgflow_test}"
-ENGINE_SCHEMAS="'pgflow','dag_engine','dag_medallion','dag_semantic'"
+CONTAINER_NAME="${CONTAINER_NAME:-conduit_postgres}"
+BASE_PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U conduit -d conduit}"
+TEST_DB="${TEST_DB:-conduit_test}"
+ENGINE_SCHEMAS="'conduit','dag_engine','dag_medallion','dag_semantic'"
 
 admin() { $BASE_PSQL -X -q -v ON_ERROR_STOP=1 "$@"; }
 export PSQL="$BASE_PSQL -d $TEST_DB"
 tdb() { $PSQL -X -q -v ON_ERROR_STOP=1 "$@"; }
 
 echo "==============================================="
-echo "   TESTES PGFLOW (banco: $TEST_DB)"
+echo "   TESTES PG_CONDUIT (banco: $TEST_DB)"
 echo "==============================================="
 
 admin -c "DROP DATABASE IF EXISTS $TEST_DB WITH (FORCE)" >/dev/null 2>&1
@@ -43,7 +43,7 @@ if [[ "$IS_SUPER" == "t" ]]; then
     tdb -c "ALTER DATABASE $TEST_DB SET track_functions = 'all'" >/dev/null
 fi
 
-if ! expand_sql "$PROJECT_ROOT/pgflow_engine.sql" | tdb >/dev/null 2>"$TESTS_DIR/.engine_load.log"; then
+if ! expand_sql "$PROJECT_ROOT/pg_conduit.sql" | tdb >/dev/null 2>"$TESTS_DIR/.engine_load.log"; then
     echo "❌ falha ao carregar o motor:"; grep -E "ERROR|LINE" "$TESTS_DIR/.engine_load.log" | head; exit 1
 fi
 rm -f "$TESTS_DIR/.engine_load.log"

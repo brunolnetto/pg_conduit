@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 10_async_workers
+-- pg_conduit engine — 10_async_workers
 -- ==============================================================================
 -- Colunas de rastreio assíncrono, async_workers, fn_bgw_task, topologia executável
 -- de um spec (fn_spec_task_rows, com chunking) e proc_load_dag_spec.
@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS dag_engine.async_workers (
 -- 9.4 fn_bgw_task: wrapper executado na sessão do worker (dblink) ou inline (fallback síncrono)
 -- Executa o SQL, persiste SUCCESS/PENDING(retry)/FAILED e cascade UPSTREAM_FAILED.
 -- Volume (task_instances.rows_processed), na ordem de precedência:
---   1. o total informado pela task com pgflow.report_rows(n);
+--   1. o total informado pela task com conduit.report_rows(n);
 --   2. o retorno da task, quando ela é uma função que retorna smallint/integer/bigint;
 --   3. o valor que a própria task gravou na coluna (mantido).
 -- Tentativas que falham não contam: o EXCEPTION desfaz também a configuração local.
@@ -68,17 +68,17 @@ DECLARE
     v_state       TEXT;
     v_detail      TEXT;
 BEGIN
-    -- Run corrente visível para a task (pgflow.trigger_dag liga a run filha a ela)
-    PERFORM set_config('pgflow.current_run_id', p_run_id::TEXT, true);
-    PERFORM set_config('pgflow.current_task', p_task_name, true);
-    PERFORM set_config('pgflow.rows_processed', '', true);   -- acumulado por pgflow.report_rows
-    -- Chunk corrente (pgflow.in_chunk, pgflow.chunk_window), da topologia fixada na run
+    -- Run corrente visível para a task (conduit.trigger_dag liga a run filha a ela)
+    PERFORM set_config('conduit.current_run_id', p_run_id::TEXT, true);
+    PERFORM set_config('conduit.current_task', p_task_name, true);
+    PERFORM set_config('conduit.rows_processed', '', true);   -- acumulado por conduit.report_rows
+    -- Chunk corrente (conduit.in_chunk, conduit.chunk_window), da topologia fixada na run
     SELECT ti.chunk_index, ti.chunk_config INTO v_chunk_index, v_chunk_cfg
     FROM dag_engine.task_instances ti
     WHERE ti.run_id = p_run_id AND ti.task_name = p_task_name;
-    PERFORM set_config('pgflow.chunk_index',   COALESCE(v_chunk_index::TEXT, ''), true);
-    PERFORM set_config('pgflow.chunk_buckets', COALESCE(v_chunk_cfg->>'buckets', ''), true);
-    PERFORM set_config('pgflow.chunk_method',  COALESCE(v_chunk_cfg->>'method', ''), true);
+    PERFORM set_config('conduit.chunk_index',   COALESCE(v_chunk_index::TEXT, ''), true);
+    PERFORM set_config('conduit.chunk_buckets', COALESCE(v_chunk_cfg->>'buckets', ''), true);
+    PERFORM set_config('conduit.chunk_method',  COALESCE(v_chunk_cfg->>'method', ''), true);
     IF p_sql LIKE 'SELECT %' THEN
         -- Função: o tipo do retorno decide se ele é uma contagem de linhas
         EXECUTE format('SELECT pg_typeof(r)::TEXT, r::TEXT FROM (%s) AS q(r)', p_sql)
@@ -87,7 +87,7 @@ BEGIN
         EXECUTE p_sql;
     END IF;
     v_rows := COALESCE(
-        NULLIF(current_setting('pgflow.rows_processed', true), '')::BIGINT,
+        NULLIF(current_setting('conduit.rows_processed', true), '')::BIGINT,
         CASE WHEN v_ret_type IN ('smallint', 'integer', 'bigint') THEN v_ret::BIGINT END);
 
     UPDATE dag_engine.task_instances

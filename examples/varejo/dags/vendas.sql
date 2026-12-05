@@ -5,20 +5,20 @@
 -- ==============================================================================
 
 -- Vendas: fato point-in-time (usa as dimensões do mesmo dia), acumuladas e gold
-CALL pgflow.deploy(pgflow.dag('varejo_vendas',
+CALL conduit.deploy(conduit.dag('varejo_vendas',
     description => 'Fato de vendas point-in-time, acumuladas e métricas diárias (OBT)',
     tasks => ARRAY[
-        pgflow.task('ingestao_fato_vendas', 'varejo.proc_ingestao_fato_vendas',
+        conduit.task('ingestao_fato_vendas', 'varejo.proc_ingestao_fato_vendas',
             retries => 1,
             retry_delay_seconds => 10),
-        pgflow.task('acumular_atividade', 'varejo.proc_acumular_atividade',
+        conduit.task('acumular_atividade', 'varejo.proc_acumular_atividade',
             depends_on => '{ingestao_fato_vendas}'),
-        pgflow.task('acumular_vendas_mes', 'varejo.proc_acumular_vendas_mensal',
+        conduit.task('acumular_vendas_mes', 'varejo.proc_acumular_vendas_mensal',
             depends_on => '{acumular_atividade}'),
-        pgflow.task('ingestao_gold_diaria', 'varejo.proc_ingestao_gold_diaria',
+        conduit.task('ingestao_gold_diaria', 'varejo.proc_ingestao_gold_diaria',
             depends_on => '{acumular_vendas_mes}')],
     contracts => ARRAY[
-        pgflow.contract('varejo.fato_vendas',
+        conduit.contract('varejo.fato_vendas',
             partition => 'data_venda',
             columns => '{
                 "venda_id": {"type": "integer", "not_null": true, "unique": true},
@@ -28,7 +28,7 @@ CALL pgflow.deploy(pgflow.dag('varejo_vendas',
                 "valor_total": {"type": "numeric", "min": 0}}',
             rows => '{"min": 1}',
             volume => '{"min_pct": 50, "max_pct": 200}'),
-        pgflow.contract('varejo.dim_cliente_type2',
+        conduit.contract('varejo.dim_cliente_type2',
             role => 'consumer',
             columns => '{
                 "cliente_sk": {"not_null": true, "unique": true},

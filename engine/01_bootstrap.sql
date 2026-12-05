@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 01_bootstrap
+-- pg_conduit engine — 01_bootstrap
 -- ==============================================================================
 -- Extensões (pg_cron opcional, dblink), schema dag_engine, tabela tasks,
 -- fn_build_call_sql, proc_noop, trigger anti-ciclo, table_layer_registry.
@@ -137,7 +137,7 @@ BEGIN
     END IF;
 
     -- Constrói predicado de hash modular se method=hash (token $chunk_filter, que exige
-    -- "column"; sem ela a rotina filtra sozinha com pgflow.in_chunk)
+    -- "column"; sem ela a rotina filtra sozinha com conduit.in_chunk)
     IF p_chunk_index IS NOT NULL
        AND p_chunk_config IS NOT NULL
        AND (p_chunk_config->>'method') = 'hash'

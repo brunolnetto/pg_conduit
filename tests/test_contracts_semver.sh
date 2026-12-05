@@ -100,16 +100,16 @@ expect_value "contrato igual: nada" '' "$(change "'$BASE'::JSONB")"
 
 section "Deploy"
 v() { spec cs_ver '[{"task_name":"cs_carga","call_fn":"t_cs.carga"}]' "\"contracts\": [{\"table\": \"t_cs.fato\", \"partition\": \"d\", $1}]"; }
-tag() { echo "SELECT version FROM pgflow.versions WHERE dag_name = 'cs_ver' AND is_active"; }
+tag() { echo "SELECT version FROM conduit.versions WHERE dag_name = 'cs_ver' AND is_active"; }
 deploy "$(v '"rows": {"min": 1}')"
 expect_match "apertar: MINOR com aviso no deploy" 'WARNING:.*contrato\(s\) mais restrito\(s\): \[MINOR\] contrato de t_cs.fato: columns.id.not_null: — → true \(aperta\)' \
     "$(deploy_sql "$(v '"rows": {"min": 1}, "columns": {"id": {"not_null": true}}')")"
 expect_value "… v1.1.0" "v1.1.0" "$(tag)"
-expect_ok "a run passa com o contrato mais restrito" "CALL pgflow.run('cs_ver', '2024-09-01')"
+expect_ok "a run passa com o contrato mais restrito" "CALL conduit.run('cs_ver', '2024-09-01')"
 deploy "$(v '"rows": {"min": 1}')"
 expect_value "afrouxar: MAJOR" "v2.0.0" "$(tag)"
 expect_match "o diff nomeia a garantia afrouxada" '\[MAJOR\] contrato de t_cs.fato: columns.id.not_null: true → — \(afrouxa\)' \
-    "SELECT change_summary FROM pgflow.versions WHERE dag_name = 'cs_ver' AND is_active"
+    "SELECT change_summary FROM conduit.versions WHERE dag_name = 'cs_ver' AND is_active"
 out=$(sql "$(deploy_sql "$(v '"rows": {"min": 1}, "name": "cs_portao"')")" 2>&1)
 if grep -q "mais restrito" <<<"$out"; then fail "metadados não avisam" "$out"; else pass "metadados não avisam"; fi
 expect_value "name: PATCH" "v2.0.1" "$(tag)"

@@ -1,10 +1,10 @@
 -- ==============================================================================
--- pgflow — orquestrador de DAGs nativo do PostgreSQL
+-- pg_conduit — orquestrador de DAGs nativo do PostgreSQL
 -- ==============================================================================
 -- Ponto de entrada: carrega os módulos de engine/ em ordem de dependência.
 -- Idempotente: pode ser reaplicado sobre um banco existente.
 --
---   psql -v ON_ERROR_STOP=1 -f pgflow_engine.sql
+--   psql -v ON_ERROR_STOP=1 -f pg_conduit.sql
 --
 -- Execute a partir de qualquer diretório: \ir resolve caminhos relativos a este arquivo.
 -- Cada objeto é definido uma única vez, num único módulo, depois de tudo que

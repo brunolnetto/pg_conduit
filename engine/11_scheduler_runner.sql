@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 11_scheduler_runner
+-- pg_conduit engine — 11_scheduler_runner
 -- ==============================================================================
 -- proc_register_cron_job, proc_dispatch_task (dblink), coleta de workers,
 -- advisory locks, proc_run_dag (final), limpeza de órfãos, proc_clear_run, proc_reset_dag.
@@ -53,7 +53,7 @@ BEGIN
 END;
 $$;
 
--- fn_worker_dsn: DSN das sessões de worker (dispatch de tasks e pgflow.trigger_dag).
+-- fn_worker_dsn: DSN das sessões de worker (dispatch de tasks e conduit.trigger_dag).
 -- Configurável: ALTER DATABASE ... SET dag_engine.worker_dsn = 'host=... dbname=... user=...';
 -- Sem configuração, usa o socket Unix local (caminho explícito: a libpq no processo
 -- servidor não usa o default de socket).
@@ -289,12 +289,12 @@ BEGIN
     END IF;
 
     BEGIN
-        -- pgflow.parent_run_id: definido por pgflow.trigger_dag na sessão que roda o
-        -- filho, para a run já nascer ligada ao orquestrador (pgflow.prev_run_date de
+        -- conduit.parent_run_id: definido por conduit.trigger_dag na sessão que roda o
+        -- filho, para a run já nascer ligada ao orquestrador (conduit.prev_run_date de
         -- um filho sem schedule usa o do orquestrador)
         INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id, parent_run_id)
         VALUES (p_dag_name, p_data, p_run_type, v_version_id,
-                NULLIF(current_setting('pgflow.parent_run_id', true), '')::INT)
+                NULLIF(current_setting('conduit.parent_run_id', true), '')::INT)
         RETURNING run_id INTO v_run_id;
     EXCEPTION WHEN unique_violation THEN
         RAISE EXCEPTION 'Run já existe para "%" em %.', p_dag_name, p_data

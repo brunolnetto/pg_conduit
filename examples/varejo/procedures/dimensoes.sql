@@ -44,7 +44,7 @@ BEGIN
         estado = EXCLUDED.estado,
         segmento = EXCLUDED.segmento;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;
 
@@ -136,7 +136,7 @@ BEGIN
         properties = EXCLUDED.properties,
         properties_diff = EXCLUDED.properties_diff;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;
 
@@ -159,7 +159,7 @@ CREATE TABLE varejo.cliente_snapshot_diario (
 
 -- Procedure Incremental: Captura o estado atual do OLTP como uma "foto" do dia.
 -- Idempotente via ON CONFLICT (reprocessar o dia = sobrescrever a foto).
--- Pronta para chunking hash (tour/05_chunking.sql): pgflow.in_chunk(cliente_id) deixa
+-- Pronta para chunking hash (tour/05_chunking.sql): conduit.in_chunk(cliente_id) deixa
 -- passar só os clientes do chunk corrente, e é true quando a task não é particionada.
 DROP PROCEDURE IF EXISTS varejo.proc_snapshot_clientes(DATE, TEXT);
 CREATE OR REPLACE PROCEDURE varejo.proc_snapshot_clientes(p_data DATE)
@@ -172,13 +172,13 @@ BEGIN
         (cliente_id, data_snapshot, nome, estado, segmento)
     SELECT cliente_id, p_data, nome, estado, segmento
     FROM varejo.origem_cliente
-    WHERE pgflow.in_chunk(cliente_id)
+    WHERE conduit.in_chunk(cliente_id)
     ON CONFLICT (cliente_id, data_snapshot) DO UPDATE SET
         nome     = EXCLUDED.nome,
         estado   = EXCLUDED.estado,
         segmento = EXCLUDED.segmento;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;
 
@@ -265,7 +265,7 @@ BEGIN
                       || 'de examples/ (varejo_dimensoes).';
     END IF;
 
-    PERFORM pgflow.report_rows(v_vigentes);
+    PERFORM conduit.report_rows(v_vigentes);
 END;
 $$;
 
@@ -317,6 +317,6 @@ BEGIN
         categoria_atual = EXCLUDED.categoria_atual,
         nome_produto = EXCLUDED.nome_produto;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;

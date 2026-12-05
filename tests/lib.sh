@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# Biblioteca dos testes do pgflow — carregada por cada tests/test_*.sh
+# Biblioteca dos testes do pg_conduit — carregada por cada tests/test_*.sh
 # ==============================================================================
 # Cada chamada abre uma sessão psql nova (um comando por sessão), como um usuário
 # faria: assim procedures com COMMIT interno rodam fora de bloco de transação.
@@ -9,7 +9,7 @@
 # ==============================================================================
 set -uo pipefail
 
-: "${PSQL:?defina PSQL (ex.: psql -h localhost -U pgflow -d pgflow_test)}"
+: "${PSQL:?defina PSQL (ex.: psql -h localhost -U conduit -d conduit_test)}"
 TESTS_PASSED=0
 TESTS_FAILED=0
 FAILED_NAMES=()
@@ -68,11 +68,11 @@ spec() {
     else printf '{"name": "%s", "tasks": %s}' "$1" "$2"; fi
 }
 # deploy_sql <manifest-json> → texto do CALL (aspas simples do JSON são escapadas)
-deploy_sql() { printf "CALL pgflow.deploy('%s')" "${1//\'/\'\'}"; }
+deploy_sql() { printf "CALL conduit.deploy('%s')" "${1//\'/\'\'}"; }
 deploy()     { sql "$(deploy_sql "$1")" >/dev/null || { echo "deploy falhou: $1" >&2; sql "$(deploy_sql "$1")" >&2; }; }
 
 # Remove os DAGs de teste indicados (estado do motor) — ignora inexistentes
-reset_dags() { local d; for d in "$@"; do sql "CALL pgflow.reset_dag('$d')" >/dev/null; done; }
+reset_dags() { local d; for d in "$@"; do sql "CALL conduit.reset_dag('$d')" >/dev/null; done; }
 
 finish() {
     echo "    → $TESTS_PASSED ok, $TESTS_FAILED falha(s)"

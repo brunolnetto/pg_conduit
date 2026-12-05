@@ -1,4 +1,4 @@
-# pgflow
+# pg_conduit
 
 Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in SQL/PLpgSQL, with built-in observability layers (Medallion: Bronze/Silver/Gold) and semantic reporting.
 
@@ -18,7 +18,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - [Prerequisites](#prerequisites)
 - [Quick Start](#quick-start)
 - [Core Schemas](#core-schemas)
-- [Public API (`pgflow` schema)](#public-api-pgflow-schema)
+- [Public API (`conduit` schema)](#public-api-conduit-schema)
 - [Validation / Testing](#validation--testing)
 - [Async Execution Notes](#async-execution-notes)
 - [Important Caveats](#important-caveats)
@@ -29,7 +29,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 
 ## Architecture Overview
 
-`pgflow` is centered around three schema layers:
+`pg_conduit` is centered around three schema layers:
 
 1. **`dag_engine`**  
    Core orchestration engine:
@@ -54,7 +54,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 
 ```text
 .
-├── pgflow_engine.sql           # Entry point: loads engine/ modules in dependency order (idempotent)
+├── pg_conduit.sql           # Entry point: loads engine/ modules in dependency order (idempotent)
 ├── engine/
 │   ├── 01_bootstrap.sql        # Extensions, dag_engine schema, tasks, call builder, cycle guard
 │   ├── 02_runtime_tables.sql   # dag_runs, task_instances, state_transitions, dag_versions
@@ -68,7 +68,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 10_async_workers.sql    # Worker wrapper, spec → task rows (chunking), proc_load_dag_spec
 │   ├── 11_scheduler_runner.sql # pg_cron registration, dblink dispatch, proc_run_dag, clear run
 │   ├── 12_proactive_observability.sql  # Queue depth, throughput, alerts
-│   ├── 13_public_api.sql       # pgflow schema: the public, documented API
+│   ├── 13_public_api.sql       # pg_conduit schema: the public, documented API
 │   └── 14_data_contracts.sql   # Data contracts: deploy checks, gate tasks, results
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
 │   ├── <domain>/
@@ -106,7 +106,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
   - `pg_cron` (optional: automatic scheduling; without it, DAGs run only when called)
 
 > `pg_cron` must be present in `shared_preload_libraries`, and `cron.database_name`
-> must point to the pgflow database. The `Dockerfile` already configures both.
+> must point to the pg_conduit database. The `Dockerfile` already configures both.
 
 ---
 
@@ -119,24 +119,49 @@ docker compose up -d --build
 ```
 
 From `docker-compose.yaml`:
-- Container: `pgflow_postgres`
-- Database: `pgflow`
-- User: `pgflow`
-- Password: `pgflow`
-- Host port: `5432` (set `PGFLOW_PORT` to use another one, e.g. `PGFLOW_PORT=55432 docker compose up -d --build`
+- Container: `conduit_postgres`
+- Database: `conduit`
+- User: `conduit`
+- Password: `conduit`
+- Host port: `5432` (set `CONDUIT_PORT` to use another one, e.g. `CONDUIT_PORT=55432 docker compose up -d --build`
   when a local PostgreSQL already listens on 5432)
 
-The repository is mounted read-only at `/pgflow`. On the **first** start (empty volume)
+The repository is mounted read-only at `/pg_conduit`. On the **first** start (empty volume)
 the container runs `scripts/setup_database.sql` (raw data + procedures of every
-domain) and then `pgflow_engine.sql`.
+domain) and then `pg_conduit.sql`.
 To re-run initialization from scratch: `docker compose down -v && docker compose up -d --build`
 (`-v` deletes the volume: runs, versions and telemetry are lost).
 
 ### Upgrading an existing environment
 
+#### From pgflow
+
+This project was called **pgflow** until December 2026; it was renamed to avoid clashing
+with other PostgreSQL projects of the same name. The public API moved from the `pgflow`
+schema to `conduit` (`pgflow.deploy` → `conduit.deploy`, and so on), the runtime GUCs
+from `pgflow.*` to `conduit.*`, the entry point from `pgflow_engine.sql` to
+`pg_conduit.sql`, and the Docker names from `pgflow` to `conduit` (container
+`conduit_postgres`, database and user `conduit`, volume `<project>_conduit_data`).
+
+With Docker, `docker compose up -d --build` creates a **fresh** environment next to the
+old `pgflow_postgres` (the examples rebuild themselves from their raw seeds). For a
+database you want to keep, upgrade it in place:
+
+```bash
+psql -v ON_ERROR_STOP=1 -f pg_conduit.sql                   # creates the conduit schema
+psql -v ON_ERROR_STOP=1 -f scripts/migrate_from_pgflow.sql  # one-time migration
+```
+
+The migration rewrites `pgflow.trigger_dag` in the stored specs, tasks and run history
+(redeploying the converted manifest then reports an identical spec, no new version),
+drops the `pgflow` schema and warns about every routine of yours that still calls
+`pgflow.*` (`report_rows`, `in_chunk`, `run_date`...): recreate those with `conduit.*`.
+
+#### From curso_modelagem
+
 Older checkouts created the container `curso_modelagem_postgres` (database
 `curso_modelagem`, user `aluno`) on the volume `<project>_postgres_data`. The volume is
-now `<project>_pgflow_data` (`<project>` is the compose project name, by default the
+now `<project>_conduit_data` (`<project>` is the compose project name, by default the
 checkout directory), so a plain `docker compose up -d --build` replaces the container and
 initializes a **fresh** database; `validate_all.sh` explains what to do if it still finds
 the old names.
@@ -159,8 +184,8 @@ docker compose up -d --build
 
 # after: deploy each spec again
 while read -r spec; do
-  echo "CALL pgflow.deploy(:'spec', 'migrated from the previous environment');" |
-    docker exec -i pgflow_postgres psql -U pgflow -d pgflow -v ON_ERROR_STOP=1 -v spec="$spec"
+  echo "CALL conduit.deploy(:'spec', 'migrated from the previous environment');" |
+    docker exec -i conduit_postgres psql -U conduit -d conduit -v ON_ERROR_STOP=1 -v spec="$spec"
 done < dag_specs.jsonl
 ```
 
@@ -180,12 +205,12 @@ with several DAGs, coordinated by an orchestrator DAG whose tasks trigger the ot
 | `social` | `social_grafo`, `social_recomendacoes`; orchestrator `social_diario` | Social OLTP → graph (vertices, edges, validation) → influencers, recommendations, connection suggestions |
 
 ```bash
-docker exec -i pgflow_postgres \
-  psql -U pgflow -d pgflow -v ON_ERROR_STOP=1 -f /pgflow/examples/run_all.sql
+docker exec -i conduit_postgres \
+  psql -U conduit -d conduit -v ON_ERROR_STOP=1 -f /pg_conduit/examples/run_all.sql
 ```
 
 `run_all.sql` rebuilds each domain from its raw seed; `examples/<domain>/run_all.sql` runs
-one. Each `dags/_all.sql` starts with `pgflow.reset_dag` for its own DAGs, so domains can be
+one. Each `dags/_all.sql` starts with `conduit.reset_dag` for its own DAGs, so domains can be
 re-run independently without touching other DAGs. Details: [`examples/README.md`](examples/README.md).
 
 To diagnose any DAG (an example or your own) through the public API:
@@ -202,11 +227,11 @@ psql -v dag=varejo_diario -f examples/diagnostico.sql
 
 ### Without Docker
 
-`pgflow_engine.sql` and `run_all.sql` use `\ir`, so they work from any directory:
+`pg_conduit.sql` and `run_all.sql` use `\ir`, so they work from any directory:
 
 ```bash
-export PGHOST=localhost PGUSER=pgflow PGDATABASE=pgflow
-psql -v ON_ERROR_STOP=1 -f pgflow_engine.sql
+export PGHOST=localhost PGUSER=conduit PGDATABASE=conduit
+psql -v ON_ERROR_STOP=1 -f pg_conduit.sql
 psql -v ON_ERROR_STOP=1 -f examples/run_all.sql
 ```
 
@@ -226,46 +251,46 @@ psql -v ON_ERROR_STOP=1 -f examples/run_all.sql
 
 ---
 
-## Public API (`pgflow` schema)
+## Public API (`conduit` schema)
 
-The `pgflow` schema is the stable, documented interface (`\df+ pgflow.*` shows each
+The `conduit` schema is the stable, documented interface (`\df+ conduit.*` shows each
 routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are internal; the
 `dag_engine.proc_*` procedures keep working for compatibility.
 
 | Action | Call |
 |---|---|
 | Write a task routine (signature, idempotency, volume, chunking) | see [Writing a task](#writing-a-task) |
-| Validate and publish a manifest (automatic semver) | `CALL pgflow.deploy(spec jsonb, summary text DEFAULT NULL)` |
-| Build the manifest in SQL instead of JSON | `pgflow.dag(name, tasks => ARRAY[pgflow.task(...), pgflow.trigger(...)], contracts => ARRAY[pgflow.contract(...)])`, see [Writing the manifest in SQL](#writing-the-manifest-in-sql) |
-| Dry-run validation, writes nothing | `SELECT pgflow.validate_spec(spec jsonb)` |
-| Run one date (default: yesterday) | `CALL pgflow.run(dag_name, run_date, show_progress => false, raise_on_failure => true)` |
-| Backfill a range (inclusive) | `CALL pgflow.catchup(dag_name, date_from, date_to, show_progress => false, version_id => NULL)` |
-| Remove one run to reprocess it | `CALL pgflow.clear_run(dag_name, run_date)` |
-| Remove all state of one DAG | `CALL pgflow.reset_dag(dag_name)` |
+| Validate and publish a manifest (automatic semver) | `CALL conduit.deploy(spec jsonb, summary text DEFAULT NULL)` |
+| Build the manifest in SQL instead of JSON | `conduit.dag(name, tasks => ARRAY[conduit.task(...), conduit.trigger(...)], contracts => ARRAY[conduit.contract(...)])`, see [Writing the manifest in SQL](#writing-the-manifest-in-sql) |
+| Dry-run validation, writes nothing | `SELECT conduit.validate_spec(spec jsonb)` |
+| Run one date (default: yesterday) | `CALL conduit.run(dag_name, run_date, show_progress => false, raise_on_failure => true)` |
+| Backfill a range (inclusive) | `CALL conduit.catchup(dag_name, date_from, date_to, show_progress => false, version_id => NULL)` |
+| Remove one run to reprocess it | `CALL conduit.clear_run(dag_name, run_date)` |
+| Remove all state of one DAG | `CALL conduit.reset_dag(dag_name)` |
 | Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
-| Report rows processed, from inside a task | `PERFORM pgflow.report_rows(n)` |
-| Run date, from inside a task (error outside a run) | `pgflow.run_date()` |
-| Previous scheduled date, from inside a task | `pgflow.prev_run_date(d DEFAULT pgflow.run_date())` |
-| Current run / DAG, from inside a task (NULL outside a run) | `pgflow.run_id()`, `pgflow.dag_name()` |
-| Filter the current chunk, from inside a chunked task | `pgflow.in_chunk(value)`, `pgflow.chunk_window()` |
+| Report rows processed, from inside a task | `PERFORM conduit.report_rows(n)` |
+| Run date, from inside a task (error outside a run) | `conduit.run_date()` |
+| Previous scheduled date, from inside a task | `conduit.prev_run_date(d DEFAULT conduit.run_date())` |
+| Current run / DAG, from inside a task (NULL outside a run) | `conduit.run_id()`, `conduit.dag_name()` |
+| Filter the current chunk, from inside a chunked task | `conduit.in_chunk(value)`, `conduit.chunk_window()` |
 
 | Query | Returns |
 |---|---|
-| `pgflow.dags` | one row per DAG: active version, schedule, task count, last run |
-| `pgflow.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id` |
-| `pgflow.versions` | version history with the published spec |
-| `pgflow.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
-| `pgflow.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
-| `pgflow.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
-| `pgflow.report(dag_name)` | on-call summary of the latest run: status, failures, retries, SLA breaches, anomalies |
-| `pgflow.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly |
-| `pgflow.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score and label |
-| `pgflow.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
-| `pgflow.diff_versions(dag_name)` | the diff between the two latest versions |
-| `pgflow.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
-| `pgflow.contract_results` | every contract check of every run: status, failing rows, detail |
-| `pgflow.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
-| `pgflow.lineage_check(dag_name)`, `pgflow.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
+| `conduit.dags` | one row per DAG: active version, schedule, task count, last run |
+| `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id` |
+| `conduit.versions` | version history with the published spec |
+| `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
+| `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
+| `conduit.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
+| `conduit.report(dag_name)` | on-call summary of the latest run: status, failures, retries, SLA breaches, anomalies |
+| `conduit.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly |
+| `conduit.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score and label |
+| `conduit.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
+| `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
+| `conduit.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
+| `conduit.contract_results` | every contract check of every run: status, failing rows, detail |
+| `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
+| `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
 `diff_versions(dag_name)`) filter by DAG; for an orchestrator they include the DAGs it
@@ -274,7 +299,7 @@ triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 ### Manifest
 
 ```sql
-CALL pgflow.deploy('{
+CALL conduit.deploy('{
   "name": "daily_sales",
   "description": "D-1 sales load",
   "schedule": "0 2 * * *",
@@ -289,9 +314,9 @@ CALL pgflow.deploy('{
   ]
 }', 'initial deploy');
 
-CALL pgflow.run('daily_sales', '2024-05-04');
-CALL pgflow.catchup('daily_sales', '2024-05-01', '2024-05-31');
-SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
+CALL conduit.run('daily_sales', '2024-05-04');
+CALL conduit.catchup('daily_sales', '2024-05-01', '2024-05-31');
+SELECT * FROM conduit.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 ```
 
 | Key | Meaning |
@@ -301,16 +326,16 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 | `contracts` | data contracts on the tables the DAG writes, checked at deploy and on every run, see [Data contracts](#data-contracts) |
 | `lineage_check` | `"warn"` (default), `"strict"` or `"off"`: how the deploy treats `dependencies` that disagree with the tables the routines read and write, see [Dependencies and table lineage](#dependencies-and-table-lineage) |
 | `tasks[].task_name`, `tasks[].call_fn` *(required; `call_fn` unless `trigger`)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique within the DAG; other DAGs may reuse it (see [Versions and runs](#versions-and-runs)) |
-| `tasks[].trigger` | name of a DAG to run for the same date (DAG of DAGs), instead of `call_fn`/`call_args`. Shorthand for `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1"]`; cannot be combined with `call_fn`, `call_args` or `chunk_config` |
+| `tasks[].trigger` | name of a DAG to run for the same date (DAG of DAGs), instead of `call_fn`/`call_args`. Shorthand for `"call_fn": "conduit.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1"]`; cannot be combined with `call_fn`, `call_args` or `chunk_config` |
 | `tasks[].call_args` | when omitted, resolved from the routine's arity: `["$1"]` (the run date) if it accepts one argument, `[]` if it accepts only zero (a `WARNING` flags a single non-date parameter). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
 | `tasks[].dependencies` | names of tasks of the same DAG |
 | `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
-| `tasks[].layer` | layer shown in the diagrams (`pgflow.mermaid`, `vw_topological_sort`). Precedence, the same for the active version and historical ones: `layer` → the layer of the table the task writes (`dag_engine.table_layer_registry`) → `ORCHESTRATION`. `Bronze`/`Silver`/`Gold`/`Semantic` are matched case-insensitively; other values are kept as written. Set it only to override the registry. `medallion_layer` is a deprecated synonym (accepted with a `WARNING`; both with different values is an error) |
-| `tasks[].chunk_config` | `{"buckets" (2–64, default 4), "method": "hash" \| "range" (default)}`: the task runs as N parallel chunks. The routine filters its own rows with `pgflow.in_chunk(<column>)` (`hash`) or `<timestamp> <@ pgflow.chunk_window()` (`range`), see [Chunking](#chunking). The older form still works: `$chunk_filter` (needs `"column"`) or `$range_start`/`$range_end` in `call_args` |
+| `tasks[].layer` | layer shown in the diagrams (`conduit.mermaid`, `vw_topological_sort`). Precedence, the same for the active version and historical ones: `layer` → the layer of the table the task writes (`dag_engine.table_layer_registry`) → `ORCHESTRATION`. `Bronze`/`Silver`/`Gold`/`Semantic` are matched case-insensitively; other values are kept as written. Set it only to override the registry. `medallion_layer` is a deprecated synonym (accepted with a `WARNING`; both with different values is an error) |
+| `tasks[].chunk_config` | `{"buckets" (2–64, default 4), "method": "hash" \| "range" (default)}`: the task runs as N parallel chunks. The routine filters its own rows with `conduit.in_chunk(<column>)` (`hash`) or `<timestamp> <@ conduit.chunk_window()` (`range`), see [Chunking](#chunking). The older form still works: `$chunk_filter` (needs `"column"`) or `$range_start`/`$range_end` in `call_args` |
 
 #### Writing the manifest in SQL
 
-`pgflow.dag`, `pgflow.task`, `pgflow.trigger` and `pgflow.contract` build the same JSON
+`conduit.dag`, `conduit.task`, `conduit.trigger` and `conduit.contract` build the same JSON
 from named parameters, so you don't write JSON inside a SQL string. They only assemble
 the manifest: each emits just the keys you pass, the JSON is still what gets versioned,
 and validation still happens at deploy. The same DAG written either way is the same
@@ -321,7 +346,7 @@ version: deploying one over the other reports `Spec idêntico ao ativo` and crea
 <tr><td>
 
 ```sql
-CALL pgflow.deploy('{
+CALL conduit.deploy('{
   "name": "daily_sales",
   "schedule": "0 2 * * *",
   "tasks": [
@@ -347,19 +372,19 @@ CALL pgflow.deploy('{
 </td><td>
 
 ```sql
-CALL pgflow.deploy(pgflow.dag('daily_sales',
+CALL conduit.deploy(conduit.dag('daily_sales',
   schedule => '0 2 * * *',
   tasks => ARRAY[
-    pgflow.task('sales_extract',
+    conduit.task('sales_extract',
                 'sales.extract'),
-    pgflow.task('sales_load', 'sales.load',
+    conduit.task('sales_load', 'sales.load',
       depends_on => '{sales_extract}',
       retries => 2),
-    pgflow.trigger('run_reports',
+    conduit.trigger('run_reports',
                    'reports_daily',
       depends_on => '{sales_load}')],
   contracts => ARRAY[
-    pgflow.contract('sales.fact_sales',
+    conduit.contract('sales.fact_sales',
       partition => 'sale_date',
       unique_key => '{sale_id}',
       rows => '{"min": 1}')]));
@@ -372,11 +397,11 @@ Parameters are named after the manifest keys, except where SQL needs another nam
 
 | Function | Parameter | Manifest key |
 |---|---|---|
-| `pgflow.task`, `pgflow.trigger` | `depends_on text[]` | `dependencies` |
-| `pgflow.task`, `pgflow.trigger` | `retries` | `max_retries` |
-| `pgflow.trigger` | `dag` (2nd argument) | `trigger` |
-| `pgflow.contract` | `table_name` (1st argument) | `table` |
-| `pgflow.contract` | `unique_key text[]` | `unique` |
+| `conduit.task`, `conduit.trigger` | `depends_on text[]` | `dependencies` |
+| `conduit.task`, `conduit.trigger` | `retries` | `max_retries` |
+| `conduit.trigger` | `dag` (2nd argument) | `trigger` |
+| `conduit.contract` | `table_name` (1st argument) | `table` |
+| `conduit.contract` | `unique_key text[]` | `unique` |
 
 Nested values stay JSON: `call_args`, `chunk_config`, and the contract's `columns`,
 `rows`, `volume`, `freshness` and `expressions`. All the DAGs in `examples/` are written
@@ -385,7 +410,7 @@ key without a parameter fails the suite.
 
 ### Validation happens at deploy time
 
-`pgflow.deploy` (and `pgflow.validate_spec`) check the whole manifest before writing
+`conduit.deploy` (and `conduit.validate_spec`) check the whole manifest before writing
 anything, and reject with a message naming the task and the fix:
 
 - unknown keys (e.g. `depends_on`), wrong types, missing `name`/`task_name`/`call_fn`
@@ -396,9 +421,9 @@ anything, and reject with a message naming the task and the fix:
 - dependencies that are not tasks of the same spec, duplicate task names, task names
   owned by another DAG, cycles, disconnected graphs;
 - DAG of DAGs tasks whose child DAG does not exist, that trigger their own DAG or close
-  a cycle across DAGs, and `pgflow.trigger_dag` calls without a literal child DAG;
+  a cycle across DAGs, and `conduit.trigger_dag` calls without a literal child DAG;
 - invalid `chunk_config`, or a chunked task whose routine does not receive the chunk (no
-  direct call to `pgflow.in_chunk` / `pgflow.chunk_window` in its body, and no token in `call_args`);
+  direct call to `conduit.in_chunk` / `conduit.chunk_window` in its body, and no token in `call_args`);
 - an invalid `schedule` (checked even without pg_cron);
 - `contracts` that disagree with the catalog (missing table or column, a `type` that is not
   the column's, `min`/`max` that do not cast, invalid regex, `expressions` that do not
@@ -408,12 +433,12 @@ anything, and reject with a message naming the task and the fix:
 
 A redeploy that changes nothing (or only task order, explicit defaults or `trigger` written
 in the long form) creates no version: versions are compared on the normalized spec, while
-`pgflow.versions` keeps the manifest as written.
+`conduit.versions` keeps the manifest as written.
 
 ### Dependencies and table lineage
 
 `dependencies` are declared, not inferred. The deploy checks them against the tables each
-routine reads and writes (the same lineage `pgflow.mermaid` draws, parsed from the
+routine reads and writes (the same lineage `conduit.mermaid` draws, parsed from the
 routine body):
 
 - **Missing dependency** (`MISSING_DEPENDENCY`): a task reads a table that another task of
@@ -426,8 +451,8 @@ routine body):
 
 With `"lineage_check": "warn"` (the default) the first two are a `WARNING`; with
 `"strict"` they reject the deploy; `"off"` skips the check. Changing it is a PATCH
-version. `SELECT * FROM pgflow.lineage_check('daily_sales')` lists the findings of the
-active version; `pgflow.lineage_check(spec::jsonb)` does the same for a spec that isn't
+version. `SELECT * FROM conduit.lineage_check('daily_sales')` lists the findings of the
+active version; `conduit.lineage_check(spec::jsonb)` does the same for a spec that isn't
 deployed yet (while writing the DAG, or in CI before the deploy).
 
 To keep false positives out:
@@ -443,12 +468,12 @@ To keep false positives out:
 The parser is regex based. It does not see table names built in dynamic SQL
 (`format('%I', ...)`), resolves unqualified names to `public` regardless of
 `search_path`, follows nothing through other routines a task calls, and gives no
-lineage for overloaded routines or the engine's own (`pgflow.*`, `dag_engine.*`). Child
+lineage for overloaded routines or the engine's own (`conduit.*`, `dag_engine.*`). Child
 DAGs deployed after their orchestrator are checked on the orchestrator's next deploy.
 
 #### Why dependencies are explicit
 
-dbt infers the graph from `ref()`. pgflow could infer it from the same lineage, but the
+dbt infers the graph from `ref()`. pg_conduit could infer it from the same lineage, but the
 lineage is a regex reading of routine bodies, and measured on the 10 DAGs in `examples/`
 (40 tasks) it would build the wrong graph:
 
@@ -477,7 +502,7 @@ deploy checks it against the catalog; every run checks it against the data, befo
 tasks that read the table.
 
 ```sql
-CALL pgflow.deploy('{
+CALL conduit.deploy('{
   "name": "daily_sales",
   "tasks": [
     {"task_name": "sales_load", "call_fn": "sales.load"},
@@ -536,27 +561,27 @@ How it runs:
   refused, even with `"lineage_check": "warn"` (without a contract it is a warning, see
   [Dependencies and table lineage](#dependencies-and-table-lineage)); `"off"` skips the check.
 - The gate checks the contract of the run's own version, and appears in
-  `pgflow.run_profile`, `pgflow.report`, telemetry and Mermaid like any task.
-- Every check of every attempt lands in `pgflow.contract_results` (`PASS`, `WARN`, `FAIL`,
-  failing rows), including the attempts that failed. `pgflow.contracts` lists the active
-  contracts; `SELECT * FROM pgflow.check_contract('daily_sales', 'sales.fact', '2024-05-04')`
+  `conduit.run_profile`, `conduit.report`, telemetry and Mermaid like any task.
+- Every check of every attempt lands in `conduit.contract_results` (`PASS`, `WARN`, `FAIL`,
+  failing rows), including the attempts that failed. `conduit.contracts` lists the active
+  contracts; `SELECT * FROM conduit.check_contract('daily_sales', 'sales.fact', '2024-05-04')`
   evaluates one now, without recording.
 - A contract change is versioned by what it does to the guarantee readers rely on, rule by rule:
   - **loosening** (a rule or a contract removed, a wider range or `accepted_values`, a composite `unique` with more columns, `severity` `error` → `warn`, `partition` added) is **MAJOR**;
   - a change that **can't be compared** (another `matches` regex, `type`, `role`, expression SQL, `volume.window_days`, a non-numeric `min`/`max`) is also **MAJOR**;
-  - **tightening** (a new rule or contract, a narrower range or set, `warn` → `error`) is **MINOR**, and the deploy raises a WARNING, because data that passed before may now fail: check it first with `pgflow.check_contract`;
+  - **tightening** (a new rule or contract, a narrower range or set, `warn` → `error`) is **MINOR**, and the deploy raises a WARNING, because data that passed before may now fail: check it first with `conduit.check_contract`;
   - `name` and `tasks` are **PATCH**.
 
   The version's diff names each rule, e.g. `[MAJOR] contrato de varejo.fato_vendas: columns.status.not_null: true → — (afrouxa)`.
 
 ### Failures are errors
 
-`pgflow.run` raises an `ERROR` (non-zero `psql` exit code) when the DAG does not exist,
-when a run for that date already exists (use `pgflow.clear_run`), and when the run ends
+`conduit.run` raises an `ERROR` (non-zero `psql` exit code) when the DAG does not exist,
+when a run for that date already exists (use `conduit.clear_run`), and when the run ends
 `FAILED` or `DEADLOCK`. The run state and its telemetry are committed before the error,
 so they stay queryable. `raise_on_failure => false` only records the status.
 
-`pgflow.catchup` processes the whole range, then raises one `ERROR` listing the failed
+`conduit.catchup` processes the whole range, then raises one `ERROR` listing the failed
 dates. Dates already `SUCCESS` are skipped, so re-running it retries only the failures.
 Backfill runs record their own telemetry but skip the global part (gold materialized
 views, dependency edges, dashboard dates, on-call report); the catchup refreshes it once
@@ -569,7 +594,7 @@ A failed task marks every downstream task `UPSTREAM_FAILED`; independent branche
 A task with `"trigger": "<dag>"` runs another DAG for the same date:
 
 ```sql
-CALL pgflow.deploy('{
+CALL conduit.deploy('{
   "name": "daily",
   "schedule": "0 2 * * *",
   "tasks": [
@@ -581,7 +606,7 @@ CALL pgflow.deploy('{
 }');
 ```
 
-`"trigger": "sales"` is shorthand for `"call_fn": "pgflow.trigger_dag", "call_args":
+`"trigger": "sales"` is shorthand for `"call_fn": "conduit.trigger_dag", "call_args":
 [{"literal": "sales"}, "$1"]`; the long form is still accepted, and switching between the
 two creates no version.
 
@@ -596,10 +621,10 @@ two creates no version.
 ### Operations
 
 ```sql
-CALL pgflow.clear_run('daily_sales', '2024-05-04');   -- then run it again
-CALL pgflow.reset_dag('daily_sales');                  -- runs, versions, tasks, telemetry, cron job
-SELECT pgflow.mermaid('daily_sales');
-SELECT * FROM pgflow.run_status('daily_sales');
+CALL conduit.clear_run('daily_sales', '2024-05-04');   -- then run it again
+CALL conduit.reset_dag('daily_sales');                  -- runs, versions, tasks, telemetry, cron job
+SELECT conduit.mermaid('daily_sales');
+SELECT * FROM conduit.run_status('daily_sales');
 SELECT * FROM dag_engine.v_task_percentiles ORDER BY p99_ms DESC;
 ```
 
@@ -614,7 +639,7 @@ that version's topology (functions, arguments, dependencies, chunks, retries) in
 
 - A `deploy` while a run is in progress does not change it: the run finishes with the
   topology it started with, and the next run uses the new active version.
-- `pgflow.catchup(..., version_id => id)` runs the range with that version (it must belong to
+- `conduit.catchup(..., version_id => id)` runs the range with that version (it must belong to
   the DAG) without touching the active version or `dag_engine.tasks`; an interrupted catchup
   leaves nothing to restore.
 - `dag_engine.tasks` mirrors the active version only (deploy, Mermaid, reports); it is not
@@ -634,19 +659,19 @@ also available:
 ```sql
 CREATE PROCEDURE sales.accumulate(p_today DATE) LANGUAGE plpgsql AS $$
 DECLARE
-    v_yesterday DATE := pgflow.prev_run_date(p_today);   -- Yesterday + Today pattern
+    v_yesterday DATE := conduit.prev_run_date(p_today);   -- Yesterday + Today pattern
 BEGIN
     ...
 END $$;
 ```
 
-- `pgflow.run_date()` is the date of the current run (in a backfill, the day being
+- `conduit.run_date()` is the date of the current run (in a backfill, the day being
   reprocessed); outside a run it raises an error.
-- `pgflow.prev_run_date(d)` is the scheduled date before `d`, by the schedule of the run's
+- `conduit.prev_run_date(d)` is the scheduled date before `d`, by the schedule of the run's
   version: the previous day for a daily schedule, the previous Friday for a Monday on a
   weekdays schedule. A child DAG without a schedule uses the schedule of the orchestrator
   that triggered it. With no schedule, or outside a run, it is `d - 1`.
-- `pgflow.run_id()` and `pgflow.dag_name()` identify the current run (NULL outside one).
+- `conduit.run_id()` and `conduit.dag_name()` identify the current run (NULL outside one).
 
 ### Chunking
 
@@ -658,16 +683,16 @@ static SQL:
 CREATE PROCEDURE sales.aggregate(p_date DATE) LANGUAGE sql AS $$
     INSERT INTO sales.by_customer
     SELECT customer_id, sum(amount) FROM sales.fact
-    WHERE sale_date = p_date AND pgflow.in_chunk(customer_id)   -- "method": "hash"
+    WHERE sale_date = p_date AND conduit.in_chunk(customer_id)   -- "method": "hash"
     GROUP BY customer_id
 $$;
---  ... WHERE sold_at <@ pgflow.chunk_window()                  -- "method": "range"
+--  ... WHERE sold_at <@ conduit.chunk_window()                  -- "method": "range"
 ```
 
-- `pgflow.in_chunk(value)`: true when `value` belongs to the current hash chunk
+- `conduit.in_chunk(value)`: true when `value` belongs to the current hash chunk
   (`(hashtext(value::text) & 2147483647) % buckets = index`; NULL goes to chunk 0). Outside
   a hash chunk it is true, so the same routine works unchunked.
-- `pgflow.chunk_window()`: the chunk's half-open window `[start, end)` within the run date
+- `conduit.chunk_window()`: the chunk's half-open window `[start, end)` within the run date
   (the day split into `buckets` contiguous slices). Outside a range chunk, the whole run date.
 - The deploy requires a direct call to the method's function in the routine body (or the
   tokens in `call_args`): a routine that delegates to another function is refused, since
@@ -678,7 +703,7 @@ $$;
 ### Volume telemetry
 
 The engine cannot count the rows a task touches, so the task reports them. The total
-lands in `rows_processed` (`pgflow.run_status`, `dag_medallion.fato_task_exec`) and feeds
+lands in `rows_processed` (`conduit.run_status`, `dag_medallion.fato_task_exec`) and feeds
 `silver_throughput` and the volume anomaly detection.
 
 ```sql
@@ -688,12 +713,12 @@ BEGIN
     DELETE FROM sales.fact WHERE sale_date = p_date;
     INSERT INTO sales.fact SELECT ... WHERE sale_date = p_date;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);      -- sums when called more than once
+    PERFORM conduit.report_rows(v_n);      -- sums when called more than once
 END $$;
 ```
 
 A task that is a function returning `smallint`, `integer` or `bigint` reports its return
-value without calling anything; `pgflow.report_rows` takes precedence over it. Failed
+value without calling anything; `conduit.report_rows` takes precedence over it. Failed
 attempts are not counted, and tasks that report nothing keep `rows_processed` null.
 
 Throughput (`dag_engine.v_throughput_metrics`) and cross-task correlation
@@ -710,17 +735,17 @@ in one place:
 CREATE PROCEDURE sales.load_day(p_date DATE)          -- 1. one DATE parameter (or none)
 LANGUAGE plpgsql AS $$
 DECLARE
-    v_prev DATE := pgflow.prev_run_date(p_date);       -- 5. context, if needed
+    v_prev DATE := conduit.prev_run_date(p_date);       -- 5. context, if needed
     v_n    BIGINT;
 BEGIN
     DELETE FROM sales.daily WHERE sale_date = p_date;  -- 2. idempotent: owns its date
     INSERT INTO sales.daily
     SELECT p_date, customer_id, sum(amount)
     FROM sales.fact
-    WHERE sale_date = p_date AND pgflow.in_chunk(customer_id)   -- 6. only if chunked
+    WHERE sale_date = p_date AND conduit.in_chunk(customer_id)   -- 6. only if chunked
     GROUP BY customer_id;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);                   -- 4. volume
+    PERFORM conduit.report_rows(v_n);                   -- 4. volume
 END $$;                                                -- 3. no COMMIT / ROLLBACK
 ```
 
@@ -734,14 +759,14 @@ END $$;                                                -- 3. no COMMIT / ROLLBAC
 3. **No transaction control.** The task runs inside a function call: no `COMMIT` or
    `ROLLBACK`. An error rolls back the whole attempt and triggers the retries; raise an
    exception to fail the task (a validation task is just a routine that raises).
-4. **Volume.** Report the rows written with `pgflow.report_rows(n)` (it sums across calls),
+4. **Volume.** Report the rows written with `conduit.report_rows(n)` (it sums across calls),
    or make the task a function returning the count. In `LANGUAGE sql`:
-   `WITH ins AS (INSERT ... RETURNING 1) SELECT pgflow.report_rows(count(*)) FROM ins;`.
+   `WITH ins AS (INSERT ... RETURNING 1) SELECT conduit.report_rows(count(*)) FROM ins;`.
    See [Volume telemetry](#volume-telemetry).
-5. **Context.** `pgflow.run_date()`, `pgflow.prev_run_date()`, `pgflow.run_id()`,
-   `pgflow.dag_name()` ([Run context](#run-context)). Use `prev_run_date` instead of
+5. **Context.** `conduit.run_date()`, `conduit.prev_run_date()`, `conduit.run_id()`,
+   `conduit.dag_name()` ([Run context](#run-context)). Use `prev_run_date` instead of
    `p_date - 1` for cumulative tables, so weekday schedules and backfills stay right.
-6. **Chunking.** A chunked task filters with `pgflow.in_chunk()` or `pgflow.chunk_window()`
+6. **Chunking.** A chunked task filters with `conduit.in_chunk()` or `conduit.chunk_window()`
    ([Chunking](#chunking)). Chunks run in parallel with no order between them: each one
    writes only its own slice, and nothing in a chunk may depend on another chunk's rows.
 7. **Shared tables.** Two tasks that write the same table must write disjoint slices
@@ -774,10 +799,10 @@ child run was triggered by its domain's orchestrator, all runs/tasks `SUCCESS`, 
 dblink workers, at most one active version per DAG and every derived layer populated.
 Each domain's `analise/verificacoes.sql` also runs its own assertions. Finally it runs the engine test suite. Logs go to `validation_log.txt`.
 
-`tests/run.sh` creates a throwaway database (`TEST_DB`, default `pgflow_test`), loads the
+`tests/run.sh` creates a throwaway database (`TEST_DB`, default `conduit_test`), loads the
 engine and `tests/fixtures.sql`, runs every `tests/test_*.sh`, and enforces coverage:
 
-- every routine in `pgflow`, `dag_engine`, `dag_medallion` and `dag_semantic` must run
+- every routine in `conduit`, `dag_engine`, `dag_medallion` and `dag_semantic` must run
   successfully at least once (measured with `track_functions = all`; requires a superuser);
 - every view and materialized view must be checked by a test.
 
@@ -791,13 +816,13 @@ and its coverage gate — on PostgreSQL 15 and 16 for every pull request.
 
 `tests/test_cron.sh` (scheduling: job registered, updated and removed with the manifest's
 `schedule`) is skipped unless `pg_cron` is installed in the test database, which requires
-`cron.database_name` to name it (`pgflow_test`). A separate CI job runs it on the
+`cron.database_name` to name it (`conduit_test`). A separate CI job runs it on the
 `Dockerfile` image with `REQUIRE_PG_CRON=1`, which turns the skip into a failure.
 
 To target a server other than the compose container:
 
 ```bash
-PSQL="psql -h localhost -p 5432 -U pgflow -d pgflow" ./scripts/validate_all.sh
+PSQL="psql -h localhost -p 5432 -U conduit -d conduit" ./scripts/validate_all.sh
 ```
 
 ---
@@ -812,7 +837,7 @@ Workers connect back to the same database over the local Unix socket
 `dag_engine.worker_dsn` GUC, e.g.:
 
 ```sql
-ALTER DATABASE pgflow SET dag_engine.worker_dsn = 'host=/var/run/postgresql port=5432 dbname=pgflow user=pgflow';
+ALTER DATABASE conduit SET dag_engine.worker_dsn = 'host=/var/run/postgresql port=5432 dbname=conduit user=conduit';
 ```
 
 If no worker connection can be opened, tasks fall back to synchronous execution
@@ -822,7 +847,7 @@ A worker running longer than `dag_engine.worker_timeout` (default `30 minutes`) 
 cancelled: its task becomes `FAILED` and its dependents `UPSTREAM_FAILED`.
 
 ```sql
-ALTER DATABASE pgflow SET dag_engine.worker_timeout = '2 hours';
+ALTER DATABASE conduit SET dag_engine.worker_timeout = '2 hours';
 ```
 
 ### Fixed cost per run and JIT
@@ -842,7 +867,7 @@ the setting.
 
 ## Important Caveats
 
-- `pgflow.run` and `pgflow.catchup` `COMMIT` between steps, so they cannot run inside a
+- `conduit.run` and `conduit.catchup` `COMMIT` between steps, so they cannot run inside a
   transaction block. Inside `BEGIN ... COMMIT` they fail fast with an explanatory error,
   and so does `psql -c "CALL a; CALL b"` (several commands in one message run as one
   implicit transaction): send one command per message (`psql -c "CALL a" -c "CALL b"`,
@@ -857,8 +882,8 @@ the setting.
 1. Modify SQL objects in the relevant `engine/NN_*.sql` module and/or the examples.
    Keep each object defined **once**, in a module loaded after everything it references
    (views are bound at creation time; PL/pgSQL bodies are not). New modules must be
-   added to `pgflow_engine.sql` in the right position.
-2. Reapply SQL to local PostgreSQL (`pgflow_engine.sql` is idempotent).
+   added to `pg_conduit.sql` in the right position.
+2. Reapply SQL to local PostgreSQL (`pg_conduit.sql` is idempotent).
 3. Run validation script:
    ```bash
    ./scripts/validate_all.sh
