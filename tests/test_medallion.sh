@@ -7,7 +7,7 @@
 #   md_fan (schedule "0 2 * * *"):
 #       md_extract ─┬─ md_clean_a (falha 2023-03-05 e 2023-03-12: relation missing)
 #                   ├─ md_clean_b (t.flaky: 1 falha transitória/dia, max_retries 2)
-#                   └─ md_slow    (400 ms na v1, 800 ms na v2)
+#                   └─ md_slow    (100 ms na v1, 200 ms na v2)
 #                         └──────── md_join (fan-in, folha)
 #     • catchup 2023-03-01..20 (BACKFILL, 2 dias com falha)
 #     • runs INCREMENTAL 2023-03-21..25 na v1 (alimentam o bitmap de saúde)
@@ -48,11 +48,11 @@ SQL
 
 fan_spec() {  # $1 = segundos de md_slow
     spec md_fan '[
-      {"task_name":"md_extract","call_fn":"t_medallion.work","call_args":["$1",{"literal":"md_extract"},0.15,null,100],"sla_ms_override":1},
-      {"task_name":"md_clean_a","call_fn":"t_medallion.work","call_args":["$1",{"literal":"md_clean_a"},0.2,{"literal":"2023-03-05,2023-03-12"}],"dependencies":["md_extract"]},
+      {"task_name":"md_extract","call_fn":"t_medallion.work","call_args":["$1",{"literal":"md_extract"},0.04,null,100],"sla_ms_override":1},
+      {"task_name":"md_clean_a","call_fn":"t_medallion.work","call_args":["$1",{"literal":"md_clean_a"},0.05,{"literal":"2023-03-05,2023-03-12"}],"dependencies":["md_extract"]},
       {"task_name":"md_clean_b","call_fn":"t.flaky","call_args":["$1",1],"dependencies":["md_extract"],"max_retries":2,"retry_delay_seconds":0},
       {"task_name":"md_slow","call_fn":"t_medallion.work","call_args":["$1",{"literal":"md_slow"},'"$1"'],"dependencies":["md_extract"]},
-      {"task_name":"md_join","call_fn":"t_medallion.work","call_args":["$1",{"literal":"md_join"},0.03],"dependencies":["md_clean_a","md_clean_b","md_slow"]}
+      {"task_name":"md_join","call_fn":"t_medallion.work","call_args":["$1",{"literal":"md_join"},0.01],"dependencies":["md_clean_a","md_clean_b","md_slow"]}
     ]' '"schedule": "0 2 * * *"'
 }
 run_of() { echo "(SELECT run_id FROM dag_engine.dag_runs WHERE dag_name = '${2:-md_fan}' AND run_date = '$1')"; }
@@ -75,7 +75,7 @@ expect_value "was_healthy_on_day(…, 31) é o bit 0" "t" "SELECT dag_medallion.
 
 # ==============================================================================
 section "Histórico: catchup (BACKFILL) com falhas, retries e volumes"
-expect_ok "deploy do DAG fan-out/fan-in" "$(deploy_sql "$(fan_spec 0.4)")"
+expect_ok "deploy do DAG fan-out/fan-in" "$(deploy_sql "$(fan_spec 0.1)")"
 V1=$(value "SELECT version_id FROM dag_engine.dag_versions WHERE dag_name = 'md_fan' AND is_active")
 expect_error "catchup de 20 dias reporta os 2 dias com falha" \
     '2 dia\(s\) com falha: 2023-03-05 \(FAILED\), 2023-03-12 \(FAILED\)' \
@@ -128,8 +128,8 @@ expect_value "fato: task flaky sucede na 2ª tentativa com had_retry" "20|2|true
 expect_value "fato: run_type, task_sk, queue_wait e timestamps preenchidos" "t" \
     "SELECT bool_and(run_type = 'BACKFILL' AND task_sk IS NOT NULL AND queue_wait_ms >= 0 AND end_ts >= start_ts)
      FROM dag_medallion.fato_task_exec WHERE run_id IN $FAN_RUNS AND final_status = 'SUCCESS'"
-expect_value "fato: md_slow dura ≥ 400 ms" "t" \
-    "SELECT bool_and(duration_ms >= 400) FROM dag_medallion.fato_task_exec WHERE task_name = 'md_slow'"
+expect_value "fato: md_slow dura ≥ 100 ms" "t" \
+    "SELECT bool_and(duration_ms >= 100) FROM dag_medallion.fato_task_exec WHERE task_name = 'md_slow'"
 RUN12=$(value "SELECT $(run_of 2023-03-12)")
 expect_ok "proc_upsert_fato_task_exec reexecutado (ON CONFLICT)" "CALL dag_medallion.proc_upsert_fato_task_exec($RUN12)"
 expect_value "proc_upsert_fato_task_exec é idempotente" "5" \
@@ -290,7 +290,7 @@ expect_value "dim_run sem duplicata por (dag, data) após rerun" "1" \
 
 # ==============================================================================
 section "Redeploy (v2: md_slow 2x mais lento) e INCREMENTAL 2023-03-26..30"
-expect_ok "redeploy com md_slow em 800 ms" "$(deploy_sql "$(fan_spec 0.8)")"
+expect_ok "redeploy com md_slow em 200 ms" "$(deploy_sql "$(fan_spec 0.2)")"
 V2=$(value "SELECT version_id FROM dag_engine.dag_versions WHERE dag_name = 'md_fan' AND is_active")
 V2TAG=$(value "SELECT version_tag FROM dag_engine.dag_versions WHERE version_id = $V2")
 expect_value "nova versão ativa com tag nova (mudança de call_args)" "t" "SELECT $V2 > $V1 AND '$V2TAG' <> 'v1.0.0'"
@@ -380,8 +380,8 @@ expect_value "silver_wave_efficiency: só a wave 1 é paralela (3 tasks; 2 nos d
     "SELECT string_agg(DISTINCT wave::TEXT, ',') || '|' || COUNT(*) FILTER (WHERE tasks_in_wave = 3) || '|' || COUNT(*) FILTER (WHERE tasks_in_wave = 2)
             || '|' || bool_and(parallelism_pct > 33 AND parallelism_pct <= 100 AND max_task_ms >= avg_task_ms AND dispatch_spread_ms >= 0)
      FROM dag_medallion.silver_wave_efficiency WHERE run_id IN $FAN_RUNS"
-expect_value "silver_wave_efficiency: a task mais longa da wave é md_slow (≥ 400 ms)" "t" \
-    "SELECT bool_and(max_task_ms >= 400) FROM dag_medallion.silver_wave_efficiency WHERE run_id IN $FAN_RUNS AND tasks_in_wave = 3"
+expect_value "silver_wave_efficiency: a task mais longa da wave é md_slow (≥ 100 ms)" "t" \
+    "SELECT bool_and(max_task_ms >= 100) FROM dag_medallion.silver_wave_efficiency WHERE run_id IN $FAN_RUNS AND tasks_in_wave = 3"
 expect_value "silver_error_recurrence: TIMEOUT de md_side_sink fica SISTEMÁTICO no 5º dia" \
     "1|🟢 ESPORÁDICO;3|🟡 RECORRENTE;5|🔴 SISTEMÁTICO" \
     "SELECT string_agg(recurrence_last_7_runs || '|' || recurrence_label, ';' ORDER BY run_date)
@@ -452,8 +452,8 @@ expect_value "gold_error_taxonomy: percentuais somam 100" "100.00" \
 expect_value "gold_critical_path: md_slow é a task mais cara do md_fan" "md_slow" \
     "SELECT task_name FROM dag_medallion.gold_critical_path WHERE task_name IN ('md_extract','md_clean_a','md_clean_b','md_slow','md_join')
      ORDER BY pct_pipeline_time DESC LIMIT 1"
-expect_value "gold_critical_path: md_slow média entre 400 e 800 ms; é o único CRITICAL PATH de md_fan" "true|md_slow" \
-    "SELECT (SELECT avg_duration_ms BETWEEN 400 AND 900 AND avg_cumulative_ms > avg_duration_ms FROM dag_medallion.gold_critical_path WHERE task_name = 'md_slow')
+expect_value "gold_critical_path: md_slow média entre 100 e 225 ms; é o único CRITICAL PATH de md_fan" "true|md_slow" \
+    "SELECT (SELECT avg_duration_ms BETWEEN 100 AND 225 AND avg_cumulative_ms > avg_duration_ms FROM dag_medallion.gold_critical_path WHERE task_name = 'md_slow')
      || '|' || (SELECT string_agg(task_name, ',') FROM dag_medallion.gold_critical_path WHERE dag_name = 'md_fan' AND critical_flag = '⭐ CRITICAL PATH')"
 
 expect_value "gold_blast_radius: md_extract derruba 4 tasks em até 2 hops, sem falhas" "4|2|0|0.00" \
@@ -467,7 +467,7 @@ expect_value "gold_blast_radius: folhas não aparecem como fonte" "0" \
 
 expect_true "gold_performance_timelapse: variação dia a dia e média móvel de 7 dias de md_slow" \
     "WITH f AS (SELECT run_date, duration_ms FROM dag_medallion.fato_task_exec WHERE task_name = 'md_slow' AND final_status = 'SUCCESS')
-     SELECT g.actual_duration > 800
+     SELECT g.actual_duration > 200
         AND g.day_over_day_pct = ROUND((g.actual_duration / (SELECT duration_ms FROM f WHERE run_date = '2023-03-25') - 1) * 100, 2)
         AND g.moving_avg_7d = (SELECT ROUND(AVG(duration_ms), 2) FROM f WHERE run_date BETWEEN '2023-03-20' AND '2023-03-26')
      FROM dag_medallion.gold_performance_timelapse g WHERE g.task_name = 'md_slow' AND g.run_date = '2023-03-26'"
@@ -503,7 +503,9 @@ expect_value "gold_data_freshness: só runs com folha SUCCESS; deadline = cron +
             MAX(sla_deadline_ts) FILTER (WHERE run_date = '2023-03-10') || '|' || MAX(freshness_status)
      FROM dag_medallion.gold_data_freshness WHERE dag_name = 'md_fan'"
 expect_value "gold_data_freshness: duração da pipeline coerente" "t" \
-    "SELECT bool_and(pipeline_duration_minutes > 0 AND pipeline_duration_minutes < 5 AND sla_breach_minutes > 0)
+    "SELECT bool_and(data_ready_ts > run_start_ts
+                     AND pipeline_duration_minutes = ROUND(EXTRACT(EPOCH FROM (data_ready_ts - run_start_ts)) / 60, 2)
+                     AND pipeline_duration_minutes < 5 AND sla_breach_minutes > 0)
      FROM dag_medallion.gold_data_freshness WHERE dag_name = 'md_fan'"
 
 expect_value "gold_cross_run_correlation: pares com runs em comum (md_clean_a só 28)" "30|28" \
