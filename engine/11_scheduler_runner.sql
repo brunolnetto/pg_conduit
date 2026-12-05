@@ -289,8 +289,12 @@ BEGIN
     END IF;
 
     BEGIN
-        INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id)
-        VALUES (p_dag_name, p_data, p_run_type, v_version_id)
+        -- pgflow.parent_run_id: definido por pgflow.trigger_dag na sessão que roda o
+        -- filho, para a run já nascer ligada ao orquestrador (pgflow.prev_run_date de
+        -- um filho sem schedule usa o do orquestrador)
+        INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id, parent_run_id)
+        VALUES (p_dag_name, p_data, p_run_type, v_version_id,
+                NULLIF(current_setting('pgflow.parent_run_id', true), '')::INT)
         RETURNING run_id INTO v_run_id;
     EXCEPTION WHEN unique_violation THEN
         RAISE EXCEPTION 'Run já existe para "%" em %.', p_dag_name, p_data

@@ -88,7 +88,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 ├── tests/
 │   ├── run.sh                  # Test runner: throwaway database, all test files, coverage gate
 │   ├── lib.sh, fixtures.sql    # Assertion helpers and fixture routines
-│   └── test_*.sh               # Tests per area (spec, execution, orchestration, operations, API, versioning, telemetry)
+│   └── test_*.sh               # Tests per area (spec, execution, orchestration, run context, operations, API, versioning, telemetry)
 ├── docker/initdb/              # First-boot init scripts for the container
 ├── Dockerfile                  # postgres:15 + pg_cron (preloaded) + dblink
 └── docker-compose.yaml
@@ -234,6 +234,9 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Remove all state of one DAG | `CALL pgflow.reset_dag(dag_name)` |
 | Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
 | Report rows processed, from inside a task | `PERFORM pgflow.report_rows(n)` |
+| Run date, from inside a task (error outside a run) | `pgflow.run_date()` |
+| Previous scheduled date, from inside a task | `pgflow.prev_run_date(d DEFAULT pgflow.run_date())` |
+| Current run / DAG, from inside a task (NULL outside a run) | `pgflow.run_id()`, `pgflow.dag_name()` |
 
 | Query | Returns |
 |---|---|
@@ -371,6 +374,29 @@ that version's topology (functions, arguments, dependencies, chunks, retries) in
   leaves nothing to restore.
 - `dag_engine.tasks` mirrors the active version only (deploy, Mermaid, reports); it is not
   read during execution.
+
+### Run context
+
+A task receives the run date as `$1`, and that explicit parameter stays the recommended
+form: it keeps the procedure callable by hand. From inside a task, the run context is
+also available:
+
+```sql
+CREATE PROCEDURE sales.accumulate(p_today DATE) LANGUAGE plpgsql AS $$
+DECLARE
+    v_yesterday DATE := pgflow.prev_run_date(p_today);   -- Yesterday + Today pattern
+BEGIN
+    ...
+END $$;
+```
+
+- `pgflow.run_date()` is the date of the current run (in a backfill, the day being
+  reprocessed); outside a run it raises an error.
+- `pgflow.prev_run_date(d)` is the scheduled date before `d`, by the schedule of the run's
+  version: the previous day for a daily schedule, the previous Friday for a Monday on a
+  weekdays schedule. A child DAG without a schedule uses the schedule of the orchestrator
+  that triggered it. With no schedule, or outside a run, it is `d - 1`.
+- `pgflow.run_id()` and `pgflow.dag_name()` identify the current run (NULL outside one).
 
 ### Volume telemetry
 

@@ -4,7 +4,7 @@
 -- Fato de vendas, acumuladas, arrays mensais, OBT diária e marts de retenção.
 --
 --   ingestao_fato_vendas   → varejo.proc_ingestao_fato_vendas(date)
---   acumular_atividade     → varejo.proc_acumular_atividade(date, date, filter)
+--   acumular_atividade     → varejo.proc_acumular_atividade(date, filter)
 --   acumular_vendas_mes    → varejo.proc_acumular_vendas_mensal(date)
 --   ingestao_gold_diaria   → varejo.proc_ingestao_gold_diaria(date)
 --
@@ -92,11 +92,15 @@ CREATE TABLE varejo.fct_atividade_acum (
     PRIMARY KEY (cliente_id, data_snapshot)
 );
 
+-- Ontem = data agendada anterior (pgflow.prev_run_date): o dia anterior num schedule
+-- diário; fora de uma run, p_data_hoje - 1.
 DROP PROCEDURE IF EXISTS varejo.proc_acumular_atividade(DATE, DATE);
-CREATE OR REPLACE PROCEDURE varejo.proc_acumular_atividade(p_data_ontem DATE, p_data_hoje DATE, p_filter TEXT DEFAULT '')
+DROP PROCEDURE IF EXISTS varejo.proc_acumular_atividade(DATE, DATE, TEXT);
+CREATE OR REPLACE PROCEDURE varejo.proc_acumular_atividade(p_data_hoje DATE, p_filter TEXT DEFAULT '')
 LANGUAGE plpgsql
 AS $$
 DECLARE
+    v_data_ontem DATE := pgflow.prev_run_date(p_data_hoje);
     v_where TEXT := CASE WHEN p_filter <> '' THEN ' AND (' || p_filter || ')' ELSE '' END;
 BEGIN
     EXECUTE format($sql$
@@ -137,10 +141,10 @@ BEGIN
             activity_bitmap_32d = EXCLUDED.activity_bitmap_32d,
             activity_bitmap_32m = EXCLUDED.activity_bitmap_32m
     $sql$,
-        p_data_ontem, v_where,
+        v_data_ontem, v_where,
         p_data_hoje,  v_where,
         p_data_hoje,
-        p_data_hoje, p_data_ontem
+        p_data_hoje, v_data_ontem
     );
 END;
 $$;

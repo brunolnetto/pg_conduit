@@ -105,6 +105,8 @@ BEGIN
         IF v_run_id IS NOT NULL THEN
             PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_clear_run(%L, %L, FALSE)', v_dag, v_date));
         END IF;
+        -- A run filha nasce com parent_run_id (proc_run_dag lê o GUC da sessão)
+        PERFORM dblink_exec(v_conn, format('SET pgflow.parent_run_id = %L', COALESCE(v_parent::TEXT, '')));
         PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_run_dag(%L, %L, FALSE, %L, FALSE)',
                                            v_dag, v_date, COALESCE(v_run_type, 'INCREMENTAL')));
         PERFORM dblink_exec(v_conn, format(
@@ -138,6 +140,61 @@ RETURNS VOID LANGUAGE sql AS $$
         (COALESCE(NULLIF(current_setting('pgflow.rows_processed', true), '')::BIGINT, 0)
          + COALESCE(report_rows.rows, 0))::TEXT,
         true);
+$$;
+
+-- Contexto da run, para usar de dentro de uma task (fn_bgw_task define
+-- pgflow.current_run_id na sessão da task, assíncrona ou no fallback síncrono).
+-- O parâmetro de data explícito ($1) continua a forma recomendada: deixa a procedure
+-- chamável à mão. Estas funções completam, não substituem.
+CREATE OR REPLACE FUNCTION pgflow.run_id()
+RETURNS INT LANGUAGE sql STABLE AS $$
+    SELECT NULLIF(current_setting('pgflow.current_run_id', true), '')::INT;
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.dag_name()
+RETURNS TEXT LANGUAGE sql STABLE AS $$
+    SELECT r.dag_name::TEXT FROM dag_engine.dag_runs r WHERE r.run_id = pgflow.run_id();
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.run_date()
+RETURNS DATE LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_date DATE;
+BEGIN
+    SELECT r.run_date INTO v_date FROM dag_engine.dag_runs r WHERE r.run_id = pgflow.run_id();
+    IF v_date IS NULL THEN
+        RAISE EXCEPTION 'pgflow.run_date() chamada fora de uma run'
+            USING HINT = 'Só existe dentro de uma task executada pelo pgflow; fora dela, passe a data como parâmetro.';
+    END IF;
+    RETURN v_date;
+END;
+$$;
+
+-- Data agendada anterior a d (padrão: a data da run), pelo schedule da versão que a
+-- run executa. DAG sem schedule (filho de um DAG de DAGs) usa o schedule do
+-- orquestrador que o disparou (parent_run_id, subindo enquanto não houver schedule);
+-- sem schedule em nenhum nível, ou fora de uma run, d - 1.
+CREATE OR REPLACE FUNCTION pgflow.prev_run_date(d DATE DEFAULT NULL)
+RETURNS DATE LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_date     DATE := COALESCE(prev_run_date.d, pgflow.run_date());
+    v_schedule TEXT;
+BEGIN
+    WITH RECURSIVE chain AS (
+        SELECT r.run_id, r.parent_run_id, v.spec->>'schedule' AS schedule, 1 AS depth
+        FROM dag_engine.dag_runs r
+        LEFT JOIN dag_engine.dag_versions v ON v.version_id = r.version_id
+        WHERE r.run_id = pgflow.run_id()
+        UNION ALL
+        SELECT r.run_id, r.parent_run_id, v.spec->>'schedule', c.depth + 1
+        FROM chain c
+        JOIN dag_engine.dag_runs r ON r.run_id = c.parent_run_id
+        LEFT JOIN dag_engine.dag_versions v ON v.version_id = r.version_id
+        WHERE c.schedule IS NULL AND c.depth < 32
+    )
+    SELECT schedule INTO v_schedule FROM chain WHERE schedule IS NOT NULL ORDER BY depth LIMIT 1;
+    RETURN dag_engine.fn_prev_scheduled_date(v_schedule, v_date);
+END;
 $$;
 
 -- ------------------------------------------------------------------------------
@@ -308,6 +365,16 @@ COMMENT ON FUNCTION pgflow.run_status(TEXT, DATE) IS
     'Tasks de uma run (padrão: a mais recente do DAG) com status, tentativa, tempos, worker, erro e linhas processadas.';
 COMMENT ON FUNCTION pgflow.report_rows(BIGINT) IS
     'Chamada de dentro de uma task: informa (e soma) as linhas processadas, gravadas em rows_processed.';
+COMMENT ON FUNCTION pgflow.run_id() IS
+    'Chamada de dentro de uma task: run_id da run corrente (NULL fora de uma run).';
+COMMENT ON FUNCTION pgflow.dag_name() IS
+    'Chamada de dentro de uma task: nome do DAG da run corrente (NULL fora de uma run).';
+COMMENT ON FUNCTION pgflow.run_date() IS
+    'Chamada de dentro de uma task: data da run corrente (a mesma de $1, inclusive em backfill). '
+    'Fora de uma run: ERROR.';
+COMMENT ON FUNCTION pgflow.prev_run_date(DATE) IS
+    'Data agendada anterior a d (padrão: pgflow.run_date()), pelo schedule da versão da run ou, '
+    'num DAG filho sem schedule, do orquestrador que o disparou. Sem schedule ou fora de uma run: d - 1.';
 COMMENT ON FUNCTION pgflow.mermaid(TEXT, INT) IS
     'Diagrama Mermaid (flowchart) do DAG; version_id renderiza uma versão histórica.';
 COMMENT ON FUNCTION pgflow.diff_versions(INT, INT) IS

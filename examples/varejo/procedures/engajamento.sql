@@ -7,7 +7,7 @@
 --
 --   derivar_usuarios_dim       → engajamento.proc_derivar_usuarios_dim()
 --   derivar_atividade_fato     → engajamento.proc_derivar_atividade_fato(date)
---   acumular_atividade_usuario → engajamento.proc_acumular_atividade(date, date)
+--   acumular_atividade_usuario → engajamento.proc_acumular_atividade(date)
 --   engajamento_por_segmento   → engajamento.proc_engajamento_por_segmento(date)
 --
 -- Todas idempotentes: reprocessar um dia sobrescreve o mesmo resultado.
@@ -74,15 +74,18 @@ BEGIN
 END;
 $$;
 
--- UPSERT "Yesterday + Today" (parametrizado pelo motor: ontem = $1 - 1)
-CREATE OR REPLACE PROCEDURE engajamento.proc_acumular_atividade(p_data_ontem DATE, p_data_hoje DATE)
+-- UPSERT "Yesterday + Today". Ontem = data agendada anterior (pgflow.prev_run_date):
+-- o dia anterior num schedule diário; fora de uma run, p_data_hoje - 1.
+CREATE OR REPLACE PROCEDURE engajamento.proc_acumular_atividade(p_data_hoje DATE)
 LANGUAGE plpgsql AS $$
+DECLARE
+    v_data_ontem DATE := pgflow.prev_run_date(p_data_hoje);
 BEGIN
     WITH yesterday AS (
         -- Estado comprimido do dia anterior (leitura de 1 linha por usuário)
         SELECT usuario_id, datas_atividade
         FROM engajamento.usuarios_atividade_acumulada
-        WHERE data_snapshot = p_data_ontem
+        WHERE data_snapshot = v_data_ontem
     ),
     today AS (
         -- Delta: apenas eventos novos do dia corrente (APPEND da fato)
