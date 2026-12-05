@@ -156,7 +156,5 @@ SELECT run_date, dag_name, version_tag, task_count, max_z_score, incident_type, 
 FROM dag_semantic.rpt_historical_incidents
 LIMIT 10;
 
-\echo '► 10. Plano de execução — vw_master usa mgold_sla_breach (não gold_sla_breach)'
-EXPLAIN SELECT sla_status FROM dag_semantic.vw_master LIMIT 1;
 
 -- ============================================================

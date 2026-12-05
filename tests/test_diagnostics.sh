@@ -1,0 +1,106 @@
+#!/bin/bash
+# ==============================================================================
+# Diagnóstico por DAG na API pública: pgflow.health, pgflow.run_profile,
+# pgflow.version_performance, pgflow.diff_versions(dag) e pgflow.report, num DAG
+# simples, num orquestrador com filhos (recursivo), num DAG sem runs e numa falha.
+# Nenhuma função mistura DAGs.
+# ==============================================================================
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+DAGS=(dg_orch dg_mid dg_c1 dg_c2 dg_other dg_empty dg_fail dg_chunk)
+reset_dags "${DAGS[@]}"
+
+sql_script >/dev/null <<'SQL'
+DROP SCHEMA IF EXISTS t_dg CASCADE;
+CREATE SCHEMA t_dg;
+CREATE TABLE t_dg.out (task TEXT, d DATE);
+CREATE PROCEDURE t_dg.work(p DATE, t TEXT) LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM t_dg.out WHERE task = t AND d = p;
+    INSERT INTO t_dg.out SELECT t, p FROM generate_series(1, 3);
+    PERFORM pgflow.report_rows(3);
+END $$;
+CREATE PROCEDURE t_dg.chunked(p DATE) LANGUAGE sql AS $$
+    INSERT INTO t_dg.out SELECT 'c', p WHERE pgflow.in_chunk(p);
+$$;
+CREATE PROCEDURE t_dg.boom(p DATE) LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'falha proposital em %', p; END $$;
+SQL
+
+w() { printf '{"task_name":"%s","call_fn":"t_dg.work","call_args":["$1",{"literal":"%s"}]%s}' "$1" "$1" "${2:+,\"dependencies\":[$2]}"; }
+only_dags() { echo "SELECT COALESCE(string_agg(DISTINCT dag_name, ',' ORDER BY dag_name), '') FROM $1"; }
+
+deploy "$(spec dg_c1 "[$(w dg_c1_a),$(w dg_c1_b '"dg_c1_a"')]" '"lineage_check": "off"')"
+deploy "$(spec dg_c2 "[$(w dg_c2_a)]")"
+deploy "$(spec dg_mid '[{"task_name":"dg_mid_c2","trigger":"dg_c2"}]')"
+deploy "$(spec dg_orch '[{"task_name":"dg_o_c1","trigger":"dg_c1"},{"task_name":"dg_o_mid","trigger":"dg_mid","dependencies":["dg_o_c1"]}]')"
+deploy "$(spec dg_other "[$(w dg_other_a)]")"
+deploy "$(spec dg_empty "[$(w dg_empty_a)]")"
+deploy "$(spec dg_fail '[{"task_name":"dg_fail_a","call_fn":"t_dg.boom"}]')"
+
+expect_ok "run do orquestrador no dia 1" "CALL pgflow.run('dg_orch', '2024-03-01')"
+expect_ok "run do orquestrador no dia 2" "CALL pgflow.run('dg_orch', '2024-03-02')"
+expect_ok "run de um DAG vizinho" "CALL pgflow.run('dg_other', '2024-03-02')"
+
+section "pgflow.health"
+expect_value "orquestrador: o DAG e os que ele dispara, recursivamente; nada do vizinho" \
+    "dg_c1,dg_c2,dg_mid,dg_orch" "$(only_dags "pgflow.health('dg_orch')")"
+expect_value "uma linha por task ativa, com execuções e score" "dg_c1_a|2|100.00,dg_c1_b|2|100.00" \
+    "SELECT string_agg(task_name || '|' || total_runs || '|' || success_rate, ',' ORDER BY task_name) FROM pgflow.health('dg_c1')"
+expect_value "DAG sem runs: vazio" "0" "SELECT count(*) FROM pgflow.health('dg_empty')"
+
+section "pgflow.run_profile"
+expect_value "padrão: a última run, com as runs filhas (recursivo)" \
+    "dg_c1:dg_c1_a,dg_c1:dg_c1_b,dg_c2:dg_c2_a,dg_mid:dg_mid_c2,dg_orch:dg_o_c1,dg_orch:dg_o_mid" \
+    "SELECT string_agg(dag_name || ':' || task_name, ',' ORDER BY dag_name, task_name) FROM pgflow.run_profile('dg_orch')"
+expect_true "início relativo à run do orquestrador, duração, volume e status" \
+    "SELECT bool_and(start_offset_ms >= 0 AND duration_ms > 0 AND status = 'SUCCESS')
+            AND sum(rows_processed) = 9
+            AND (SELECT start_offset_ms FROM pgflow.run_profile('dg_orch') WHERE task_name = 'dg_c2_a')
+              > (SELECT start_offset_ms FROM pgflow.run_profile('dg_orch') WHERE task_name = 'dg_c1_b')
+     FROM pgflow.run_profile('dg_orch')"
+expect_value "run_date escolhe a run" "6" \
+    "SELECT count(*) FROM pgflow.run_profile('dg_orch', '2024-03-01')"
+expect_value "um filho sozinho não mostra o pai" "dg_c1" "$(only_dags "pgflow.run_profile('dg_c1')")"
+expect_value "data sem run e DAG sem runs: vazio" "0|0" \
+    "SELECT (SELECT count(*) FROM pgflow.run_profile('dg_orch', '2020-01-01')) || '|' || (SELECT count(*) FROM pgflow.run_profile('dg_empty'))"
+expect_true "colunas de SLA e anomalia presentes" \
+    "SELECT count(sla_status) >= 0 AND count(anomaly) >= 0 FROM pgflow.run_profile('dg_orch')"
+
+section "pgflow.version_performance e pgflow.diff_versions(dag)"
+expect_value "DAG com uma versão: diff vazio" "0" "SELECT count(*) FROM pgflow.diff_versions('dg_c1')"
+deploy "$(spec dg_c1 "[$(w dg_c1_a),$(w dg_c1_b '"dg_c1_a"'),$(w dg_c1_c '"dg_c1_b"')]" '"lineage_check": "off"')"
+expect_value "diff entre as duas últimas versões, sem IDs" "ADDED|dg_c1_c" \
+    "SELECT string_agg(change_type || '|' || task_name, ',') FROM pgflow.diff_versions('dg_c1')"
+expect_ok "run na versão nova" "CALL pgflow.run('dg_c1', '2024-03-03')"
+expect_value "por versão: runs, sucesso e wall time" "false|2|100.0|true,true|1|100.0|true" \
+    "SELECT string_agg(is_active || '|' || runs || '|' || success_rate || '|' || (avg_wall_ms > 0 AND median_wall_ms > 0),
+                       ',' ORDER BY deployed_at) FROM pgflow.version_performance('dg_c1')"
+expect_value "versão sem runs aparece com zero" "v1.0.0|0" \
+    "SELECT version || '|' || runs FROM pgflow.version_performance('dg_empty')"
+expect_value "version_performance de um orquestrador: só as versões dele" "dg_orch" \
+    "$(only_dags "pgflow.version_performance('dg_orch')")"
+
+section "pgflow.report"
+expect_value "orquestrador e filhos, última run de cada" \
+    "dg_orch|SUCCESS|2,dg_c1|SUCCESS|3,dg_mid|SUCCESS|1,dg_c2|SUCCESS|1" \
+    "SELECT string_agg(dag_name || '|' || run_status || '|' || total_tasks, ',') FROM pgflow.report('dg_orch')"
+expect_ok "run que falha" "CALL pgflow.run('dg_fail', '2024-03-02', raise_on_failure => false)"
+expect_match "falha no resumo de plantão" "^dg_fail\|FAILED\|1\|.*falha proposital" \
+    "SELECT dag_name || '|' || run_status || '|' || failed_tasks || '|' || failure_detail FROM pgflow.report('dg_fail')"
+expect_value "DAG sem runs: vazio" "0" "SELECT count(*) FROM pgflow.report('dg_empty')"
+
+section "DAG inexistente"
+for f in "pgflow.health('dg_nada')" "pgflow.run_profile('dg_nada')" "pgflow.version_performance('dg_nada')" \
+         "pgflow.diff_versions('dg_nada')" "pgflow.report('dg_nada')"; do
+    expect_error "$f" 'DAG "dg_nada" não encontrado' "SELECT * FROM $f"
+done
+expect_value "família de um DAG: profundidade pelo menor caminho" "dg_orch:0,dg_c1:1,dg_mid:1,dg_c2:2" \
+    "SELECT string_agg(dag_name || ':' || depth, ',' ORDER BY depth, dag_name) FROM dag_engine.fn_dag_family('dg_orch')"
+deploy "$(spec dg_chunk '[{"task_name":"dg_chunk_a","call_fn":"t_dg.chunked","chunk_config":{"buckets":2,"method":"hash"}}]')"
+expect_value "tasks da família incluem as sub-tasks de chunk" "dg_chunk_a_chunk_0:dg_chunk_a,dg_chunk_a_chunk_1:dg_chunk_a" \
+    "SELECT string_agg(task_name || ':' || COALESCE(parent_task, ''), ',' ORDER BY task_name) FROM dag_engine.fn_dag_family_tasks('dg_chunk')"
+
+reset_dags "${DAGS[@]}"
+sql "DROP SCHEMA t_dg CASCADE" >/dev/null
+finish

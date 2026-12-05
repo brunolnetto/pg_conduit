@@ -9,6 +9,8 @@
 --   Consulta:  pgflow.dags, pgflow.runs, pgflow.versions, pgflow.run_status(),
 --              pgflow.validate_spec(), pgflow.mermaid(), pgflow.diff_versions(),
 --              pgflow.lineage_check()
+--   Diagnóstico: pgflow.health, pgflow.run_profile, pgflow.version_performance,
+--              pgflow.diff_versions(dag), pgflow.report (por DAG, com os DAGs disparados)
 --
 -- dag_engine, dag_medallion e dag_semantic são internos: podem mudar entre versões.
 -- As rotinas dag_engine.proc_* continuam disponíveis por compatibilidade.
@@ -384,6 +386,132 @@ END;
 $$;
 
 -- ------------------------------------------------------------------------------
+-- Diagnóstico por DAG: fachada fina sobre as views de telemetria, filtrada por DAG.
+-- Num orquestrador, inclui os DAGs que ele dispara (recursivamente); cada linha
+-- traz o dag_name, e nenhuma linha mistura DAGs.
+-- ------------------------------------------------------------------------------
+-- fn_dag_family: o DAG e os que ele alcança por pgflow.trigger_dag (versões ativas)
+CREATE OR REPLACE FUNCTION dag_engine.fn_dag_family(p_dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, depth INT)
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions v WHERE v.dag_name = p_dag_name AND v.is_active) THEN
+        RAISE EXCEPTION 'DAG "%" não encontrado', p_dag_name USING HINT = 'Consulte pgflow.dags.';
+    END IF;
+    RETURN QUERY
+    WITH RECURSIVE fam(dag, depth, path) AS (
+        SELECT p_dag_name, 0, ARRAY[p_dag_name]
+        UNION ALL
+        SELECT (t.call_args->0->>'literal')::TEXT, f.depth + 1, f.path || (t.call_args->0->>'literal')::TEXT
+        FROM fam f JOIN dag_engine.tasks t ON t.dag_name = f.dag
+        WHERE t.call_fn = 'pgflow.trigger_dag'
+          AND NOT (t.call_args->0->>'literal') = ANY (f.path)
+    )
+    SELECT fam.dag, min(fam.depth)::INT FROM fam GROUP BY fam.dag;
+END;
+$$;
+
+-- fn_dag_family_tasks: tasks ativas da família, como o motor as executa (task particionada
+-- = suas sub-tasks <task>_chunk_<i>, com parent_task)
+CREATE OR REPLACE FUNCTION dag_engine.fn_dag_family_tasks(p_dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, task_name TEXT, parent_task TEXT)
+LANGUAGE sql STABLE AS $$
+    SELECT t.dag_name::TEXT, t.task_name::TEXT,
+           CASE WHEN t.chunk_config IS NOT NULL THEN regexp_replace(t.task_name, '_chunk_[0-9]+$', '') END
+    FROM dag_engine.fn_dag_family(p_dag_name) f
+    JOIN dag_engine.tasks t ON t.dag_name = f.dag_name;
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.health(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, task_name TEXT, total_runs BIGINT, success_rate NUMERIC, retry_rate NUMERIC,
+               p50_ms NUMERIC, p95_ms NUMERIC, health_score NUMERIC, health_label TEXT)
+LANGUAGE sql STABLE AS $$
+    SELECT ft.dag_name, h.task_name::TEXT, h.total_runs::BIGINT, h.success_rate::NUMERIC, h.retry_rate::NUMERIC,
+           h.p50_ms::NUMERIC, h.p95_ms::NUMERIC, h.health_score::NUMERIC, h.health_label::TEXT
+    FROM dag_engine.fn_dag_family_tasks(health.dag_name) ft
+    JOIN dag_medallion.gold_pipeline_health h ON h.task_name = ft.task_name
+    ORDER BY ft.dag_name, h.health_score, h.task_name;
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.run_profile(dag_name TEXT, run_date DATE DEFAULT NULL)
+RETURNS TABLE (dag_name TEXT, task_name TEXT, status TEXT, attempt INT, start_offset_ms NUMERIC,
+               queue_wait_ms NUMERIC, duration_ms NUMERIC, rows_processed BIGINT, sla_status TEXT, anomaly TEXT)
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE
+    fam AS (SELECT f.dag_name FROM dag_engine.fn_dag_family(run_profile.dag_name) f),
+    root AS (
+        SELECT r.run_id, r.start_ts FROM dag_engine.dag_runs r
+        WHERE r.dag_name = run_profile.dag_name
+          AND (run_profile.run_date IS NULL OR r.run_date = run_profile.run_date)
+          AND EXISTS (SELECT 1 FROM fam)
+        ORDER BY r.run_date DESC, r.run_id DESC LIMIT 1
+    ),
+    runs(run_id) AS (
+        SELECT run_id FROM root
+        UNION ALL
+        SELECT r.run_id FROM dag_engine.dag_runs r JOIN runs ON r.parent_run_id = runs.run_id
+    )
+    SELECT r.dag_name, ti.task_name::TEXT, ti.status::TEXT, ti.attempt::INT,
+           round((extract(epoch FROM ti.start_ts - (SELECT start_ts FROM root)) * 1000)::NUMERIC, 1),
+           round(f.queue_wait_ms::NUMERIC, 1), round(ti.duration_ms::NUMERIC, 1), ti.rows_processed::BIGINT,
+           s.sla_status::TEXT, a.health_flag::TEXT
+    FROM runs
+    JOIN dag_engine.dag_runs r        ON r.run_id = runs.run_id
+    JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
+    LEFT JOIN LATERAL (
+        SELECT fe.queue_wait_ms FROM dag_medallion.fato_task_exec fe
+        WHERE fe.run_id = ti.run_id AND fe.task_name = ti.task_name
+        ORDER BY fe.attempt DESC LIMIT 1) f ON TRUE
+    LEFT JOIN dag_medallion.gold_sla_breach s ON s.run_date = r.run_date AND s.task_name = ti.task_name
+    LEFT JOIN dag_semantic.vw_anomaly_feed a  ON a.run_id = ti.run_id AND a.task_name = ti.task_name
+    ORDER BY ti.start_ts NULLS LAST, r.dag_name, ti.task_name;
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.version_performance(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, version TEXT, is_active BOOLEAN, deployed_at TIMESTAMP, runs BIGINT,
+               success_rate NUMERIC, avg_wall_ms NUMERIC, median_wall_ms NUMERIC)
+LANGUAGE sql STABLE AS $$
+    SELECT v.dag_name, v.version::TEXT, v.is_active, v.deployed_at::TIMESTAMP,
+           count(r.run_id),
+           round(100.0 * count(r.run_id) FILTER (WHERE r.status = 'SUCCESS') / NULLIF(count(r.run_id), 0), 1),
+           round(avg(r.duration_ms)::NUMERIC, 1),
+           round((percentile_cont(0.5) WITHIN GROUP (ORDER BY r.duration_ms))::NUMERIC, 1)
+    FROM dag_engine.fn_dag_family(version_performance.dag_name) f
+    JOIN pgflow.versions v ON v.dag_name = f.dag_name AND f.depth = 0
+    LEFT JOIN pgflow.runs r ON r.dag_name = v.dag_name AND r.version = v.version
+    GROUP BY v.dag_name, v.version_id, v.version, v.is_active, v.deployed_at
+    ORDER BY v.version_id;
+$$;
+
+-- Diff entre as duas últimas versões do DAG (vazio se só há uma)
+CREATE OR REPLACE FUNCTION pgflow.diff_versions(dag_name TEXT)
+RETURNS TABLE (change_type TEXT, task_name TEXT, detail TEXT)
+LANGUAGE sql STABLE AS $$
+    WITH last2 AS (
+        SELECT v.version_id, row_number() OVER (ORDER BY v.version_id DESC) AS n
+        FROM dag_engine.fn_dag_family(diff_versions.dag_name) f
+        JOIN dag_engine.dag_versions v ON v.dag_name = f.dag_name AND f.depth = 0
+    )
+    SELECT d.* FROM dag_engine.fn_diff_versions(
+        (SELECT version_id FROM last2 WHERE n = 2), (SELECT version_id FROM last2 WHERE n = 1)) d
+    WHERE EXISTS (SELECT 1 FROM last2 WHERE n = 2);
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.report(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, run_date DATE, run_type TEXT, run_status TEXT, total_tasks BIGINT,
+               failed_tasks BIGINT, upstream_failed_tasks BIGINT, retried_tasks BIGINT, wall_clock_ms NUMERIC,
+               sla_breaches BIGINT, failure_detail TEXT, sla_breach_detail TEXT, anomaly_detail TEXT)
+LANGUAGE sql STABLE AS $$
+    SELECT h.dag_name::TEXT, h.run_date::DATE, h.run_type::TEXT, h.run_status::TEXT, h.total_tasks::BIGINT,
+           h.failed_tasks::BIGINT, h.upstream_fail_tasks::BIGINT, h.retried_tasks::BIGINT,
+           h.wall_clock_ms::NUMERIC, h.sla_breach_count::BIGINT,
+           h.failure_detail::TEXT, h.sla_breach_detail::TEXT, h.anomaly_detail::TEXT
+    FROM dag_engine.fn_dag_family(report.dag_name) f
+    JOIN dag_semantic.rpt_oncall_handoff h ON h.dag_name = f.dag_name
+    ORDER BY f.depth, h.dag_name;
+$$;
+
+-- ------------------------------------------------------------------------------
 -- Documentação (\dn+, \df+, \dv+ e ferramentas de catálogo leem estes comentários)
 -- ------------------------------------------------------------------------------
 -- Tabelas temporárias de trabalho (DROP TABLE IF EXISTS) não devem gerar NOTICE para o usuário
@@ -391,7 +519,8 @@ ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN
 
 COMMENT ON SCHEMA pgflow IS
     'API pública do pgflow (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
-    'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check().';
+    'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check(). '
+    'Diagnóstico por DAG: health(), run_profile(), version_performance(), diff_versions(dag), report().';
 COMMENT ON SCHEMA dag_engine IS
     'Interno do pgflow: metadados, execução e versionamento. Use o schema pgflow; '
     'as rotinas proc_* daqui são mantidas por compatibilidade.';
@@ -448,6 +577,19 @@ COMMENT ON FUNCTION pgflow.mermaid(TEXT, INT) IS
     'Diagrama Mermaid (flowchart) do DAG; version_id renderiza uma versão histórica.';
 COMMENT ON FUNCTION pgflow.diff_versions(INT, INT) IS
     'Diferenças entre duas versões de um DAG: tasks adicionadas, removidas e alteradas.';
+COMMENT ON FUNCTION pgflow.health(TEXT) IS
+    'Saúde por task ativa do DAG (e dos DAGs que ele dispara): execuções, taxa de sucesso e de retry, '
+    'p50/p95 e health score com rótulo (dag_medallion.gold_pipeline_health).';
+COMMENT ON FUNCTION pgflow.run_profile(TEXT, DATE) IS
+    'Perfil de uma run (padrão: a última) e das runs filhas que ela disparou: por task, início relativo '
+    'ao começo da run, espera na fila, duração, volume, status, SLA e anomalia.';
+COMMENT ON FUNCTION pgflow.version_performance(TEXT) IS
+    'Por versão do DAG: runs, taxa de sucesso e wall time médio e mediano.';
+COMMENT ON FUNCTION pgflow.diff_versions(TEXT) IS
+    'Diferenças entre as duas últimas versões do DAG (vazio se há só uma).';
+COMMENT ON FUNCTION pgflow.report(TEXT) IS
+    'Resumo de plantão da última run do DAG e dos DAGs que ele dispara: status, falhas, retries, '
+    'breaches de SLA e anomalias (dag_semantic.rpt_oncall_handoff).';
 COMMENT ON FUNCTION pgflow.lineage_check(TEXT) IS
     'Confere as dependencies do DAG ativo com as tabelas que as rotinas leem e escrevem. '
     'MISSING_DEPENDENCY: a task lê uma tabela escrita por outra task do DAG sem depender dela; '

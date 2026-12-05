@@ -3,7 +3,7 @@
 -- ==============================================================================
 -- Queue depth timeline, throughput e alertas (fn_check_alerts + pg_cron).
 --
--- Pré-requisito: tour/03_async_execution.sql (os passos são cumulativos)
+-- Pré-requisito: tour/02_versioning.sql (os passos são cumulativos)
 -- ==============================================================================
 
 

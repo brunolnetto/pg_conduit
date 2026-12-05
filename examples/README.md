@@ -58,6 +58,14 @@ psql -v ON_ERROR_STOP=1 -f examples/run_all.sql            # os três domínios
 psql -v ON_ERROR_STOP=1 -f examples/<domínio>/run_all.sql   # um domínio
 ```
 
+Diagnóstico de qualquer DAG (dos exemplos ou seu), só pela API pública: resumo de
+plantão, perfil da última run, saúde por task, desempenho por versão, diff da última
+versão, linhagem e diagrama. Num orquestrador, inclui os DAGs que ele dispara.
+
+```bash
+psql -v dag=varejo_diario -f examples/diagnostico.sql
+```
+
 ## DAG de DAGs
 
 Uma task do orquestrador dispara outro DAG na mesma data:
@@ -100,8 +108,8 @@ Uma task do orquestrador dispara outro DAG na mesma data:
   com `disparar_engajamento`, e `reconciliar_clientes_ativos`, que exige que a fato de
   vendas e a fato de atividade enxerguem os mesmos clientes no dia.
 - **Execução:** 2024-05-04, mudança no OLTP (SCD), 2024-05-05 e backfill até 2024-07-04.
-- `tour/` mostra recursos do motor sobre esses DAGs: observabilidade, versionamento,
-  execução assíncrona, alertas, chunking e camada semântica.
+- `tour/` mostra recursos do motor sobre esses DAGs pela API pública: diagnóstico,
+  redeploy com versionamento, alertas, chunking e camada semântica.
 
 ### `saude` — alocação de uma fato multi-valorada
 

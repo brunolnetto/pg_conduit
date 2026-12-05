@@ -80,6 +80,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── varejo/                 # Retail DW (+ tour/ of engine features)
 │   ├── saude/                  # Multi-valued fact allocation (bridge vs arrays)
 │   ├── social/                 # Social network as a graph + recommendations
+│   ├── diagnostico.sql         # Diagnosis of any DAG: psql -v dag=<name> -f examples/diagnostico.sql
 │   └── run_all.sql             # All three domains
 ├── scripts/
 │   ├── setup_database.sql      # Resets the public schema; loads every domain's raw + procedures
@@ -186,6 +187,12 @@ docker exec -i pgflow_postgres \
 one. Each `dags/_all.sql` starts with `pgflow.reset_dag` for its own DAGs, so domains can be
 re-run independently without touching other DAGs. Details: [`examples/README.md`](examples/README.md).
 
+To diagnose any DAG (an example or your own) through the public API:
+
+```bash
+psql -v dag=varejo_diario -f examples/diagnostico.sql
+```
+
 ### 3) Validate
 
 ```bash
@@ -248,7 +255,16 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `pgflow.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `pgflow.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
 | `pgflow.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
+| `pgflow.report(dag_name)` | on-call summary of the latest run: status, failures, retries, SLA breaches, anomalies |
+| `pgflow.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly |
+| `pgflow.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score and label |
+| `pgflow.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
+| `pgflow.diff_versions(dag_name)` | the diff between the two latest versions |
 | `pgflow.lineage_check(dag_name)` | `dependencies` that disagree with the tables the routines read and write ([details](#dependencies-and-table-lineage)) |
+
+The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
+`diff_versions(dag_name)`) filter by DAG; for an orchestrator they include the DAGs it
+triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
 ### Manifest
 
