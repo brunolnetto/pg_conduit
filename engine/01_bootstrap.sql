@@ -35,6 +35,9 @@ ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS medallion_layer VARCHAR(25
 ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS call_fn   TEXT;
 ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS call_args JSONB NOT NULL DEFAULT '["$1"]';
 ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS layer     TEXT;
+-- medallion_layer: obsoleta, só para leitura compatível; espelha layer (a chave
+-- "medallion_layer" do manifest é sinônimo de "layer", ver fn_normalize_spec)
+ALTER TABLE dag_engine.tasks ALTER COLUMN medallion_layer TYPE TEXT;
 CREATE INDEX IF NOT EXISTS idx_tasks_dag_name ON dag_engine.tasks(dag_name);
 
 -- Migração 3: UNLOGGED para tabelas de estado transitório

@@ -6,7 +6,7 @@
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-TEST_DAGS=(vl_ver vl_sv vl_dup vl_c vl_p vl_h vl_lin vl_src vl_other)
+TEST_DAGS=(vl_ver vl_sv vl_dup vl_c vl_p vl_h vl_lin vl_src vl_other vl_lay)
 
 cleanup() {
     reset_dags "${TEST_DAGS[@]}"
@@ -150,7 +150,7 @@ expect_value "mudanças combinadas: vence o bump mais alto (PATCH + MINOR + MAJO
 expect_value "call_args alterado → MINOR" 'MINOR|v1.1.0|  [MINOR] [CALL_ARGS_CHANGED] vl_sv_a: call_args: ["$1"] → ["$1", {"literal": "x"}]' \
     "SELECT recommended_bump, suggested_tag, diff_summary FROM dag_engine.fn_suggest_semver_bump('vl_sv',
        '$(spec vl_sv "[{\"task_name\":\"vl_sv_a\",\"call_fn\":\"t.ok\",\"call_args\":[\"\$1\",{\"literal\":\"x\"}]},$SV_B]" "$SV_KEYS")')"
-expect_value "medallion_layer alterado → PATCH" "PATCH|v1.0.1|  [PATCH] [MEDALLION_LAYER_CHANGED] vl_sv_a: medallion_layer: null → GOLD" \
+expect_value "layer alterado (via medallion_layer, sinônimo) → PATCH" "PATCH|v1.0.1|  [PATCH] [LAYER_CHANGED] vl_sv_a: layer: null → Gold" \
     "SELECT recommended_bump, suggested_tag, diff_summary FROM dag_engine.fn_suggest_semver_bump('vl_sv',
        '$(spec vl_sv "[{\"task_name\":\"vl_sv_a\",\"call_fn\":\"t.ok\",\"medallion_layer\":\"GOLD\"},$SV_B]" "$SV_KEYS")')"
 expect_value "allow_disconnected alterado → PATCH" "PATCH|v1.0.1|  [PATCH] allow_disconnected: false → true" \
@@ -217,7 +217,7 @@ expect_ok "proc_deploy_dag (compatibilidade) também versiona" \
 expect_value "versões de DAGs diferentes são independentes" "v1.0.0|t|" \
     "SELECT version, is_active, parent_version_id FROM pgflow.versions WHERE dag_name = 'vl_other'"
 
-section "proc_deploy_dag: call_args / medallion_layer / allow_disconnected também versionam"
+section "proc_deploy_dag: call_args / layer / allow_disconnected também versionam"
 DUP_A1='{"task_name":"vl_dup_a","call_fn":"t.echo","call_args":["$1",{"literal":"x"}]}'
 DUP_A2='{"task_name":"vl_dup_a","call_fn":"t.echo","call_args":["$1",{"literal":"y"}]}'
 DUP_A3='{"task_name":"vl_dup_a","call_fn":"t.echo","call_args":["$1",{"literal":"y"}],"medallion_layer":"GOLD"}'
@@ -231,7 +231,7 @@ expect_value "tags estritamente crescentes: MINOR, PATCH, PATCH" "v1.0.0,v1.1.0,
 expect_value "nenhum tag repetido no histórico" "0" \
     "SELECT COUNT(*) FROM (SELECT dag_name, version FROM pgflow.versions WHERE dag_name LIKE 'vl\_%' GROUP BY 1, 2 HAVING COUNT(*) > 1) d"
 expect_value "change_summary descreve cada mudança" \
-    '[MINOR] [CALL_ARGS_CHANGED] vl_dup_a: call_args: ["$1", {"literal": "x"}] → ["$1", {"literal": "y"}]|[PATCH] [MEDALLION_LAYER_CHANGED] vl_dup_a: medallion_layer: null → GOLD|[PATCH] allow_disconnected: false → true' \
+    '[MINOR] [CALL_ARGS_CHANGED] vl_dup_a: call_args: ["$1", {"literal": "x"}] → ["$1", {"literal": "y"}]|[PATCH] [LAYER_CHANGED] vl_dup_a: layer: null → Gold|[PATCH] allow_disconnected: false → true' \
     "SELECT string_agg(btrim(change_summary), '|' ORDER BY version_id) FROM pgflow.versions WHERE dag_name = 'vl_dup' AND parent_version_id IS NOT NULL"
 
 # ------------------------------------------------------------------------------
@@ -258,7 +258,7 @@ expect_value "call_args alterado gera PROC_CHANGED com os argumentos" \
     'PROC_CHANGED|vl_dup_a|era: t.echo($1, {"literal": "x"}) → agora: t.echo($1, {"literal": "y"})' \
     "SELECT change_type, task_name, detail FROM pgflow.diff_versions($DV1, $DV2)"
 expect_value "outras chaves da task geram CONFIG_CHANGED" \
-    'CONFIG_CHANGED|vl_dup_a|era: {} → agora: {"medallion_layer": "GOLD"}' \
+    'CONFIG_CHANGED|vl_dup_a|era: {} → agora: {"layer": "Gold"}' \
     "SELECT change_type, task_name, detail FROM dag_engine.fn_diff_versions($DV2, $DV3)"
 
 # ------------------------------------------------------------------------------
@@ -503,6 +503,27 @@ mm "snapshot + p_show_lineage: aresta de escrita da task removida" "    vl_lin_g
 mm "snapshot + p_show_lineage: aresta de leitura" "    t_versioning_silver -. r .-> vl_lin_gold"
 M=$(value "SELECT dag_engine.fn_dag_to_mermaid('vl_lin', NULL, false, false, true)")
 nomm "ao vivo + p_show_lineage: gold não é mais desenhada" "t_versioning_gold"
+
+# ------------------------------------------------------------------------------
+section "layer: chave única (medallion_layer é sinônimo obsoleto)"
+LAY_B='{"task_name":"vl_lay_bronze","call_fn":"t_versioning.bronze"}'
+out=$(sql "$(deploy_sql "$(spec vl_lay "[$LAY_B,{\"task_name\":\"vl_lay_silver\",\"call_fn\":\"t_versioning.to_silver\",\"medallion_layer\":\"GOLD\",\"dependencies\":[\"vl_lay_bronze\"]}]")")")
+if grep -qE 'WARNING: .*"medallion_layer" está obsoleta \(tasks: vl_lay_silver\); use "layer"' <<<"$out"; then
+    pass "medallion_layer aceito com WARNING de obsolescência"
+else fail "medallion_layer aceito com WARNING de obsolescência" "$out"; fi
+expect_value "uma vez só no deploy (proc_load_dag_spec não repete)" "1" "SELECT $(grep -c 'está obsoleta' <<<"$out")"
+expect_value "gravado como layer, com a caixa do registry (medallion_layer espelha)" "Gold|Gold" \
+    "SELECT layer || '|' || medallion_layer FROM dag_engine.tasks WHERE task_name = 'vl_lay_silver'"
+LAYV1=$(vid vl_lay v1.0.0)
+expect_true "Mermaid ativo e histórico: mesma camada para o mesmo spec (layer → registry → ORCHESTRATION)" \
+    "SELECT regexp_replace(dag_engine.fn_dag_to_mermaid('vl_lay', NULL, false, true, false), '%%[^\n]*', '', 'g')
+          = regexp_replace(dag_engine.fn_dag_to_mermaid('vl_lay', $LAYV1, false, true, false), '%%[^\n]*', '', 'g')"
+M=$(value "SELECT dag_engine.fn_dag_to_mermaid('vl_lay', $LAYV1, false, true, false)")
+mm "histórico: layer do spec sobrescreve o registry" '    subgraph ART_Gold["🥈 Gold"]'
+mm "histórico: sem layer, a camada vem do registry" '    subgraph ART_Bronze["🥈 Bronze"]'
+expect_match "trocar medallion_layer por layer com o mesmo valor não cria versão" 'Spec equivalente ao ativo' \
+    "$(deploy_sql "$(spec vl_lay "[$LAY_B,{\"task_name\":\"vl_lay_silver\",\"call_fn\":\"t_versioning.to_silver\",\"layer\":\"Gold\",\"dependencies\":[\"vl_lay_bronze\"]}]")")"
+expect_value "continua uma versão só" "1" "SELECT COUNT(*) FROM pgflow.versions WHERE dag_name = 'vl_lay'"
 
 cleanup
 finish

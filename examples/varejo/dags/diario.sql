@@ -19,6 +19,6 @@ CALL pgflow.deploy('{
     {"task_name": "disparar_vendas", "trigger": "varejo_vendas", "dependencies": ["disparar_dimensoes"]},
     {"task_name": "disparar_engajamento", "trigger": "varejo_engajamento"},
     {"task_name": "reconciliar_clientes_ativos", "call_fn": "varejo.proc_reconciliar_clientes_ativos",
-     "medallion_layer": "GOLD", "dependencies": ["disparar_vendas", "disparar_engajamento"]}
+     "dependencies": ["disparar_vendas", "disparar_engajamento"]}
     ]
 }', 'Spec inicial — orquestrador do varejo');

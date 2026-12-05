@@ -19,16 +19,13 @@ CALL pgflow.deploy('{
     "allow_disconnected": true,
     "tasks": [
     {"task_name": "snapshot_clientes", "call_fn": "varejo.proc_snapshot_clientes",
-     "call_args": ["$1", "$chunk_filter"], "medallion_layer": "BRONZE",
+     "call_args": ["$1", "$chunk_filter"],
      "chunk_config": {"column": "cliente_id", "buckets": 4, "method": "hash"}},
-    {"task_name": "upsert_clientes_scd1", "call_fn": "varejo.proc_upsert_clientes_scd1",
-     "medallion_layer": "BRONZE"},
-    {"task_name": "upsert_clientes_scd2", "call_fn": "varejo.proc_upsert_clientes_scd2",
-     "medallion_layer": "SILVER"},
+    {"task_name": "upsert_clientes_scd1", "call_fn": "varejo.proc_upsert_clientes_scd1"},
+    {"task_name": "upsert_clientes_scd2", "call_fn": "varejo.proc_upsert_clientes_scd2"},
     {"task_name": "reconciliar_scd2", "call_fn": "varejo.proc_reconciliar_scd2",
-     "medallion_layer": "SILVER", "dependencies": ["snapshot_clientes", "upsert_clientes_scd2"]},
-    {"task_name": "upsert_produtos_scd3", "call_fn": "varejo.proc_upsert_produtos_scd3",
-     "medallion_layer": "SILVER"}
+     "dependencies": ["snapshot_clientes", "upsert_clientes_scd2"]},
+    {"task_name": "upsert_produtos_scd3", "call_fn": "varejo.proc_upsert_produtos_scd3"}
     ]
 }', 'Chunking hash 4x em snapshot_clientes por cliente_id');
 
@@ -37,17 +34,17 @@ CALL pgflow.deploy('{
     "description": "Fato de vendas point-in-time, acumuladas e métricas diárias (OBT)",
     "tasks": [
     {"task_name": "ingestao_fato_vendas", "call_fn": "varejo.proc_ingestao_fato_vendas",
-     "medallion_layer": "SILVER", "max_retries": 1, "retry_delay_seconds": 10},
+     "max_retries": 1, "retry_delay_seconds": 10},
     {"task_name": "acumular_atividade", "call_fn": "varejo.proc_acumular_atividade",
-     "call_args": ["$1", "$chunk_filter"], "medallion_layer": "SILVER",
+     "call_args": ["$1", "$chunk_filter"],
      "dependencies": ["ingestao_fato_vendas"],
      "chunk_config": {"column": "cliente_id", "buckets": 4, "method": "hash"}},
     {"task_name": "acumular_vendas_mes", "call_fn": "varejo.proc_acumular_vendas_mensal",
-     "medallion_layer": "SILVER", "dependencies": ["acumular_atividade"]},
+     "dependencies": ["acumular_atividade"]},
     {"task_name": "ingestao_gold_diaria", "call_fn": "varejo.proc_ingestao_gold_diaria",
-     "medallion_layer": "GOLD", "dependencies": ["acumular_vendas_mes"]},
+     "dependencies": ["acumular_vendas_mes"]},
     {"task_name": "envio_relatorio", "call_fn": "dag_engine.proc_noop",
-     "medallion_layer": "ORCHESTRATION", "dependencies": ["ingestao_gold_diaria"]}
+     "dependencies": ["ingestao_gold_diaria"]}
     ]
 }', 'Chunking hash 4x em acumular_atividade por cliente_id');
 

@@ -27,16 +27,15 @@ CALL pgflow.deploy('{
     "description": "Fato de vendas point-in-time, acumuladas e métricas diárias (OBT)",
     "tasks": [
     {"task_name": "ingestao_fato_vendas", "call_fn": "varejo.proc_ingestao_fato_vendas",
-     "medallion_layer": "SILVER", "max_retries": 1, "retry_delay_seconds": 10},
+     "max_retries": 1, "retry_delay_seconds": 10},
     {"task_name": "acumular_atividade", "call_fn": "varejo.proc_acumular_atividade",
-     "medallion_layer": "SILVER",
      "dependencies": ["ingestao_fato_vendas"]},
     {"task_name": "acumular_vendas_mes", "call_fn": "varejo.proc_acumular_vendas_mensal",
-     "medallion_layer": "SILVER", "dependencies": ["acumular_atividade"]},
+     "dependencies": ["acumular_atividade"]},
     {"task_name": "ingestao_gold_diaria", "call_fn": "varejo.proc_ingestao_gold_diaria",
-     "medallion_layer": "GOLD", "dependencies": ["acumular_vendas_mes"]},
+     "dependencies": ["acumular_vendas_mes"]},
     {"task_name": "envio_relatorio", "call_fn": "dag_engine.proc_noop",
-     "medallion_layer": "ORCHESTRATION", "dependencies": ["ingestao_gold_diaria"]}
+     "dependencies": ["ingestao_gold_diaria"]}
     ]
 }', 'Adicionada task envio_relatorio no downstream do gold');
 

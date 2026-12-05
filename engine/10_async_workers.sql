@@ -145,6 +145,9 @@ DROP FUNCTION IF EXISTS dag_engine.fn_exec_task(TEXT);
 -- Única expansão do motor: deploy e run produzem a mesma topologia para o mesmo spec.
 DROP FUNCTION IF EXISTS dag_engine.fn_expand_chunk_tasks(VARCHAR, TEXT, VARCHAR[], JSONB, DATE);
 DROP FUNCTION IF EXISTS dag_engine.fn_build_chunk_ranges(TEXT, TEXT, TEXT, DATE, INT);
+-- Sem a coluna medallion_layer (sinônimo de layer no spec normalizado): o tipo de
+-- retorno mudou, então a função é recriada.
+DROP FUNCTION IF EXISTS dag_engine.fn_spec_task_rows(JSONB);
 CREATE OR REPLACE FUNCTION dag_engine.fn_spec_task_rows(p_spec JSONB)
 RETURNS TABLE (
     task_order          INT,
@@ -155,7 +158,6 @@ RETURNS TABLE (
     chunk_config        JSONB,
     max_retries         INT,
     retry_delay_seconds INT,
-    medallion_layer     VARCHAR(25),
     layer               TEXT,
     sla_ms_override     BIGINT,
     parent_task         VARCHAR(100),
@@ -198,7 +200,6 @@ RETURNS TABLE (
         n.e->'chunk_config',
         (n.e->>'max_retries')::INT,
         (n.e->>'retry_delay_seconds')::INT,
-        (n.e->>'medallion_layer')::VARCHAR(25),
         n.e->>'layer',
         (n.e->>'sla_ms_override')::BIGINT,
         CASE WHEN n.chunk_index IS NOT NULL THEN (n.e->>'task_name')::VARCHAR(100) END,
@@ -242,7 +243,7 @@ BEGIN
         dependencies, max_retries, retry_delay_seconds,
         chunk_config, sla_ms_override
     )
-    SELECT r.task_name, v_dag_name, r.call_fn, r.call_args, r.medallion_layer, r.layer,
+    SELECT r.task_name, v_dag_name, r.call_fn, r.call_args, r.layer, r.layer,
            '{}', r.max_retries, r.retry_delay_seconds, r.chunk_config, r.sla_ms_override
     FROM dag_engine.fn_spec_task_rows(p_spec) r
     ORDER BY r.task_order

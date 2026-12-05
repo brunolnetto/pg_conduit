@@ -133,12 +133,26 @@ RETURNS JSONB LANGUAGE sql STABLE AS $$
       AND p_call_fn ~ '^[^.]+\.[^.]+$';
 $$;
 
+-- fn_normalize_layer: valor canônico da chave "layer". O vocabulário do
+-- table_layer_registry (Bronze, Silver, Gold, Semantic) é normalizado sem diferenciar
+-- maiúsculas ("SILVER" → "Silver"); outros valores ficam como escritos.
+CREATE OR REPLACE FUNCTION dag_engine.fn_normalize_layer(p_layer JSONB)
+RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE
+        WHEN jsonb_typeof(p_layer) = 'string' AND lower(p_layer #>> '{}') IN ('bronze', 'silver', 'gold', 'semantic')
+        THEN to_jsonb(initcap(p_layer #>> '{}'))
+        ELSE p_layer
+    END;
+$$;
+
 -- fn_normalize_spec: forma canônica de um spec, lida por todo o motor (validação, load,
 -- semver, diff de versões, Mermaid de versão histórica). dag_versions.spec guarda o que o
 -- usuário escreveu; comparações entre versões usam esta forma, então escrever o mesmo
 -- spec de outro jeito (atalho, defaults explícitos) não cria versão.
 --   - atalho "trigger": "<dag>" → "call_fn": "pgflow.trigger_dag",
 --     "call_args": [{"literal": "<dag>"}, "$1"]; exclusivo com call_fn/call_args/chunk_config
+--   - "medallion_layer" (obsoleta) vira "layer"; as duas com valores diferentes: erro.
+--     layer com caixa normalizada (fn_normalize_layer)
 --   - call_args ausente: resolvido pela aridade de call_fn (fn_default_call_args): ["$1"]
 --     se a rotina aceita 1 argumento, [] se aceita só 0
 --   - defaults da task: dependencies [], max_retries 0, retry_delay_seconds 5
@@ -182,6 +196,20 @@ BEGIN
                 v_task := (v_task - 'trigger') || jsonb_build_object(
                     'call_fn',   'pgflow.trigger_dag',
                     'call_args', jsonb_build_array(jsonb_build_object('literal', v_task->'trigger'), '$1'));
+            END IF;
+
+            IF v_task ? 'medallion_layer' THEN
+                IF v_task ? 'layer' AND dag_engine.fn_normalize_layer(v_task->'layer')
+                        IS DISTINCT FROM dag_engine.fn_normalize_layer(v_task->'medallion_layer') THEN
+                    RAISE EXCEPTION 'DAG Spec Error: a task "%" declara "layer" (%) e "medallion_layer" (%) com valores diferentes.',
+                        v_tname, v_task->'layer', v_task->'medallion_layer'
+                        USING HINT = '"medallion_layer" é o nome antigo de "layer": use só "layer".';
+                END IF;
+                v_task := (v_task - 'medallion_layer')
+                          || jsonb_build_object('layer', COALESCE(v_task->'layer', v_task->'medallion_layer'));
+            END IF;
+            IF v_task ? 'layer' THEN
+                v_task := jsonb_set(v_task, '{layer}', dag_engine.fn_normalize_layer(v_task->'layer'));
             END IF;
 
             IF NOT v_task ? 'call_args' THEN
@@ -299,6 +327,7 @@ $$;
 -- p_warn: emite os WARNINGs (FALSE em proc_load_dag_spec, que revalida um spec que o
 -- deploy acabou de validar). Avisa, sem recusar:
 --   - task sem call_args cuja rotina recebe $1 num parâmetro que não é DATE/TIMESTAMP
+--   - chave "medallion_layer" (obsoleta: sinônimo de "layer")
 DROP FUNCTION IF EXISTS dag_engine.fn_validate_spec(JSONB);
 CREATE OR REPLACE FUNCTION dag_engine.fn_validate_spec(p_spec JSONB, p_warn BOOLEAN DEFAULT TRUE)
 RETURNS VOID LANGUAGE plpgsql AS $$
@@ -325,14 +354,23 @@ DECLARE
     v_bad      TEXT;
     v_child    TEXT;
     v_implicit TEXT[];
+    v_legacy   TEXT;
 BEGIN
     -- Tasks sem call_args no spec escrito: a normalização os resolve pela aridade
     SELECT array_agg(t->>'task_name') INTO v_implicit
     FROM jsonb_array_elements(CASE WHEN jsonb_typeof(COALESCE(p_spec->'tasks', p_spec)) = 'array'
                                    THEN COALESCE(p_spec->'tasks', p_spec) ELSE '[]' END) t
     WHERE jsonb_typeof(t) = 'object' AND NOT t ? 'call_args' AND NOT t ? 'trigger';
+    SELECT string_agg(t->>'task_name', ', ') INTO v_legacy
+    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(COALESCE(p_spec->'tasks', p_spec)) = 'array'
+                                   THEN COALESCE(p_spec->'tasks', p_spec) ELSE '[]' END) t
+    WHERE jsonb_typeof(t) = 'object' AND t ? 'medallion_layer';
 
     p_spec  := dag_engine.fn_normalize_spec(p_spec);
+    IF p_warn AND v_legacy IS NOT NULL THEN
+        RAISE WARNING 'DAG Spec: "medallion_layer" está obsoleta (tasks: %); use "layer".', v_legacy
+            USING HINT = 'Trocar "medallion_layer" por "layer" com o mesmo valor não cria versão.';
+    END IF;
     v_tasks := COALESCE(p_spec->'tasks', p_spec);
 
     IF jsonb_typeof(p_spec) = 'object' THEN
@@ -401,13 +439,8 @@ BEGIN
             END IF;
         END LOOP;
 
-        FOREACH v_key IN ARRAY ARRAY['medallion_layer', 'layer'] LOOP
-            IF v_task ? v_key AND jsonb_typeof(v_task->v_key) NOT IN ('string', 'null') THEN
-                RAISE EXCEPTION 'DAG Spec Error: "%" da task "%" deve ser texto.', v_key, v_tname;
-            END IF;
-        END LOOP;
-        IF length(v_task->>'medallion_layer') > 25 THEN
-            RAISE EXCEPTION 'DAG Spec Error: medallion_layer da task "%" excede 25 caracteres.', v_tname;
+        IF v_task ? 'layer' AND jsonb_typeof(v_task->'layer') NOT IN ('string', 'null') THEN
+            RAISE EXCEPTION 'DAG Spec Error: "layer" da task "%" deve ser texto.', v_tname;
         END IF;
     END LOOP;
 

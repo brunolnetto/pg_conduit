@@ -19,3 +19,14 @@ CALL pgflow.reset_dag('saude_alocacao_array');
 \ir alocacao_bridge.sql
 \ir alocacao_array.sql
 \ir diario.sql
+
+-- Camada de cada tabela (linhagem e diagramas Mermaid): a camada de uma task é
+-- inferida pela tabela que ela escreve, sem "layer" no manifest
+INSERT INTO dag_engine.table_layer_registry VALUES
+    ('saude', 'dim_diagnostico',          'Bronze'),
+    ('saude', 'bridge_grupo_diagnostico', 'Bronze'),
+    ('saude', 'fato_consulta',            'Bronze'),
+    ('saude', 'fato_consulta_bigdata',    'Silver'),
+    ('saude', 'alocacao_bridge',          'Gold'),
+    ('saude', 'alocacao_array',           'Gold')
+ON CONFLICT DO NOTHING;

@@ -14,22 +14,22 @@ CALL pgflow.deploy('{
     "name": "social_grafo",
     "description": "ETL do OLTP da rede social de leitores para um modelo de grafo",
     "tasks": [
-    {"task_name": "vertices_leitores", "call_fn": "social.proc_vertices_leitores", "medallion_layer": "SILVER"},
-    {"task_name": "vertices_livros",   "call_fn": "social.proc_vertices_livros",   "medallion_layer": "SILVER"},
-    {"task_name": "vertices_generos",  "call_fn": "social.proc_vertices_generos",  "medallion_layer": "SILVER"},
+    {"task_name": "vertices_leitores", "call_fn": "social.proc_vertices_leitores"},
+    {"task_name": "vertices_livros",   "call_fn": "social.proc_vertices_livros"},
+    {"task_name": "vertices_generos",  "call_fn": "social.proc_vertices_generos"},
 
-    {"task_name": "arestas_segue", "call_fn": "social.proc_arestas_segue", "medallion_layer": "SILVER",
+    {"task_name": "arestas_segue", "call_fn": "social.proc_arestas_segue",
      "dependencies": ["vertices_leitores"]},
-    {"task_name": "arestas_recomendou", "call_fn": "social.proc_arestas_recomendou", "medallion_layer": "GOLD",
+    {"task_name": "arestas_recomendou", "call_fn": "social.proc_arestas_recomendou",
      "dependencies": ["vertices_leitores", "vertices_livros"]},
-    {"task_name": "arestas_leu", "call_fn": "social.proc_arestas_leu", "medallion_layer": "SILVER",
+    {"task_name": "arestas_leu", "call_fn": "social.proc_arestas_leu",
      "dependencies": ["vertices_leitores", "vertices_livros"]},
-    {"task_name": "arestas_pertence_genero", "call_fn": "social.proc_arestas_pertence_genero", "medallion_layer": "SILVER",
+    {"task_name": "arestas_pertence_genero", "call_fn": "social.proc_arestas_pertence_genero",
      "dependencies": ["vertices_livros", "vertices_generos"]},
-    {"task_name": "arestas_interesse", "call_fn": "social.proc_arestas_interesse", "medallion_layer": "SILVER",
+    {"task_name": "arestas_interesse", "call_fn": "social.proc_arestas_interesse",
      "dependencies": ["vertices_leitores", "vertices_generos"]},
 
-    {"task_name": "validar_grafo", "call_fn": "social.proc_validar_grafo", "medallion_layer": "GOLD",
+    {"task_name": "validar_grafo", "call_fn": "social.proc_validar_grafo",
      "dependencies": ["arestas_segue", "arestas_recomendou", "arestas_leu",
                       "arestas_pertence_genero", "arestas_interesse"]}
     ]

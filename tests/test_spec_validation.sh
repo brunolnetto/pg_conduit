@@ -43,10 +43,15 @@ bad "retry_delay_seconds negativo é recusado" '"retry_delay_seconds" da task "s
     "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t.ok","retry_delay_seconds":-1}]')"
 bad "sla_ms_override fracionário é recusado" '"sla_ms_override" da task "sv_bad_a" deve ser um inteiro' \
     "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t.ok","sla_ms_override":1.5}]')"
-bad "medallion_layer que não é texto é recusado" '"medallion_layer" da task "sv_bad_a" deve ser texto' \
+bad "layer que não é texto é recusado" '"layer" da task "sv_bad_a" deve ser texto' \
+    "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t.ok","layer":1}]')"
+bad "medallion_layer (sinônimo de layer) que não é texto é recusado" '"layer" da task "sv_bad_a" deve ser texto' \
     "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t.ok","medallion_layer":1}]')"
-bad "medallion_layer longo demais é recusado" 'medallion_layer da task "sv_bad_a" excede 25 caracteres' \
-    "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t.ok","medallion_layer":"CAMADA_COM_NOME_MUITO_LONGO"}]')"
+bad "layer e medallion_layer com valores diferentes são recusados" \
+    'declara "layer" \("Silver"\) e "medallion_layer" \("GOLD"\) com valores diferentes' \
+    "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t.ok","layer":"Silver","medallion_layer":"GOLD"}]')"
+expect_ok "layer e medallion_layer com o mesmo valor (caixa diferente) são aceitos" \
+    "SELECT pgflow.validate_spec('$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t.ok","layer":"gold","medallion_layer":"GOLD"}]')')"
 
 section "call_fn"
 bad "call_fn sem schema é recusado" 'call_fn "ok" \(task "sv_bad_a"\) deve ter a forma "schema.rotina"' \

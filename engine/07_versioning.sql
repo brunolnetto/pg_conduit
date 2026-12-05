@@ -189,7 +189,6 @@ BEGIN
                 (SELECT COALESCE(jsonb_agg(d ORDER BY d), '[]'::jsonb)
                  FROM jsonb_array_elements_text(elem->'dependencies') d) AS deps,
                 elem->'call_args'                                 AS call_args,
-                elem->>'medallion_layer'                          AS medallion_layer,
                 (elem->>'max_retries')::INT                       AS max_retries,
                 (elem->>'retry_delay_seconds')::INT               AS retry_delay,
                 (elem->>'sla_ms_override')::BIGINT               AS sla_ms,
@@ -207,7 +206,6 @@ BEGIN
                 (SELECT COALESCE(jsonb_agg(d ORDER BY d), '[]'::jsonb)
                  FROM jsonb_array_elements_text(elem->'dependencies') d) AS deps,
                 elem->'call_args'                                 AS call_args,
-                elem->>'medallion_layer'                          AS medallion_layer,
                 (elem->>'max_retries')::INT                       AS max_retries,
                 (elem->>'retry_delay_seconds')::INT               AS retry_delay,
                 (elem->>'sla_ms_override')::BIGINT               AS sla_ms,
@@ -235,10 +233,6 @@ BEGIN
         SELECT 'MINOR', 'CALL_ARGS_CHANGED', v1.task_name,
                'call_args: ' || v1.call_args::TEXT || ' → ' || v2.call_args::TEXT
         FROM v1 JOIN v2 USING (task_name) WHERE v1.call_args IS DISTINCT FROM v2.call_args
-        UNION ALL
-        SELECT 'PATCH', 'MEDALLION_LAYER_CHANGED', v1.task_name,
-               'medallion_layer: ' || COALESCE(v1.medallion_layer,'null') || ' → ' || COALESCE(v2.medallion_layer,'null')
-        FROM v1 JOIN v2 USING (task_name) WHERE v1.medallion_layer IS DISTINCT FROM v2.medallion_layer
         UNION ALL
         SELECT 'MINOR', 'CHUNK_CHANGED', v1.task_name,
                'chunk_config: ' || COALESCE(v1.chunk_cfg::TEXT,'null')

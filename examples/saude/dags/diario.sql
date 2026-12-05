@@ -15,6 +15,6 @@ CALL pgflow.deploy('{
     {"task_name": "disparar_alocacao_bridge", "trigger": "saude_alocacao_bridge"},
     {"task_name": "disparar_alocacao_array", "trigger": "saude_alocacao_array"},
     {"task_name": "reconciliar_alocacao", "call_fn": "saude.proc_reconciliar_alocacao",
-     "medallion_layer": "GOLD", "dependencies": ["disparar_alocacao_bridge", "disparar_alocacao_array"]}
+     "dependencies": ["disparar_alocacao_bridge", "disparar_alocacao_array"]}
     ]
 }', 'Spec inicial — orquestrador da saúde');

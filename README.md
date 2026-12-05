@@ -280,7 +280,7 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 | `tasks[].call_args` | when omitted, resolved from the routine's arity: `["$1"]` (the run date) if it accepts one argument, `[]` if it accepts only zero (a `WARNING` flags a single non-date parameter). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
 | `tasks[].dependencies` | names of tasks of the same DAG |
 | `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
-| `tasks[].medallion_layer`, `layer` | free-text labels used by the telemetry and diagrams |
+| `tasks[].layer` | layer shown in the diagrams (`pgflow.mermaid`, `vw_topological_sort`). Precedence, the same for the active version and historical ones: `layer` → the layer of the table the task writes (`dag_engine.table_layer_registry`) → `ORCHESTRATION`. `Bronze`/`Silver`/`Gold`/`Semantic` are matched case-insensitively; other values are kept as written. Set it only to override the registry. `medallion_layer` is a deprecated synonym (accepted with a `WARNING`; both with different values is an error) |
 | `tasks[].chunk_config` | `{"column", "buckets" (2–64, default 4), "method": "hash" \| "range"}`. `hash` passes `$chunk_filter` (a predicate); `range` (default) passes `$range_start`/`$range_end`, contiguous inclusive windows covering the whole day |
 
 ### Validation happens at deploy time

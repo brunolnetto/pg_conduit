@@ -309,7 +309,7 @@ BEGIN
             SELECT elem->>'task_name'      AS task_name,
                    elem->>'call_fn'        AS call_fn,
                    elem->>'procedure_call' AS proc_call,
-                   elem->>'medallion_layer' AS medallion_layer,
+                   elem->>'layer'          AS spec_layer,
                    ARRAY(SELECT jsonb_array_elements_text(elem->'dependencies')) AS deps
             FROM dag_engine.dag_versions v,
                  dag_engine.fn_normalize_spec(v.spec) AS n(spec),
@@ -317,18 +317,22 @@ BEGIN
             WHERE v.version_id = p_version_id
         ),
         topo AS (
-            SELECT task_name, medallion_layer, call_fn, proc_call, deps, 0 AS lvl
+            SELECT task_name, spec_layer, call_fn, proc_call, deps, 0 AS lvl
             FROM spec_tasks
             WHERE array_length(deps, 1) IS NULL OR array_length(deps, 1) = 0
             UNION ALL
-            SELECT t.task_name, t.medallion_layer, t.call_fn, t.proc_call, t.deps, ts.lvl + 1
+            SELECT t.task_name, t.spec_layer, t.call_fn, t.proc_call, t.deps, ts.lvl + 1
             FROM spec_tasks t
             JOIN topo ts ON ts.task_name = ANY(t.deps)
             WHERE ts.lvl < 100
         )
-        SELECT task_name, MAX(lvl) AS layer, COALESCE(medallion_layer, 'ORCHESTRATION'), call_fn, proc_call, deps
+        -- Mesma precedência da versão ativa (vw_topological_sort): layer do spec →
+        -- camada inferida pelo table_layer_registry → ORCHESTRATION
+        SELECT task_name, MAX(lvl) AS layer,
+               COALESCE(spec_layer, dag_engine.fn_resolve_task_layer(call_fn), 'ORCHESTRATION'),
+               call_fn, proc_call, deps
         FROM topo
-        GROUP BY task_name, medallion_layer, call_fn, proc_call, deps;
+        GROUP BY task_name, spec_layer, call_fn, proc_call, deps;
     END IF;
 
     SELECT MAX(layer) INTO v_max_layer FROM _dag_mermaid_topo;
