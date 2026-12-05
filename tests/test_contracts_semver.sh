@@ -30,7 +30,8 @@ BASE='{"table": "t_cs.fato", "partition": "d", "severity": "error", "role": "pro
        "freshness": {"max_age_days": 1},
        "expressions": [{"name": "pos", "sql": "valor >= 0"}]}'
 # change <jsonb-patch aplicado ao BASE> → "bump|change|detail" das mudanças, separadas por ;
-change() { echo "SELECT COALESCE(string_agg(bump || '|' || change || '|' || detail, ';' ORDER BY detail), '')
+# (ordem por byte: a collation do banco ordena "." e ":" de outro jeito)
+change() { echo "SELECT COALESCE(string_agg(bump || '|' || change || '|' || detail, ';' ORDER BY detail COLLATE \"C\"), '')
                  FROM dag_engine.fn_contract_changes('$BASE'::JSONB, $1)"; }
 set_() { echo "jsonb_set('$BASE'::JSONB, '$1', '$2')"; }
 del()  { echo "('$BASE'::JSONB #- '$1')"; }
@@ -38,7 +39,7 @@ del()  { echo "('$BASE'::JSONB #- '$1')"; }
 section "Regras do contrato"
 expect_value "fn_contract_rules: cada garantia vira uma regra com seu tipo de comparação" \
     'columns.id:flag;columns.id.not_null:flag;columns.id.type:exact;columns.valor:flag;columns.valor.max:max;columns.valor.min:min;name:meta;partition:scope;rows.min:min;severity:severity;unique:set' \
-    "SELECT string_agg(path || ':' || kind, ';' ORDER BY path) FROM dag_engine.fn_contract_rules('{\"table\": \"t\", \"partition\": \"d\", \"severity\": \"error\", \"name\": \"n\",
+    "SELECT string_agg(path || ':' || kind, ';' ORDER BY path COLLATE \"C\") FROM dag_engine.fn_contract_rules('{\"table\": \"t\", \"partition\": \"d\", \"severity\": \"error\", \"name\": \"n\",
         \"columns\": {\"id\": {\"type\": \"integer\", \"not_null\": true}, \"valor\": {\"min\": 0, \"max\": 9}}, \"unique\": [\"id\"], \"rows\": {\"min\": 1}}'::JSONB)"
 
 section "Afrouxar é MAJOR"
