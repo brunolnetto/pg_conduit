@@ -298,6 +298,14 @@ expect_value "fallback síncrono: cada task com o próprio volume (a configuraç
     "SELECT MIN(worker) || '|' || string_agg(task_name || ':' || COALESCE(rows_processed::TEXT, '-'), ',' ORDER BY task_name)
      FROM pgflow.run_status('ex_rows', '2024-04-03')"
 
+section "Custo fixo da run: sem JIT na topologia (#45)"
+# fn_spec_task_rows monta a topologia em toda run e todo deploy. Inlined na consulta que a
+# chamava, disparava o JIT (~300 ms por run). Com SET jit = off ela roda com o próprio plano.
+expect_value "fn_spec_task_rows: jit=off na própria função" "{jit=off}" \
+    "SELECT proconfig::TEXT FROM pg_proc WHERE oid = 'dag_engine.fn_spec_task_rows(jsonb)'::regprocedure"
+expect_match "… e não é inlined: a chamada é um function scan" "Function Scan on fn_spec_task_rows" \
+    "EXPLAIN SELECT * FROM dag_engine.fn_spec_task_rows('{\"tasks\": [{\"task_name\": \"a\", \"call_fn\": \"t.ok\"}]}')"
+
 reset_dags "${DAGS[@]}"
 sql "DROP SCHEMA IF EXISTS t_ex CASCADE" >/dev/null
 finish

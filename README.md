@@ -726,6 +726,19 @@ cancelled: its task becomes `FAILED` and its dependents `UPSTREAM_FAILED`.
 ALTER DATABASE pgflow SET dag_engine.worker_timeout = '2 hours';
 ```
 
+### Fixed cost per run and JIT
+
+Before dispatching, a run expands its version's spec into task instances
+(`dag_engine.fn_spec_task_rows`). The planner can't estimate the JSONB functions in that
+expansion well, so with PostgreSQL's default `jit = on` the query crossed
+`jit_above_cost` and was compiled with LLVM on every run and every deploy: ~300 ms per run
+before the first task, for a few milliseconds of actual work. The function now carries
+`SET jit = off`, so a run reaches its first task in ~10 ms.
+
+This only touches the engine's own query. Your task procedures run with whatever `jit`
+setting your database uses. A test (`tests/test_execution.sh`) fails if the function loses
+the setting.
+
 ---
 
 ## Important Caveats
