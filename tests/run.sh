@@ -23,7 +23,9 @@ PROJECT_ROOT="$(dirname "$TESTS_DIR")"
 source "$PROJECT_ROOT/scripts/expand_sql.sh"
 
 CONTAINER_NAME="${CONTAINER_NAME:-conduit_postgres}"
-BASE_PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U conduit -d conduit}"
+# shellcheck source=../scripts/psql_cmd.sh
+source "$PROJECT_ROOT/scripts/psql_cmd.sh"
+BASE_PSQL=$(direct_psql "${PSQL:-docker exec -i $CONTAINER_NAME psql -U conduit -d conduit}")
 TEST_DB="${TEST_DB:-conduit_test}"
 ENGINE_SCHEMAS="'conduit','dag_engine','dag_medallion','dag_semantic'"
 

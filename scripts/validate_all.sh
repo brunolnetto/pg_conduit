@@ -22,6 +22,9 @@ EXAMPLES=(varejo saude social)
 
 CONTAINER_NAME="${CONTAINER_NAME:-conduit_postgres}"
 PSQL="${PSQL:-docker exec -i $CONTAINER_NAME psql -U conduit -d conduit}"
+# shellcheck source=psql_cmd.sh
+source "$SCRIPT_DIR/psql_cmd.sh"
+PSQL=$(direct_psql "$PSQL")
 LOG_FILE="${LOG_FILE:-$PROJECT_ROOT/validation_log.txt}"
 
 # shellcheck source=expand_sql.sh
