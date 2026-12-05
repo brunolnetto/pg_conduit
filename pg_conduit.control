@@ -1,0 +1,7 @@
+# pg_conduit: orquestrador de DAGs nativo do PostgreSQL
+comment = 'DAG orchestration engine in native PostgreSQL: dependencies, retries, schedules, async workers, data contracts and observability'
+default_version = '1.0.0'
+requires = 'dblink'
+relocatable = false
+superuser = true
+trusted = false

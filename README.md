@@ -16,6 +16,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - [Architecture Overview](#architecture-overview)
 - [Repository Structure](#repository-structure)
 - [Prerequisites](#prerequisites)
+- [Installation](#installation)
 - [Quick Start](#quick-start)
 - [Core Schemas](#core-schemas)
 - [Public API (`conduit` schema)](#public-api-conduit-schema)
@@ -55,6 +56,9 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 ```text
 .
 ├── pg_conduit.sql           # Entry point: loads engine/ modules in dependency order (idempotent)
+├── pg_conduit.control       # Extension control file (requires dblink)
+├── Makefile                 # PGXS: builds sql/pg_conduit--<version>.sql from the engine, make install
+├── META.json                # PGXN distribution metadata
 ├── engine/
 │   ├── 01_bootstrap.sql        # Extensions, dag_engine schema, tasks, call builder, cycle guard
 │   ├── 02_runtime_tables.sql   # dag_runs, task_instances, state_transitions, dag_versions
@@ -86,6 +90,9 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 ├── scripts/
 │   ├── setup_database.sql      # Resets the public schema; loads every domain's raw + procedures
 │   ├── expand_sql.sh           # Inlines \ir includes so SQL can be piped to psql
+│   ├── build_extension.sh      # Engine → extension script (CREATE EXTENSION pg_conduit)
+│   ├── test_extension.sh       # Extension upgrade (ALTER EXTENSION UPDATE) and pg_dump/restore
+│   ├── psql_cmd.sh             # Uses the psql binary directly instead of Debian's pg_wrapper
 │   └── validate_all.sh         # End-to-end validation (reset → engine ×2 → all examples → invariants → engine tests)
 ├── tests/
 │   ├── run.sh                  # Test runner: throwaway database, all test files, coverage gate
@@ -107,6 +114,51 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 
 > `pg_cron` must be present in `shared_preload_libraries`, and `cron.database_name`
 > must point to the pg_conduit database. The `Dockerfile` already configures both.
+
+---
+
+## Installation
+
+The engine installs either as an extension or as a plain script. Both are built from the
+same `engine/` modules and create the same objects (schemas `conduit`, `dag_engine`,
+`dag_medallion`, `dag_semantic`). It needs a superuser (`dblink` is not a trusted
+extension). Install `pg_cron` first if you want scheduling: the engine detects it at
+runtime.
+
+**From PGXN**
+
+```bash
+pgxn install pg_conduit
+psql -d mydb -c 'CREATE EXTENSION pg_conduit CASCADE'   # CASCADE also creates dblink
+```
+
+**From a checkout (PGXS)**
+
+```bash
+make && sudo make install            # uses the pg_config on PATH (PG_CONFIG=... to pick another)
+psql -d mydb -c 'CREATE EXTENSION pg_conduit CASCADE'
+```
+
+**As a script** (development, or where you cannot install extension files)
+
+```bash
+psql -d mydb -v ON_ERROR_STOP=1 -f pg_conduit.sql   # idempotent: re-running it upgrades
+```
+
+### Upgrades, backups and removal (extension)
+
+- **Upgrade:** install the new version's files and run
+  `ALTER EXTENSION pg_conduit UPDATE`. The engine script is idempotent, so the upgrade
+  script from each earlier version is the new script itself (`UPGRADE_FROM` in the
+  `Makefile` lists the versions it is generated for).
+- **Backup:** specs, versions, runs and telemetry are in the engine's tables, which are
+  marked for `pg_dump`. Restore with triggers off, so the engine's state-change triggers
+  do not log the restored rows a second time:
+  `PGOPTIONS='-c session_replication_role=replica' psql -d newdb -f dump.sql`.
+- **Removal:** `DROP EXTENSION pg_conduit CASCADE` removes every engine schema and object,
+  and with them anything of yours that depends on them. Jobs in `pg_cron` belong to
+  `pg_cron` and stay: unschedule them first
+  (`SELECT cron.unschedule(jobname) FROM cron.job WHERE jobname = 'dag_alert_check' OR jobname LIKE 'dag\_run\_%'`).
 
 ---
 
@@ -829,6 +881,20 @@ the setting.
    ./scripts/validate_all.sh
    ```
 4. Verify operational views/procedures with sample DAG runs.
+
+The test suite can also run against the extension (`make install` first):
+`INSTALL=extension tests/run.sh` ends with `DROP EXTENSION`, which must remove every
+engine schema; `scripts/test_extension.sh <git-ref> <version>` checks an upgrade from the
+version built at `<git-ref>` and a `pg_dump`/restore.
+
+### Releasing to PGXN
+
+1. Bump the version in `pg_conduit.control` (`default_version`) and in `META.json`
+   (`version` and `provides.pg_conduit.version`; CI checks that they agree), and add the
+   previous version to `UPGRADE_FROM` in the `Makefile`.
+2. Tag it: `git tag v1.0.1 && git push origin v1.0.1`. The `release` workflow bundles the
+   repository with `pgxn-bundle`, uploads it to PGXN (secrets `PGXN_USERNAME` and
+   `PGXN_PASSWORD`) and attaches the zip to a GitHub release.
 
 ---
 
