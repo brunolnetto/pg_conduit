@@ -44,7 +44,7 @@ deploy "$(spec cr_other '[{"task_name":"cr_other_a","call_fn":"t.ok"}]' "\"sched
 expect_match "redeploy sem schedule avisa que o job foi removido" 'job pg_cron "dag_run_cr_dag" removido' \
     "$(deploy_sql "$(spec cr_dag "$TASKS")")"
 expect_value "redeploy sem schedule remove o job" "" "$(jobs_of cr_dag)"
-expect_value "versão ativa sem schedule" "" "SELECT COALESCE(schedule, '') FROM pgflow.dags WHERE dag_name = 'cr_dag'"
+expect_value "versão ativa sem schedule" "" "SELECT COALESCE(schedule, '') FROM conduit.dags WHERE dag_name = 'cr_dag'"
 expect_match "redeploy sem schedule e sem job: nada a remover" 'sem schedule definido. Job pg_cron não registrado' \
     "$(deploy_sql "$(spec cr_dag '[{"task_name":"cr_dag_a","call_fn":"t.ok","max_retries":1}]')")"
 expect_value "o job de outro DAG não é afetado" "$SCHED_A|true" "$(jobs_of cr_other)"
@@ -52,7 +52,7 @@ deploy "$(spec cr_dag "$TASKS" "\"schedule\": \"$SCHED_A\"")"
 expect_value "schedule de volta registra o job de novo" "$SCHED_A|true" "$(jobs_of cr_dag)"
 
 section "reset_dag e dag_alert_check"
-expect_ok "reset_dag" "CALL pgflow.reset_dag('cr_dag')"
+expect_ok "reset_dag" "CALL conduit.reset_dag('cr_dag')"
 expect_value "reset_dag remove o job do DAG" "" "$(jobs_of cr_dag)"
 expect_value "o job de outro DAG continua" "$SCHED_A|true" "$(jobs_of cr_other)"
 expect_value "dag_alert_check registrado na carga do motor" "*/5 * * * *|SELECT dag_engine.fn_check_alerts()" \

@@ -1,25 +1,25 @@
 services:
   postgres:
     build: .
-    image: pgflow-postgres:15
-    container_name: pgflow_postgres
+    image: conduit-postgres:15
+    container_name: conduit_postgres
     environment:
-      POSTGRES_USER: pgflow
-      POSTGRES_PASSWORD: pgflow
-      POSTGRES_DB: pgflow
+      POSTGRES_USER: conduit
+      POSTGRES_PASSWORD: conduit
+      POSTGRES_DB: conduit
     ports:
-      - "${PGFLOW_PORT:-5432}:5432"
+      - "${CONDUIT_PORT:-5432}:5432"
     volumes:
-      - pgflow_data:/var/lib/postgresql/data
-      # Repositório inteiro (engine/, examples/, scripts/) disponível em /pgflow
-      - .:/pgflow:ro
+      - conduit_data:/var/lib/postgresql/data
+      # Repositório inteiro (engine/, examples/, scripts/) disponível em /pg_conduit
+      - .:/pg_conduit:ro
       # Executados apenas na primeira inicialização (volume vazio), em ordem alfabética
       - ./docker/initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pgflow -d pgflow"]
+      test: ["CMD-SHELL", "pg_isready -U conduit -d conduit"]
       interval: 5s
       timeout: 5s
       retries: 20
 
 volumes:
-  pgflow_data:
+  conduit_data:

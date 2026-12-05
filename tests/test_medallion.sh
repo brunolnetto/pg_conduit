@@ -29,7 +29,7 @@ cleanup
 sql_script >/dev/null <<'SQL'
 CREATE SCHEMA t_medallion;
 -- Trabalho com duração controlada; falha (relation missing) nas datas de `bad`;
--- informa o volume com pgflow.report_rows (10x em 2023-03-15)
+-- informa o volume com conduit.report_rows (10x em 2023-03-15)
 CREATE PROCEDURE t_medallion.work(p DATE, task TEXT, secs NUMERIC, bad TEXT DEFAULT NULL, nrows INT DEFAULT NULL)
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -38,7 +38,7 @@ BEGIN
         EXECUTE 'SELECT 1 FROM t_medallion.tabela_inexistente';
     END IF;
     IF nrows IS NOT NULL THEN
-        PERFORM pgflow.report_rows(CASE WHEN p = '2023-03-15' THEN nrows * 10 ELSE nrows END);
+        PERFORM conduit.report_rows(CASE WHEN p = '2023-03-15' THEN nrows * 10 ELSE nrows END);
     END IF;
 END $$;
 CREATE PROCEDURE t_medallion.timeout(p DATE)
@@ -79,7 +79,7 @@ expect_ok "deploy do DAG fan-out/fan-in" "$(deploy_sql "$(fan_spec 0.4)")"
 V1=$(value "SELECT version_id FROM dag_engine.dag_versions WHERE dag_name = 'md_fan' AND is_active")
 expect_error "catchup de 20 dias reporta os 2 dias com falha" \
     '2 dia\(s\) com falha: 2023-03-05 \(FAILED\), 2023-03-12 \(FAILED\)' \
-    "CALL pgflow.catchup('md_fan', '2023-03-01', '2023-03-20')"
+    "CALL conduit.catchup('md_fan', '2023-03-01', '2023-03-20')"
 expect_value "20 runs BACKFILL (18 SUCCESS, 2 FAILED)" "20|18|2" \
     "SELECT COUNT(*) || '|' || COUNT(*) FILTER (WHERE status = 'SUCCESS') || '|' || COUNT(*) FILTER (WHERE status = 'FAILED')
      FROM dag_engine.dag_runs WHERE dag_name = 'md_fan' AND run_type = 'BACKFILL'"
@@ -170,7 +170,7 @@ expect_value "nenhuma linha de saúde para runs BACKFILL" "0|0" \
 sql "CREATE TABLE t_medallion.health_seen (version_id INT, d DATE, task_name TEXT, healthy BOOLEAN, score NUMERIC,
                                            PRIMARY KEY (version_id, d, task_name))" >/dev/null
 run_and_capture() {  # $1 = data, $2 = version_id
-    expect_ok "run incremental $1" "CALL pgflow.run('md_fan', '$1')"
+    expect_ok "run incremental $1" "CALL conduit.run('md_fan', '$1')"
     sql "DELETE FROM t_medallion.health_seen WHERE version_id = $2 AND d = '$1';
          INSERT INTO t_medallion.health_seen
          SELECT $2, '$1', task_name, health_score >= 95 AND health_label <> '🔵 CALIBRANDO', health_score
@@ -261,7 +261,7 @@ expect_value "array mensal: mínimo e média do mês de md_clean_b (≤ 80)" "t"
 
 section "Reprocessamento do mesmo dia (GUARDA 2: sem shift)"
 sql "DELETE FROM t.attempts WHERE task = 'flaky' AND run_date = '2023-03-25'" >/dev/null
-expect_ok "clear_run 2023-03-25" "CALL pgflow.clear_run('md_fan', '2023-03-25')"
+expect_ok "clear_run 2023-03-25" "CALL conduit.clear_run('md_fan', '2023-03-25')"
 run_and_capture "2023-03-25" "$V1"
 for task in md_extract md_clean_a md_clean_b; do
     expect_true "rerun não desloca o bitmap de $task (só reavalia o bit 31)" \
@@ -316,7 +316,7 @@ expect_value "dim_dependency_edge materializa as arestas da v2" "6" \
 section "DAG lateral md_side (TIMEOUT sistemático)"
 expect_ok "deploy md_side" "$(deploy_sql "$(spec md_side '[{"task_name":"md_side_src","call_fn":"t.ok"},{"task_name":"md_side_sink","call_fn":"t_medallion.timeout","dependencies":["md_side_src"]}]')")"
 expect_error "catchup md_side falha nos 5 dias" '5 dia\(s\) com falha' \
-    "CALL pgflow.catchup('md_side', '2023-04-01', '2023-04-05')"
+    "CALL conduit.catchup('md_side', '2023-04-01', '2023-04-05')"
 expect_value "falha classificada como TIMEOUT" "TIMEOUT" \
     "SELECT DISTINCT ec.error_class_name FROM dag_medallion.fato_task_exec f JOIN dag_medallion.dim_error_class ec USING (error_class_sk)
      WHERE f.task_name = 'md_side_sink'"
@@ -324,7 +324,7 @@ expect_value "falha classificada como TIMEOUT" "TIMEOUT" \
 section "Isolamento entre DAGs"
 VSIDE=$(value "SELECT version_id FROM dag_engine.dag_versions WHERE dag_name = 'md_side' AND is_active")
 expect_ok "run INCREMENTAL de md_side (falha registrada, sem erro)" \
-    "CALL pgflow.run('md_side', '2023-04-10', raise_on_failure => false)"
+    "CALL conduit.run('md_side', '2023-04-10', raise_on_failure => false)"
 expect_value "saúde cumulativa da versão de md_side só tem tasks de md_side" "md_side_sink,md_side_src" \
     "SELECT string_agg(task_name, ',' ORDER BY task_name) FROM dag_medallion.task_health_cumulative WHERE version_id = $VSIDE"
 expect_value "array mensal da versão de md_side só tem tasks de md_side" "md_side_sink,md_side_src" \
@@ -342,7 +342,7 @@ expect_ok "deploy md_fourth (schedule \"30 seconds\")" \
     "$(deploy_sql "$(spec md_fourth '[{"task_name":"md_fourth_a","call_fn":"t.ok"}]' '"schedule": "30 seconds"')")"
 sql "DELETE FROM dag_medallion.dim_dependency_edge WHERE dag_name = 'md_side'" >/dev/null
 expect_ok "run de md_side (deployado antes de md_third/md_fourth)" \
-    "CALL pgflow.run('md_side', '2023-04-11', raise_on_failure => false)"
+    "CALL conduit.run('md_side', '2023-04-11', raise_on_failure => false)"
 expect_value "arestas de md_side são materializadas mesmo não sendo o último deploy" "md_side_src>md_side_sink|$VSIDE" \
     "SELECT string_agg(parent_task || '>' || child_task || '|' || version_id, ',') FROM dag_medallion.dim_dependency_edge WHERE dag_name = 'md_side'"
 expect_value "arestas de todas as versões ativas continuam (md_fan v2: 6)" "6" \
@@ -355,8 +355,8 @@ expect_value "fn_cron_field_int: passo (*/5) → NULL" "" "SELECT dag_engine.fn_
 expect_value "fn_cron_field_int: '*' → NULL" "" "SELECT dag_engine.fn_cron_field_int('*/5 * * * *', 2)"
 expect_value "fn_cron_field_int: atalho @daily → NULL" "" "SELECT dag_engine.fn_cron_field_int('@daily', 2)"
 expect_value "fn_cron_field_int: '30 seconds' → NULL" "" "SELECT dag_engine.fn_cron_field_int('30 seconds', 1)"
-expect_ok "run de md_third (@daily)" "CALL pgflow.run('md_third', '2023-05-01')"
-expect_ok "run de md_fourth (30 seconds)" "CALL pgflow.run('md_fourth', '2023-05-01')"
+expect_ok "run de md_third (@daily)" "CALL conduit.run('md_third', '2023-05-01')"
+expect_ok "run de md_fourth (30 seconds)" "CALL conduit.run('md_fourth', '2023-05-01')"
 expect_value "gold_schedule_adherence consultável; @daily/30 seconds sem horário planejado" \
     "md_fourth|30 seconds|||🔵 SEM AGENDAMENTO;md_third|@daily|||🔵 SEM AGENDAMENTO" \
     "SELECT string_agg(dag_name || '|' || schedule || '|' || COALESCE(planned_start_ts::TEXT, '') || '|' || COALESCE(delay_minutes::TEXT, '')
@@ -571,7 +571,7 @@ section "Grão por DAG: outro DAG nos mesmos dias"
 # durações diferentes: com as duas em 0.05 s os percentuais empatavam em 50,00 e ambas eram CRITICAL PATH
 deploy "$(spec md_twin '[{"task_name":"md_twin_a","call_fn":"t.sleep","call_args":["$1",0.05]},
                           {"task_name":"md_twin_b","call_fn":"t.sleep","call_args":["$1",0.1],"dependencies":["md_twin_a"]}]')"
-expect_ok "catchup de md_twin nos 6 primeiros dias de md_fan" "CALL pgflow.catchup('md_twin', '2023-03-01', '2023-03-06')"
+expect_ok "catchup de md_twin nos 6 primeiros dias de md_fan" "CALL conduit.catchup('md_twin', '2023-03-01', '2023-03-06')"
 expect_value "gold_cross_run_correlation: só pares do mesmo DAG; md_fan intacto" "0|6|30" \
     "SELECT (SELECT COUNT(*) FROM dag_medallion.gold_cross_run_correlation
              WHERE (task_a LIKE 'md\_twin%') <> (task_b LIKE 'md\_twin%')) || '|' ||
@@ -594,7 +594,7 @@ expect_value "gold_critical_path: md_twin aparece com as próprias tasks, sob o 
     "SELECT string_agg(task_name, ',' ORDER BY task_name) FROM dag_medallion.gold_critical_path WHERE dag_name = 'md_twin'"
 
 for d in 2023-03-21 2023-03-22 2023-03-23; do
-    sql "CALL pgflow.run('md_twin', '$d')" >/dev/null
+    sql "CALL conduit.run('md_twin', '$d')" >/dev/null
 done
 expect_value "rpt_monthly_sla_delivery: md_twin (3 runs INCREMENTAL em março) só conta as próprias tasks" "3|2" \
     "SELECT total_runs || '|' || tasks_calibrating FROM dag_semantic.rpt_monthly_sla_delivery

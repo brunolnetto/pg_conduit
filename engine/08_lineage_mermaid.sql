@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 08_lineage_mermaid
+-- pg_conduit engine — 08_lineage_mermaid
 -- ==============================================================================
 -- Linhagem de tabelas via catálogo, fn_resolve_task_layer, vw_topological_sort,
 -- rpt_historical_incidents e fn_dag_to_mermaid.
@@ -515,7 +515,7 @@ $$;
 -- Checagem de dependencies contra a linhagem de tabelas (como o ref() do dbt)
 -- ─────────────────────────────────────────────────────────────────────────────
 -- fn_task_lineage: linhagem de uma task para a checagem. Vazia para rotinas do motor
--- (pgflow.trigger_dag, dag_engine.proc_noop), inexistentes ou sobrecarregadas
+-- (conduit.trigger_dag, dag_engine.proc_noop), inexistentes ou sobrecarregadas
 -- (to_regproc NULL), sem o NOTICE de fn_table_lineage. A leitura de uma view inclui,
 -- recursivamente, as tabelas que ela lê. A escrita numa tabela com chave estrangeira
 -- gera FK_READ da tabela referenciada: a constraint a lê, mas só a linha referenciada,
@@ -525,7 +525,7 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_task_lineage(p_call_fn TEXT)
 RETURNS TABLE (direction TEXT, table_schema TEXT, table_name TEXT)
 LANGUAGE plpgsql STABLE AS $$
 BEGIN
-    IF p_call_fn IS NULL OR split_part(p_call_fn, '.', 1) IN ('pgflow', 'dag_engine')
+    IF p_call_fn IS NULL OR split_part(p_call_fn, '.', 1) IN ('conduit', 'dag_engine')
        OR to_regproc(p_call_fn) IS NULL THEN
         RETURN;
     END IF;
@@ -561,7 +561,7 @@ $$;
 -- fn_lineage_findings: confere as dependencies de um spec com o que as rotinas leem e
 -- escrevem (fn_table_lineage). Trabalha no spec normalizado, antes da expansão de chunks
 -- (chunks da mesma task são a mesma rotina). Uma task que dispara um DAG filho
--- (pgflow.trigger_dag) lê e escreve o que as tasks dos DAGs que ele alcança leem e
+-- (conduit.trigger_dag) lê e escreve o que as tasks dos DAGs que ele alcança leem e
 -- escrevem (versões ativas). Achados:
 --   MISSING_DEPENDENCY  (A) a task lê uma tabela que outra task do mesmo DAG escreve, e
 --                           não depende dela (direta ou indiretamente)
@@ -580,7 +580,7 @@ LANGUAGE sql STABLE AS $$
     t AS (
         SELECT x->>'task_name' AS tn,
                x->>'call_fn'   AS fn,
-               CASE WHEN x->>'call_fn' = 'pgflow.trigger_dag' THEN x->'call_args'->0->>'literal' END AS child,
+               CASE WHEN x->>'call_fn' = 'conduit.trigger_dag' THEN x->'call_args'->0->>'literal' END AS child,
                ARRAY(SELECT jsonb_array_elements_text(x->'dependencies')) AS deps
         FROM spec, jsonb_array_elements(COALESCE(spec.s->'tasks', spec.s)) x
     ),
@@ -590,7 +590,7 @@ LANGUAGE sql STABLE AS $$
         UNION ALL
         SELECT s.tn, dt.call_args->0->>'literal', s.path || (dt.call_args->0->>'literal')
         FROM sub s JOIN dag_engine.tasks dt ON dt.dag_name = s.dag
-        WHERE dt.call_fn = 'pgflow.trigger_dag'
+        WHERE dt.call_fn = 'conduit.trigger_dag'
           AND NOT (dt.call_args->0->>'literal') = ANY (s.path)
     ),
     fns AS (
@@ -598,7 +598,7 @@ LANGUAGE sql STABLE AS $$
         UNION
         SELECT s.tn, dt.call_fn, s.dag
         FROM sub s JOIN dag_engine.tasks dt ON dt.dag_name = s.dag
-        WHERE dt.call_fn <> 'pgflow.trigger_dag'
+        WHERE dt.call_fn <> 'conduit.trigger_dag'
     ),
     lin AS (
         SELECT DISTINCT f.tn, l.direction, l.table_schema || '.' || l.table_name AS tbl, f.via

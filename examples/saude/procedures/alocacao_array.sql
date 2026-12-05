@@ -45,7 +45,7 @@ BEGIN
     WHERE f.data_consulta = p_data
     GROUP BY f.consulta_id, f.data_consulta, f.valor_consulta;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;
 
@@ -67,6 +67,6 @@ BEGIN
     WHERE f.data_consulta = p_data
     GROUP BY f.data_consulta, t.cid_diagnostico;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;

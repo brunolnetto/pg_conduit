@@ -1,8 +1,8 @@
 #!/bin/bash
 # ==============================================================================
 # Versionamento (07_versioning), linhagem/Mermaid (08_lineage_mermaid) e os
-# wrappers públicos pgflow.versions, pgflow.diff_versions(), pgflow.mermaid()
-# e pgflow.catchup(..., version_id => N).
+# wrappers públicos conduit.versions, conduit.diff_versions(), conduit.mermaid()
+# e conduit.catchup(..., version_id => N).
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -172,20 +172,20 @@ expect_ok "description alterada" "$(deploy_sql "$(spec vl_ver "[$VER_T1]" '"desc
 expect_ok "schedule adicionado" "$(deploy_sql "$(spec vl_ver "[$VER_T1]" '"description": "d2", "schedule": "@daily"')")"
 expect_ok "task adicionada" "$(deploy_sql "$(spec vl_ver "[$VER_T1,$VER_T2]" '"description": "d2", "schedule": "@daily"')")"
 expect_ok "call_fn alterado (com change_summary manual)" \
-    "CALL pgflow.deploy('$(spec vl_ver "[$VER_T1,$VER_T2B]" '"description": "d2", "schedule": "@daily"')', 'troca de rotina')"
+    "CALL conduit.deploy('$(spec vl_ver "[$VER_T1,$VER_T2B]" '"description": "d2", "schedule": "@daily"')', 'troca de rotina')"
 expect_value "tags seguem INITIAL → PATCH → MINOR → MAJOR → MAJOR" "v1.0.0,v1.0.1,v1.1.0,v2.0.0,v3.0.0" \
-    "SELECT string_agg(version, ',' ORDER BY version_id) FROM pgflow.versions WHERE dag_name = 'vl_ver'"
+    "SELECT string_agg(version, ',' ORDER BY version_id) FROM conduit.versions WHERE dag_name = 'vl_ver'"
 expect_value "só a última versão está ativa" "v3.0.0" \
-    "SELECT string_agg(version, ',') FROM pgflow.versions WHERE dag_name = 'vl_ver' AND is_active"
+    "SELECT string_agg(version, ',') FROM conduit.versions WHERE dag_name = 'vl_ver' AND is_active"
 expect_true "cada versão aponta para a anterior como pai (a 1ª não tem pai)" \
     "SELECT bool_and(parent_version_id IS NOT DISTINCT FROM prev) AND COUNT(*) = 5
      FROM (SELECT parent_version_id, LAG(version_id) OVER (ORDER BY version_id) prev
-           FROM pgflow.versions WHERE dag_name = 'vl_ver') s"
+           FROM conduit.versions WHERE dag_name = 'vl_ver') s"
 expect_value "change_summary vem do diff (ou do parâmetro summary)" \
     'Primeiro deploy.|  [PATCH] description: "d1" → "d2"|  [MINOR] schedule: "null" → "@daily"|  [MAJOR] [ADDED] vl_ver_b: task adicionada|troca de rotina' \
-    "SELECT string_agg(change_summary, '|' ORDER BY version_id) FROM pgflow.versions WHERE dag_name = 'vl_ver'"
-expect_value "pgflow.versions expõe schedule, deployed_by e o spec publicado" "@daily|t|t.ok" \
-    "SELECT schedule, deployed_by = current_user, spec->'tasks'->1->>'call_fn' FROM pgflow.versions
+    "SELECT string_agg(change_summary, '|' ORDER BY version_id) FROM conduit.versions WHERE dag_name = 'vl_ver'"
+expect_value "conduit.versions expõe schedule, deployed_by e o spec publicado" "@daily|t|t.ok" \
+    "SELECT schedule, deployed_by = current_user, spec->'tasks'->1->>'call_fn' FROM conduit.versions
      WHERE dag_name = 'vl_ver' AND is_active"
 expect_value "dag_versions guarda description/schedule extraídos do manifest" "d1||d2|@daily" \
     "SELECT (SELECT description || '|' || COALESCE(schedule, '') FROM dag_engine.dag_versions WHERE dag_name = 'vl_ver' AND version_tag = 'v1.0.0')
@@ -203,7 +203,7 @@ OUT=$(sql "$(deploy_sql "$(spec vl_ver "[$VER_T2B,{\"task_name\":\"vl_ver_a\",\"
 if grep -q 'Spec equivalente ao ativo para "vl_ver"' <<<"$OUT"; then pass "tasks reordenadas + defaults explícitos: WARNING de spec equivalente"
 else fail "tasks reordenadas + defaults explícitos: WARNING de spec equivalente" "$OUT"; fi
 expect_value "nenhuma versão nova e a ativa continua v3.0.0" "5|v3.0.0" \
-    "SELECT COUNT(*), MAX(version) FILTER (WHERE is_active) FROM pgflow.versions WHERE dag_name = 'vl_ver'"
+    "SELECT COUNT(*), MAX(version) FILTER (WHERE is_active) FROM conduit.versions WHERE dag_name = 'vl_ver'"
 
 section "proc_deploy_dag: erros"
 expect_error "manifest sem name é recusado (proc_deploy_dag)" 'campo "name" é obrigatório' \
@@ -211,11 +211,11 @@ expect_error "manifest sem name é recusado (proc_deploy_dag)" 'campo "name" é 
 expect_error "spec inválido não cria versão" 'depende de "vl_ver_zz"' \
     "$(deploy_sql "$(spec vl_ver "[$VER_T1,{\"task_name\":\"vl_ver_b\",\"call_fn\":\"t.ok\",\"dependencies\":[\"vl_ver_zz\"]}]")")"
 expect_value "versão ativa intacta após deploy recusado" "5|v3.0.0" \
-    "SELECT COUNT(*), MAX(version) FILTER (WHERE is_active) FROM pgflow.versions WHERE dag_name = 'vl_ver'"
+    "SELECT COUNT(*), MAX(version) FILTER (WHERE is_active) FROM conduit.versions WHERE dag_name = 'vl_ver'"
 expect_ok "proc_deploy_dag (compatibilidade) também versiona" \
     "CALL dag_engine.proc_deploy_dag('$(spec vl_other '[{"task_name":"vl_other_a","call_fn":"t.ok"}]')')"
 expect_value "versões de DAGs diferentes são independentes" "v1.0.0|t|" \
-    "SELECT version, is_active, parent_version_id FROM pgflow.versions WHERE dag_name = 'vl_other'"
+    "SELECT version, is_active, parent_version_id FROM conduit.versions WHERE dag_name = 'vl_other'"
 
 section "proc_deploy_dag: call_args / layer / allow_disconnected também versionam"
 DUP_A1='{"task_name":"vl_dup_a","call_fn":"t.echo","call_args":["$1",{"literal":"x"}]}'
@@ -227,22 +227,22 @@ expect_ok "só call_args muda" "$(deploy_sql "$(spec vl_dup "[$DUP_A2,$DUP_B]")"
 expect_ok "só medallion_layer muda" "$(deploy_sql "$(spec vl_dup "[$DUP_A3,$DUP_B]")")"
 expect_ok "só allow_disconnected muda" "$(deploy_sql "$(spec vl_dup "[$DUP_A3,$DUP_B]" '"allow_disconnected": true')")"
 expect_value "tags estritamente crescentes: MINOR, PATCH, PATCH" "v1.0.0,v1.1.0,v1.1.1,v1.1.2" \
-    "SELECT string_agg(version, ',' ORDER BY version_id) FROM pgflow.versions WHERE dag_name = 'vl_dup'"
+    "SELECT string_agg(version, ',' ORDER BY version_id) FROM conduit.versions WHERE dag_name = 'vl_dup'"
 expect_value "nenhum tag repetido no histórico" "0" \
-    "SELECT COUNT(*) FROM (SELECT dag_name, version FROM pgflow.versions WHERE dag_name LIKE 'vl\_%' GROUP BY 1, 2 HAVING COUNT(*) > 1) d"
+    "SELECT COUNT(*) FROM (SELECT dag_name, version FROM conduit.versions WHERE dag_name LIKE 'vl\_%' GROUP BY 1, 2 HAVING COUNT(*) > 1) d"
 expect_value "change_summary descreve cada mudança" \
     '[MINOR] [CALL_ARGS_CHANGED] vl_dup_a: call_args: ["$1", {"literal": "x"}] → ["$1", {"literal": "y"}]|[PATCH] [LAYER_CHANGED] vl_dup_a: layer: null → Gold|[PATCH] allow_disconnected: false → true' \
-    "SELECT string_agg(btrim(change_summary), '|' ORDER BY version_id) FROM pgflow.versions WHERE dag_name = 'vl_dup' AND parent_version_id IS NOT NULL"
+    "SELECT string_agg(btrim(change_summary), '|' ORDER BY version_id) FROM conduit.versions WHERE dag_name = 'vl_dup' AND parent_version_id IS NOT NULL"
 
 # ------------------------------------------------------------------------------
-section "fn_diff_versions / pgflow.diff_versions"
+section "fn_diff_versions / conduit.diff_versions"
 V1=$(vid vl_ver v1.0.0); V3=$(vid vl_ver v1.1.0); V4=$(vid vl_ver v2.0.0); V5=$(vid vl_ver v3.0.0)
 expect_value "task adicionada entre versões (detail = chamada)" "ADDED|vl_ver_b|t.echo(\$1)" \
-    "SELECT change_type, task_name, detail FROM pgflow.diff_versions($V3, $V4)"
+    "SELECT change_type, task_name, detail FROM conduit.diff_versions($V3, $V4)"
 expect_value "diff inverso reporta remoção" "REMOVED|vl_ver_b|t.echo(\$1)" \
     "SELECT change_type, task_name, detail FROM dag_engine.fn_diff_versions($V4, $V3)"
 expect_value "versões com a mesma topologia não têm diferenças" "0" \
-    "SELECT COUNT(*) FROM pgflow.diff_versions($V1, $V3)"
+    "SELECT COUNT(*) FROM conduit.diff_versions($V1, $V3)"
 expect_value "mesma versão dos dois lados: vazio" "0" \
     "SELECT COUNT(*) FROM dag_engine.fn_diff_versions($V5, $V5)"
 sql "$(deploy_sql "$(spec vl_ver "[$VER_T1,{\"task_name\":\"vl_ver_c\",\"call_fn\":\"t.ok\",\"dependencies\":[\"vl_ver_a\"]},{\"task_name\":\"vl_ver_b\",\"call_fn\":\"t.ok\",\"dependencies\":[\"vl_ver_a\",\"vl_ver_c\"]}]" '"description": "d2", "schedule": "@daily"')")" >/dev/null
@@ -250,13 +250,13 @@ V6=$(vid vl_ver v4.0.0)
 expect_value "deps alteradas e task adicionada (v3 → v4)" \
     'ADDED|vl_ver_c;DEPS_CHANGED|vl_ver_b|era: ["vl_ver_a"] → agora: ["vl_ver_a", "vl_ver_c"]' \
     "SELECT string_agg(concat_ws('|', change_type, task_name, CASE WHEN change_type = 'DEPS_CHANGED' THEN detail END), ';' ORDER BY change_type, task_name)
-     FROM pgflow.diff_versions($V5, $V6)"
+     FROM conduit.diff_versions($V5, $V6)"
 expect_value "call_fn alterado gera PROC_CHANGED (v2 → v3)" "PROC_CHANGED|vl_ver_b|era: t.echo(\$1) → agora: t.ok(\$1)" \
-    "SELECT change_type, task_name, detail FROM pgflow.diff_versions($V4, $V5)"
+    "SELECT change_type, task_name, detail FROM conduit.diff_versions($V4, $V5)"
 DV1=$(vid vl_dup v1.0.0); DV2=$(vid vl_dup v1.1.0); DV3=$(vid vl_dup v1.1.1)
 expect_value "call_args alterado gera PROC_CHANGED com os argumentos" \
     'PROC_CHANGED|vl_dup_a|era: t.echo($1, {"literal": "x"}) → agora: t.echo($1, {"literal": "y"})' \
-    "SELECT change_type, task_name, detail FROM pgflow.diff_versions($DV1, $DV2)"
+    "SELECT change_type, task_name, detail FROM conduit.diff_versions($DV1, $DV2)"
 expect_value "outras chaves da task geram CONFIG_CHANGED" \
     'CONFIG_CHANGED|vl_dup_a|era: {} → agora: {"layer": "Gold"}' \
     "SELECT change_type, task_name, detail FROM dag_engine.fn_diff_versions($DV2, $DV3)"
@@ -268,13 +268,13 @@ expect_value "árvore de vl_ver: gerações 0..5 com indentação" \
     "SELECT string_agg(generation || ':' || version_tree, ',' ORDER BY generation) FROM dag_engine.vw_version_lineage WHERE dag_name = 'vl_ver'"
 expect_value "linhagem traz version_id e change_summary da versão" "Primeiro deploy." \
     "SELECT change_summary FROM dag_engine.vw_version_lineage WHERE version_id = $V1"
-expect_ok "run na versão ativa" "CALL pgflow.run('vl_ver', '2024-02-01')"
-expect_ok "segunda run na versão ativa" "CALL pgflow.run('vl_ver', '2024-02-02')"
+expect_ok "run na versão ativa" "CALL conduit.run('vl_ver', '2024-02-01')"
+expect_ok "segunda run na versão ativa" "CALL conduit.run('vl_ver', '2024-02-02')"
 expect_value "total_runs conta runs por versão" "v1.0.0:0,v4.0.0:2" \
     "SELECT string_agg(btrim(replace(version_tree, '└─', '')) || ':' || total_runs, ',' ORDER BY generation)
      FROM dag_engine.vw_version_lineage WHERE dag_name = 'vl_ver' AND generation IN (0, 5)"
 expect_value "runs são carimbadas com a versão ativa" "v4.0.0,v4.0.0" \
-    "SELECT string_agg(version, ',') FROM pgflow.runs WHERE dag_name = 'vl_ver'"
+    "SELECT string_agg(version, ',') FROM conduit.runs WHERE dag_name = 'vl_ver'"
 expect_value "DAG com uma versão é raiz de geração 0" "0|└─ v1.0.0|0" \
     "SELECT generation, version_tree, total_runs FROM dag_engine.vw_version_lineage WHERE dag_name = 'vl_other'"
 
@@ -282,10 +282,10 @@ expect_value "DAG com uma versão é raiz de geração 0" "0|└─ v1.0.0|0" \
 section "Saúde cumulativa é separada por versão"
 H1='{"task_name":"vl_h_a","call_fn":"t.ok"}'
 deploy "$(spec vl_h "[$H1]" '"description": "h1"')"
-expect_ok "run 1 (v1.0.0)" "CALL pgflow.run('vl_h', '2024-05-01')"
-expect_ok "run 2 (v1.0.0)" "CALL pgflow.run('vl_h', '2024-05-02')"
+expect_ok "run 1 (v1.0.0)" "CALL conduit.run('vl_h', '2024-05-01')"
+expect_ok "run 2 (v1.0.0)" "CALL conduit.run('vl_h', '2024-05-02')"
 deploy "$(spec vl_h "[$H1]" '"description": "h2"')"
-expect_ok "run 3 (v1.0.1)" "CALL pgflow.run('vl_h', '2024-05-03')"
+expect_ok "run 3 (v1.0.1)" "CALL conduit.run('vl_h', '2024-05-03')"
 HV1=$(vid vl_h v1.0.0); HV2=$(vid vl_h v1.0.1)
 expect_value "bitmap cumulativo: um snapshot por (versão, dia)" "$HV1:2024-05-01,$HV1:2024-05-02,$HV2:2024-05-03" \
     "SELECT string_agg(version_id || ':' || data_snapshot, ',' ORDER BY data_snapshot)
@@ -293,7 +293,7 @@ expect_value "bitmap cumulativo: um snapshot por (versão, dia)" "$HV1:2024-05-0
 expect_value "array mensal da versão nova começa do zero (dias anteriores = NULL)" "$HV1:2:false|$HV2:3:true" \
     "SELECT string_agg(version_id || ':' || array_length(scores_diarios, 1) || ':' || (scores_diarios[1] IS NULL), '|' ORDER BY version_id)
      FROM dag_medallion.task_health_array_mensal WHERE task_name = 'vl_h_a' AND mes_referencia = '2024-05-01'"
-expect_ok "catchup (BACKFILL) na versão ativa" "CALL pgflow.catchup('vl_h', '2024-05-10', '2024-05-10')"
+expect_ok "catchup (BACKFILL) na versão ativa" "CALL conduit.catchup('vl_h', '2024-05-10', '2024-05-10')"
 expect_value "runs BACKFILL não alimentam o bitmap" "0" \
     "SELECT COUNT(*) FROM dag_medallion.task_health_cumulative WHERE task_name = 'vl_h_a' AND data_snapshot = '2024-05-10'"
 expect_value "outros DAGs já têm telemetria de saúde (pré-condição)" "t" \
@@ -307,15 +307,15 @@ expect_value "task de vl_h não aparece sob versões de outro DAG" "0" \
           + (SELECT COUNT(*) FROM dag_medallion.task_health_array_mensal WHERE task_name = 'vl_h_a' AND version_id NOT IN ($HV1, $HV2))"
 
 # ------------------------------------------------------------------------------
-section "pgflow.catchup(..., version_id => N): replay de versão histórica"
+section "conduit.catchup(..., version_id => N): replay de versão histórica"
 C_OLD='[{"task_name":"vl_c1","call_fn":"t.ok"},{"task_name":"vl_c2","call_fn":"t.echo","call_args":["$1",{"literal":"old"}],"dependencies":["vl_c1"]}]'
 C_NEW='[{"task_name":"vl_c1","call_fn":"t.ok"},{"task_name":"vl_c3","call_fn":"t.echo","call_args":["$1",{"literal":"new"}],"dependencies":["vl_c1"]}]'
 deploy "$(spec vl_c "$C_OLD")"
 deploy "$(spec vl_c "$C_NEW")"
 CV1=$(vid vl_c v1.0.0); CV2=$(vid vl_c v2.0.0)
 expect_value "diff v1 → v2 do DAG de catchup" "ADDED|vl_c3,REMOVED|vl_c2" \
-    "SELECT string_agg(change_type || '|' || task_name, ',' ORDER BY change_type) FROM pgflow.diff_versions($CV1, $CV2)"
-expect_ok "catchup fixado na v1.0.0" "CALL pgflow.catchup('vl_c', '2024-03-01', '2024-03-02', version_id => $CV1)"
+    "SELECT string_agg(change_type || '|' || task_name, ',' ORDER BY change_type) FROM conduit.diff_versions($CV1, $CV2)"
+expect_ok "catchup fixado na v1.0.0" "CALL conduit.catchup('vl_c', '2024-03-01', '2024-03-02', version_id => $CV1)"
 expect_value "runs do catchup executaram a topologia antiga" \
     "2024-03-01:BACKFILL:vl_c1=SUCCESS,vl_c2=SUCCESS|2024-03-02:BACKFILL:vl_c1=SUCCESS,vl_c2=SUCCESS" \
     "SELECT string_agg(x, '|' ORDER BY x) FROM (
@@ -327,16 +327,16 @@ expect_value "argumentos da versão antiga foram usados" "2024-03-01:old,2024-03
 expect_value "spec ativo restaurado após o catchup" "vl_c1:CALL t.ok(\$1),vl_c3:CALL t.echo(\$1, {\"literal\": \"new\"})" \
     "SELECT string_agg(task_name || ':' || procedure_call, ',' ORDER BY task_name) FROM dag_engine.tasks WHERE dag_name = 'vl_c'"
 expect_value "catchup histórico não cria versão nem troca a ativa" "2|v2.0.0" \
-    "SELECT COUNT(*), MAX(version) FILTER (WHERE is_active) FROM pgflow.versions WHERE dag_name = 'vl_c'"
-expect_ok "run normal depois do catchup usa a versão ativa" "CALL pgflow.run('vl_c', '2024-03-05')"
+    "SELECT COUNT(*), MAX(version) FILTER (WHERE is_active) FROM conduit.versions WHERE dag_name = 'vl_c'"
+expect_ok "run normal depois do catchup usa a versão ativa" "CALL conduit.run('vl_c', '2024-03-05')"
 expect_value "run normal executou vl_c3" "vl_c1,vl_c3" \
-    "SELECT string_agg(task_name, ',' ORDER BY task_name) FROM pgflow.run_status('vl_c', '2024-03-05')"
+    "SELECT string_agg(task_name, ',' ORDER BY task_name) FROM conduit.run_status('vl_c', '2024-03-05')"
 expect_error "version_id de outro DAG é recusado" "Versão $V1 não encontrada para o DAG \"vl_c\"" \
-    "CALL pgflow.catchup('vl_c', '2024-03-10', '2024-03-10', version_id => $V1)"
+    "CALL conduit.catchup('vl_c', '2024-03-10', '2024-03-10', version_id => $V1)"
 expect_value "spec ativo intacto após version_id inválido" "vl_c1,vl_c3" \
     "SELECT string_agg(task_name, ',' ORDER BY task_name) FROM dag_engine.tasks WHERE dag_name = 'vl_c'"
 expect_value "runs do catchup fixado são carimbadas com a versão fixada" "2024-03-01:v1.0.0,2024-03-02:v1.0.0,2024-03-05:v2.0.0" \
-    "SELECT string_agg(run_date || ':' || version, ',' ORDER BY run_date) FROM pgflow.runs WHERE dag_name = 'vl_c'"
+    "SELECT string_agg(run_date || ':' || version, ',' ORDER BY run_date) FROM conduit.runs WHERE dag_name = 'vl_c'"
 expect_value "vw_version_lineage atribui as runs à versão que as executou" "v1.0.0:2,v2.0.0:1" \
     "SELECT string_agg(btrim(replace(version_tree, '└─', '')) || ':' || total_runs, ',' ORDER BY generation)
      FROM dag_engine.vw_version_lineage WHERE dag_name = 'vl_c'"
@@ -347,9 +347,9 @@ deploy "$(spec vl_p "$P_OLD")"
 deploy "$(spec vl_p "$P_NEW")"
 PV1=$(vid vl_p v1.0.0)
 expect_error "catchup fixado com dia falhando termina com erro" '1 dia\(s\) com falha: 2024-01-02 \(FAILED\)' \
-    "CALL pgflow.catchup('vl_p', '2024-01-01', '2024-01-03', version_id => $PV1)"
+    "CALL conduit.catchup('vl_p', '2024-01-01', '2024-01-03', version_id => $PV1)"
 expect_value "falha veio da task da versão antiga" "vl_p2" \
-    "SELECT string_agg(task_name, ',') FROM pgflow.run_status('vl_p', '2024-01-02') WHERE status = 'FAILED'"
+    "SELECT string_agg(task_name, ',') FROM conduit.run_status('vl_p', '2024-01-02') WHERE status = 'FAILED'"
 expect_value "spec ativo restaurado mesmo com falha no catchup" "vl_p1,vl_p3" \
     "SELECT string_agg(task_name, ',' ORDER BY task_name) FROM dag_engine.tasks WHERE dag_name = 'vl_p'"
 
@@ -411,7 +411,7 @@ expect_value "uma linha por task, só do DAG pedido" "4" \
     "SELECT COUNT(*) FROM dag_engine.vw_topological_sort WHERE dag_name = 'vl_lin'"
 
 # ------------------------------------------------------------------------------
-section "fn_dag_to_mermaid / pgflow.mermaid"
+section "fn_dag_to_mermaid / conduit.mermaid"
 LV1=$(vid vl_lin v1.0.0)
 M=$(value "SELECT dag_engine.fn_dag_to_mermaid('vl_lin', NULL, false, false, false)")
 mm() { # mm <nome> <linha esperada (literal)>
@@ -432,11 +432,11 @@ expect_value "exatamente 4 arestas de dependência" "4" \
 nomm "sem p_show_health não há classes de saúde" "health_ok"
 nomm "sem p_show_tables/p_show_lineage não há tabelas" "t_versioning"
 
-expect_ok "run do DAG de linhagem (gera telemetria de saúde)" "CALL pgflow.run('vl_lin', '2024-06-01')"
-M=$(value "SELECT pgflow.mermaid('vl_lin')")
-mm "pgflow.mermaid: health por padrão (classDef)" "    classDef health_critical fill:#e74c3c,stroke:#cb4335,color:#fff"
+expect_ok "run do DAG de linhagem (gera telemetria de saúde)" "CALL conduit.run('vl_lin', '2024-06-01')"
+M=$(value "SELECT conduit.mermaid('vl_lin')")
+mm "conduit.mermaid: health por padrão (classDef)" "    classDef health_critical fill:#e74c3c,stroke:#cb4335,color:#fff"
 expect_value "p_show_health classifica cada task com telemetria" "4" \
-    "SELECT COUNT(*) FROM regexp_matches(pgflow.mermaid('vl_lin'), '\n    class vl_lin_[a-z]+ health_(ok|warn|critical)', 'g')"
+    "SELECT COUNT(*) FROM regexp_matches(conduit.mermaid('vl_lin'), '\n    class vl_lin_[a-z]+ health_(ok|warn|critical)', 'g')"
 
 M=$(value "SELECT dag_engine.fn_dag_to_mermaid('vl_lin', NULL, false, true, false)")
 mm "p_show_tables: subgraph por camada" '    subgraph ART_Silver["🥈 Silver"]'
@@ -484,17 +484,17 @@ mm "p_show_lineage: aresta da fonte" "    t_versioning_ref -. r .-> vl_src_looku
 
 section "fn_dag_to_mermaid: snapshot de versão histórica"
 deploy "$(spec vl_lin '[{"task_name":"vl_lin_bronze","call_fn":"t_versioning.bronze"},{"task_name":"vl_lin_silver","call_fn":"t_versioning.to_silver","dependencies":["vl_lin_bronze"]}]')"
-M=$(value "SELECT pgflow.mermaid('vl_lin', $LV1)")
+M=$(value "SELECT conduit.mermaid('vl_lin', $LV1)")
 mm "título marca snapshot da versão" "    %% vl_lin · v1.0.0 (snapshot)"
 mm "snapshot desenha task removida da versão ativa" '        vl_lin_gold["vl_lin_gold"]'
 mm "snapshot desenha aresta antiga" "    vl_lin_silver --> vl_lin_gold"
-M=$(value "SELECT pgflow.mermaid('vl_lin')")
+M=$(value "SELECT conduit.mermaid('vl_lin')")
 mm "versão ativa (v2.0.0) no título do diagrama ao vivo" "    %% vl_lin · v2.0.0"
 nomm "diagrama ao vivo não tem a task removida" "vl_lin_gold"
 expect_value "versão inexistente: nenhuma tarefa" '-- Nenhuma tarefa encontrada para o DAG "vl_lin"' \
     "SELECT dag_engine.fn_dag_to_mermaid('vl_lin', -1)"
 expect_value "DAG inexistente: nenhuma tarefa" '-- Nenhuma tarefa encontrada para o DAG "vl_nao_existe"' \
-    "SELECT pgflow.mermaid('vl_nao_existe')"
+    "SELECT conduit.mermaid('vl_nao_existe')"
 M=$(value "SELECT dag_engine.fn_dag_to_mermaid('vl_lin', $LV1, false, true, false)")
 mm "snapshot + p_show_tables: tabela da task removida" '        t_versioning_gold[["t_versioning.gold"]]'
 mm "snapshot + p_show_tables: aresta de escrita da task removida" "    vl_lin_gold -.-> t_versioning_gold"
@@ -523,7 +523,7 @@ mm "histórico: layer do spec sobrescreve o registry" '    subgraph ART_Gold["�
 mm "histórico: sem layer, a camada vem do registry" '    subgraph ART_Bronze["🥈 Bronze"]'
 expect_match "trocar medallion_layer por layer com o mesmo valor não cria versão" 'Spec equivalente ao ativo' \
     "$(deploy_sql "$(spec vl_lay "[$LAY_B,{\"task_name\":\"vl_lay_silver\",\"call_fn\":\"t_versioning.to_silver\",\"layer\":\"Gold\",\"dependencies\":[\"vl_lay_bronze\"]}]")")"
-expect_value "continua uma versão só" "1" "SELECT COUNT(*) FROM pgflow.versions WHERE dag_name = 'vl_lay'"
+expect_value "continua uma versão só" "1" "SELECT COUNT(*) FROM conduit.versions WHERE dag_name = 'vl_lay'"
 
 cleanup
 finish

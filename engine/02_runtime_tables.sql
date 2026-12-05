@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 02_runtime_tables
+-- pg_conduit engine — 02_runtime_tables
 -- ==============================================================================
 -- dag_runs, task_instances, state_transitions (+ triggers de auditoria),
 -- dag_versions e o carimbo de versão em dag_runs.
@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS dag_engine.dag_runs (
 );
 -- Migração: garante dag_name e atualiza constraint UNIQUE em tabelas pré-existentes
 ALTER TABLE dag_engine.dag_runs ADD COLUMN IF NOT EXISTS dag_name VARCHAR(100);
--- DAG de DAGs: run do orquestrador que disparou esta run (pgflow.trigger_dag)
+-- DAG de DAGs: run do orquestrador que disparou esta run (conduit.trigger_dag)
 ALTER TABLE dag_engine.dag_runs ADD COLUMN IF NOT EXISTS parent_run_id INT;
 DO $$ BEGIN
     ALTER TABLE dag_engine.dag_runs DROP CONSTRAINT IF EXISTS dag_runs_run_date_key;

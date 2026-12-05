@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 05_medallion_gold
+-- pg_conduit engine — 05_medallion_gold
 -- ==============================================================================
 -- Views Gold (health score, SLA, critical path, blast radius, regressão...),
 -- materialized views, particionamento e proc_run_medallion.

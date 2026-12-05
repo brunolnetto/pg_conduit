@@ -14,7 +14,7 @@
 -- Requer: procedures/grafo.sql (grafo_vertices, grafo_arestas).
 -- ==============================================================================
 
--- As procedures LANGUAGE sql chamam pgflow.report_rows, e o Docker carrega este arquivo
+-- As procedures LANGUAGE sql chamam conduit.report_rows, e o Docker carrega este arquivo
 -- antes do motor: o corpo é validado na primeira execução, não no CREATE.
 SET check_function_bodies = off;
 
@@ -56,7 +56,7 @@ LANGUAGE sql AS $$
         GROUP BY v.vertice_id, v.propriedades
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- Recomendações de 1º grau: SEGUE → RECOMENDOU, sem livros que o leitor já leu
@@ -81,7 +81,7 @@ LANGUAGE sql AS $$
         GROUP BY s.origem_id, r.destino_id, l.propriedades
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- Sugestões de conexão: o gênero como ponte entre dois leitores (INTERESSE_EM ← → INTERESSE_EM)
@@ -107,7 +107,7 @@ LANGUAGE sql AS $$
         GROUP BY eu.origem_id, outro.origem_id, vo.propriedades
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- Qualidade: invariantes das três tabelas, conferidas contra o grafo

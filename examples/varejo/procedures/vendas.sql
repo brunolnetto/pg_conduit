@@ -54,7 +54,7 @@ BEGIN
 
     -- 3. Volume do dia para a telemetria do motor (rows_processed, anomalia de volume)
     GET DIAGNOSTICS v_linhas = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_linhas);
+    PERFORM conduit.report_rows(v_linhas);
 END;
 $$;
 
@@ -92,9 +92,9 @@ CREATE TABLE varejo.fct_atividade_acum (
     PRIMARY KEY (cliente_id, data_snapshot)
 );
 
--- Ontem = data agendada anterior (pgflow.prev_run_date): o dia anterior num schedule
+-- Ontem = data agendada anterior (conduit.prev_run_date): o dia anterior num schedule
 -- diário; fora de uma run, p_data_hoje - 1. Pronta para chunking hash
--- (tour/05_chunking.sql): pgflow.in_chunk(cliente_id) deixa passar só os clientes do
+-- (tour/05_chunking.sql): conduit.in_chunk(cliente_id) deixa passar só os clientes do
 -- chunk corrente, e é true quando a task não é particionada.
 DROP PROCEDURE IF EXISTS varejo.proc_acumular_atividade(DATE, DATE);
 DROP PROCEDURE IF EXISTS varejo.proc_acumular_atividade(DATE, DATE, TEXT);
@@ -103,21 +103,21 @@ CREATE OR REPLACE PROCEDURE varejo.proc_acumular_atividade(p_data_hoje DATE)
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    v_data_ontem DATE := pgflow.prev_run_date(p_data_hoje);
+    v_data_ontem DATE := conduit.prev_run_date(p_data_hoje);
     v_n          BIGINT;
 BEGIN
     WITH yesterday AS (
         SELECT cliente_id, datas_atividade, activity_bitmap_32d, activity_bitmap_32m
         FROM varejo.fct_atividade_acum
         WHERE data_snapshot = v_data_ontem
-          AND pgflow.in_chunk(cliente_id)
+          AND conduit.in_chunk(cliente_id)
     ),
     today AS (
         SELECT DISTINCT c.cliente_id, f.data_venda AS data_evento
         FROM varejo.fato_vendas f
         JOIN varejo.dim_cliente_type2 c ON c.cliente_sk = f.cliente_sk
         WHERE f.data_venda = p_data_hoje
-          AND pgflow.in_chunk(c.cliente_id)
+          AND conduit.in_chunk(c.cliente_id)
     ),
     merged AS (
         SELECT
@@ -145,7 +145,7 @@ BEGIN
         activity_bitmap_32d = EXCLUDED.activity_bitmap_32d,
         activity_bitmap_32m = EXCLUDED.activity_bitmap_32m;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;
 
@@ -214,7 +214,7 @@ BEGIN
         -- Bitwise OR para marcar presença no dia sem perder o histórico do mês
         atividade_bitmap = fct_vendas_mensal_array.atividade_bitmap | EXCLUDED.atividade_bitmap;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;
 
@@ -303,7 +303,7 @@ BEGIN
         FROM vendas v
         FULL OUTER JOIN atividade_acumulada a ON v.segmento = a.segmento;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;
 

@@ -41,14 +41,14 @@ cleanup
 sql_script >/dev/null <<'EOF'
 CREATE SCHEMA t_semantic;
 CREATE TABLE t_semantic.sink (run_date DATE, n INT);
--- Rotina de negócio que informa o volume processado com pgflow.report_rows
+-- Rotina de negócio que informa o volume processado com conduit.report_rows
 CREATE PROCEDURE t_semantic.volume(p DATE, n INT)
 LANGUAGE plpgsql AS $$
 DECLARE v_n BIGINT;
 BEGIN
     INSERT INTO t_semantic.sink SELECT p, g FROM generate_series(1, n) g;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END $$;
 EOF
 
@@ -84,17 +84,17 @@ main_spec() {
 section "Histórico"
 expect_ok "deploy so_main v1" "$(deploy_sql "$(main_spec 0.01 "pipeline diario")")"
 expect_error "catchup D0..D9 registra a falha de D5 e sinaliza no fim" "$D5" \
-    "CALL pgflow.catchup('so_main', DATE '$B', DATE '$D9')"
+    "CALL conduit.catchup('so_main', DATE '$B', DATE '$D9')"
 for k in $(seq 10 16); do
     if [[ $k -eq 12 ]]; then
-        expect_error "run incremental D12 falha (so_load)" 'FAILED' "CALL pgflow.run('so_main', DATE '$D12')"
+        expect_error "run incremental D12 falha (so_load)" 'FAILED' "CALL conduit.run('so_main', DATE '$D12')"
     else
-        sql "CALL pgflow.run('so_main', DATE '$B' + $k)" >/dev/null || echo "run D$k falhou" >&2
+        sql "CALL conduit.run('so_main', DATE '$B' + $k)" >/dev/null || echo "run D$k falhou" >&2
     fi
 done
 expect_ok "redeploy so_main v2 (so_transform mais lento)" "$(deploy_sql "$(main_spec 0.05 "transform reescrito")")"
 for k in $(seq 17 24); do
-    sql "CALL pgflow.run('so_main', DATE '$B' + $k)" >/dev/null || echo "run D$k falhou" >&2
+    sql "CALL conduit.run('so_main', DATE '$B' + $k)" >/dev/null || echo "run D$k falhou" >&2
 done
 expect_value "so_main: 25 runs, falhas apenas em D5 e D12" "25|$D5,$D12" \
     "SELECT COUNT(*), string_agg(run_date::TEXT, ',' ORDER BY run_date) FILTER (WHERE status = 'FAILED')
@@ -132,7 +132,7 @@ expect_ok "materialized views recalculadas" "CALL dag_medallion.proc_refresh_gol
 # so_alert: task que sempre falha, 10 runs INCREMENTAL (a 10ª sai de calibração)
 expect_ok "deploy so_alert" "$(deploy_sql "$(spec so_alert '[{"task_name":"so_alert_fail","call_fn":"t.always_fail"}]')")"
 for k in $(seq 0 8); do
-    sql "CALL pgflow.run('so_alert', DATE '2025-01-01' + $k, raise_on_failure => false)" >/dev/null
+    sql "CALL conduit.run('so_alert', DATE '2025-01-01' + $k, raise_on_failure => false)" >/dev/null
 done
 
 # so_wk: dias úteis, duração controlada de 400 ms (fica saudável a partir da 10ª run)
@@ -197,7 +197,7 @@ expect_value "fn_prev_scheduled_date: domingo como 0 ou 7, um único dia volta 7
 # Após cada run: duração controlada (400 ms) e reprocessamento da saúde do dia (o motor
 # sobrescreve só o bit de hoje, sem deslocar o bitmap) com o health score já determinístico.
 for d in "${WK_DATES[@]}"; do
-    sql "CALL pgflow.run('so_wk', DATE '$d')" >/dev/null || echo "run so_wk $d falhou" >&2
+    sql "CALL conduit.run('so_wk', DATE '$d')" >/dev/null || echo "run so_wk $d falhou" >&2
     rid=$(value "SELECT run_id FROM dag_engine.dag_runs WHERE dag_name = 'so_wk' AND run_date = DATE '$d'")
     sql "UPDATE dag_engine.task_instances SET duration_ms = 400 WHERE run_id = $rid" >/dev/null
     sql "UPDATE dag_medallion.fato_task_exec SET duration_ms = 400 WHERE run_id = $rid" >/dev/null
@@ -424,7 +424,7 @@ expect_true "DEGRADATION_STREAK de so_alert_fail (>= 3 dias degradado na versão
             AND bool_and((payload->>'version_id')::INT = (SELECT version_id FROM dag_engine.dag_versions WHERE dag_name = 'so_alert' AND is_active))
      FROM dag_engine.alert_log WHERE alert_type = 'DEGRADATION_STREAK' AND task_name = 'so_alert_fail'"
 
-sql "CALL pgflow.run('so_alert', DATE '2025-01-10', raise_on_failure => false)" >/dev/null
+sql "CALL conduit.run('so_alert', DATE '2025-01-10', raise_on_failure => false)" >/dev/null
 expect_value "so_alert_fail sai da calibração com 10 runs e score crítico" "10|🔴 CRÍTICO|t" \
     "SELECT total_runs, health_label, health_score < 70 FROM dag_medallion.gold_pipeline_health WHERE task_name = 'so_alert_fail'"
 sql "SELECT dag_engine.fn_check_alerts(0, 60)" >/dev/null

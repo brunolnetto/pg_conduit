@@ -18,7 +18,7 @@
 -- p_data é aceito por uniformidade com o motor; o grafo é um snapshot completo.
 -- ==============================================================================
 
--- As procedures LANGUAGE sql chamam pgflow.report_rows, e o Docker carrega este arquivo
+-- As procedures LANGUAGE sql chamam conduit.report_rows, e o Docker carrega este arquivo
 -- antes do motor: o corpo é validado na primeira execução, não no CREATE.
 SET check_function_bodies = off;
 
@@ -56,7 +56,7 @@ LANGUAGE sql AS $$
             SET tipo = EXCLUDED.tipo, propriedades = EXCLUDED.propriedades
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- LIVROS → vértices 'Livro' (offset +1000 para evitar conflito de IDs)
@@ -71,7 +71,7 @@ LANGUAGE sql AS $$
             SET tipo = EXCLUDED.tipo, propriedades = EXCLUDED.propriedades
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- GÊNEROS → vértices 'Genero' (offset +2000)
@@ -85,7 +85,7 @@ LANGUAGE sql AS $$
             SET tipo = EXCLUDED.tipo, propriedades = EXCLUDED.propriedades
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- ── Arestas ─────────────────────────────────────────────────────────────────
@@ -101,7 +101,7 @@ LANGUAGE sql AS $$
         FROM social.conexao_social
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- RECOMENDOU: relação que NÃO existe no OLTP — derivada de leituras com nota >= 4.0
@@ -117,7 +117,7 @@ LANGUAGE sql AS $$
         WHERE nota >= 4.0  -- Critério: só recomenda se gostou
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- LEITURA → LEU (todas, inclusive as não recomendadas)
@@ -131,7 +131,7 @@ LANGUAGE sql AS $$
         FROM social.leitura
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- LIVRO_GENERO → PERTENCE_AO_GENERO (livro → gênero)
@@ -144,7 +144,7 @@ LANGUAGE sql AS $$
         FROM social.livro_genero
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- PESSOA_PREFERENCIA → INTERESSE_EM (pessoa → gênero)
@@ -157,7 +157,7 @@ LANGUAGE sql AS $$
         FROM social.pessoa_preferencia
         RETURNING 1
     )
-    SELECT pgflow.report_rows(count(*)) FROM ins;
+    SELECT conduit.report_rows(count(*)) FROM ins;
 $$;
 
 -- ── Qualidade ───────────────────────────────────────────────────────────────

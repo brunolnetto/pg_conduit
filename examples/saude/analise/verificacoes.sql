@@ -8,7 +8,7 @@
 -- ==============================================================================
 
 -- Contrato de task (README, "Escrevendo uma task"): toda task que escreve dados
--- reporta o volume com pgflow.report_rows. Ficam de fora os disparos de DAG filho,
+-- reporta o volume com conduit.report_rows. Ficam de fora os disparos de DAG filho,
 -- o no-op, as tasks-portão de data contracts e as tasks que só validam/reconciliam.
 DO $$
 DECLARE
@@ -21,10 +21,10 @@ BEGIN
     WHERE r.dag_name LIKE 'saude\_%'
       AND ti.status = 'SUCCESS'
       AND ti.rows_processed IS NULL
-      AND ti.call_fn NOT IN ('pgflow.trigger_dag', 'dag_engine.proc_noop', 'dag_engine.proc_contract_gate')
+      AND ti.call_fn NOT IN ('conduit.trigger_dag', 'dag_engine.proc_noop', 'dag_engine.proc_contract_gate')
       AND ti.call_fn !~ '\.proc_(validar|reconciliar)_';
     IF v_sem_volume IS NOT NULL THEN
-        RAISE EXCEPTION 'Tasks sem volume reportado (pgflow.report_rows): %', v_sem_volume;
+        RAISE EXCEPTION 'Tasks sem volume reportado (conduit.report_rows): %', v_sem_volume;
     END IF;
     RAISE NOTICE 'Saude: todas as tasks de escrita reportam volume ✅';
 END $$;
@@ -38,7 +38,7 @@ BEGIN
     SELECT count(*), string_agg(DISTINCT dag_name || ': ' || table_name || ' ' || check_name || ' ' || status, '; ')
              FILTER (WHERE status <> 'PASS')
     INTO v_n, v_falhas
-    FROM pgflow.contract_results WHERE dag_name LIKE 'saude\_%';
+    FROM conduit.contract_results WHERE dag_name LIKE 'saude\_%';
     IF v_n = 0 THEN
         RAISE EXCEPTION 'Nenhum resultado de data contract nos DAGs de saude';
     END IF;

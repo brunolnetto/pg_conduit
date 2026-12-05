@@ -1,7 +1,7 @@
 -- ==============================================================================
--- Exemplos do pgflow: os três domínios a partir do raw
+-- Exemplos do pg_conduit: os três domínios a partir do raw
 -- ==============================================================================
--- Pré-requisito: pgflow_engine.sql. Execute fora de transação.
+-- Pré-requisito: pg_conduit.sql. Execute fora de transação.
 --   psql -v ON_ERROR_STOP=1 -f examples/run_all.sql
 -- ==============================================================================
 \ir varejo/run_all.sql

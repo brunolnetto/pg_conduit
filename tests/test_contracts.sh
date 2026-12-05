@@ -46,7 +46,7 @@ CREATE PROCEDURE t_ct.consome(p DATE) LANGUAGE sql AS $$
 $$;
 CREATE PROCEDURE t_ct.chunked(p DATE) LANGUAGE sql AS $$
     INSERT INTO t_ct.ts SELECT p + (g || ' hours')::INTERVAL, 'k' || g FROM generate_series(0, 7) g
-    WHERE pgflow.in_chunk('k' || g);
+    WHERE conduit.in_chunk('k' || g);
 $$;
 CREATE PROCEDURE t_ct.limpa_ts(p DATE) LANGUAGE sql AS $$
     DELETE FROM t_ct.ts WHERE ts >= p AND ts < p + 1;
@@ -67,15 +67,15 @@ CONTRACT='{"table": "t_ct.fato", "partition": "d",
   "expressions": [{"name": "qtd_positiva", "sql": "qtd > 0"}]}'
 MAIN_TASKS='[{"task_name":"ct_carga","call_fn":"t_ct.carga"},{"task_name":"ct_consome","call_fn":"t_ct.consome","dependencies":["ct_carga"]}]'
 main_spec() { spec ct_main "$MAIN_TASKS" "\"contracts\": [${1:-$CONTRACT}]"; }
-val() { sql "SELECT pgflow.validate_spec('${1//\'/\'\'}')"; }
+val() { sql "SELECT conduit.validate_spec('${1//\'/\'\'}')"; }
 bad_contract() {  # bad_contract <nome> <regex> <contrato>
-    expect_error "$1" "$2" "SELECT pgflow.validate_spec('$(main_spec "$3" | sed "s/'/''/g")')"
+    expect_error "$1" "$2" "SELECT conduit.validate_spec('$(main_spec "$3" | sed "s/'/''/g")')"
 }
 
 section "Deploy: o contrato é conferido contra o catálogo"
-expect_ok "contrato completo é aceito" "SELECT pgflow.validate_spec('$(main_spec | sed "s/'/''/g")')"
+expect_ok "contrato completo é aceito" "SELECT conduit.validate_spec('$(main_spec | sed "s/'/''/g")')"
 expect_error "contracts não é lista" '"contracts" deve ser uma lista' \
-    "SELECT pgflow.validate_spec('$(spec ct_main "$MAIN_TASKS" '"contracts": {"a": 1}')')"
+    "SELECT conduit.validate_spec('$(spec ct_main "$MAIN_TASKS" '"contracts": {"a": 1}')')"
 bad_contract "chave desconhecida no contrato" 'chave\(s\) desconhecida\(s\) no contrato de t_ct.fato: colunas' \
     '{"table":"t_ct.fato","colunas":{}}'
 bad_contract "tabela inexistente" 'contrato de t_ct.nada: tabela inexistente' '{"table":"t_ct.nada"}'
@@ -102,12 +102,12 @@ bad_contract "tasks fora do spec" '"tasks" cita task\(s\) fora do spec: ct_x' '{
 bad_contract "nome que colide com uma task" 'o nome "ct_consome" já é de uma task' '{"table":"t_ct.fato","name":"ct_consome"}'
 bad_contract "tabela que nenhuma task escreve" 'nenhuma task do DAG escreve a tabela' '{"table":"t_ct.dim"}'
 expect_error "escritor só por SQL dinâmico: a linhagem não vê" 'nenhuma task do DAG escreve a tabela' \
-    "SELECT pgflow.validate_spec('$(spec ct_val '[{"task_name":"ct_dyn","call_fn":"t_ct.dinamica"}]' '"contracts":[{"table":"t_ct.fato"}]')')"
+    "SELECT conduit.validate_spec('$(spec ct_val '[{"task_name":"ct_dyn","call_fn":"t_ct.dinamica"}]' '"contracts":[{"table":"t_ct.fato"}]')')"
 expect_ok "… e \"tasks\" explícito resolve" \
-    "SELECT pgflow.validate_spec('$(spec ct_val '[{"task_name":"ct_dyn","call_fn":"t_ct.dinamica"}]' '"contracts":[{"table":"t_ct.fato","tasks":["ct_dyn"]}]')')"
+    "SELECT conduit.validate_spec('$(spec ct_val '[{"task_name":"ct_dyn","call_fn":"t_ct.dinamica"}]' '"contracts":[{"table":"t_ct.fato","tasks":["ct_dyn"]}]')')"
 deploy "$(spec ct_other '[{"task_name":"ct_main__contract_fato","call_fn":"t_ct.consome"}]')"
 expect_ok "o nome da portão pode existir em outro DAG (escopo de DAG, #28)" \
-    "SELECT pgflow.validate_spec('$(main_spec | sed "s/'/''/g")')"
+    "SELECT conduit.validate_spec('$(main_spec | sed "s/'/''/g")')"
 reset_dags ct_other
 
 section "Normalização e topologia"
@@ -129,9 +129,9 @@ deploy "$(spec ct_chunk '[{"task_name":"ct_ts_limpa","call_fn":"t_ct.limpa_ts"},
   '"contracts":[{"table":"t_ct.ts","partition":"ts","rows":{"min":8,"max":8},"columns":{"k":{"unique":true}},"tasks":["ct_ts"]}]')"
 expect_value "escritor particionado: a portão espera todos os chunks" "ct_ts_chunk_0 ct_ts_chunk_1" \
     "SELECT array_to_string(dependencies, ' ') FROM dag_engine.tasks WHERE task_name = 'ct_chunk__contract_ts'"
-expect_ok "run com escritor particionado" "CALL pgflow.run('ct_chunk', '2024-02-01')"
+expect_ok "run com escritor particionado" "CALL conduit.run('ct_chunk', '2024-02-01')"
 expect_value "partition TIMESTAMP: conta só as linhas do dia, depois dos dois chunks" "PASS|8" \
-    "SELECT status || '|' || failing_rows FROM pgflow.contract_results WHERE dag_name = 'ct_chunk' AND check_name = 'rows'"
+    "SELECT status || '|' || failing_rows FROM conduit.contract_results WHERE dag_name = 'ct_chunk' AND check_name = 'rows'"
 
 # ciclo: a1 escreve, c consome a1, a2 depende de c e também escreve → c não pode esperar a portão
 CYC='[{"task_name":"ct_y_a1","call_fn":"t_ct.carga"},{"task_name":"ct_y_c","call_fn":"t_ct.consome","dependencies":["ct_y_a1"]},
@@ -144,11 +144,11 @@ expect_value "consumidor que é ancestral de um escritor não espera a portão (
 reset_dags ct_cycle ct_chunk
 
 section "Execução: cada checagem"
-expect_ok "dia limpo" "CALL pgflow.run('ct_main', '2024-03-01')"
+expect_ok "dia limpo" "CALL conduit.run('ct_main', '2024-03-01')"
 expect_value "todas as checagens passam" "13|0" \
-    "SELECT count(*) || '|' || count(*) FILTER (WHERE status <> 'PASS') FROM pgflow.contract_results
+    "SELECT count(*) || '|' || count(*) FILTER (WHERE status <> 'PASS') FROM conduit.contract_results
      WHERE dag_name = 'ct_main' AND run_date = '2024-03-01'"
-expect_value "o consumidor rodou" "SUCCESS" "SELECT status FROM pgflow.run_status('ct_main', '2024-03-01') WHERE task_name = 'ct_consome'"
+expect_value "o consumidor rodou" "SUCCESS" "SELECT status FROM conduit.run_status('ct_main', '2024-03-01') WHERE task_name = 'ct_consome'"
 
 day=2
 for case in "not_null|not_null(id)|not_null:FAIL:1" "unique|unique(id) e unique(d, id)|unique:FAIL:1,unique:FAIL:1" \
@@ -158,78 +158,78 @@ for case in "not_null|not_null(id)|not_null:FAIL:1" "unique|unique(id) e unique(
     IFS='|' read -r defeito label fails <<<"$case"
     d="2024-03-0$day"; day=$((day + 1))
     sql "INSERT INTO t_ct.defeito VALUES ('$d', '$defeito')" >/dev/null
-    sql "CALL pgflow.run('ct_main', '$d', raise_on_failure => false)" >/dev/null
+    sql "CALL conduit.run('ct_main', '$d', raise_on_failure => false)" >/dev/null
     expect_value "$label: a portão falha, o consumidor fica UPSTREAM_FAILED e a violação é gravada" \
         "FAILED|UPSTREAM_FAILED|$fails" \
-        "SELECT (SELECT status FROM pgflow.run_status('ct_main', '$d') WHERE task_name = 'ct_main__contract_fato')
-             || '|' || (SELECT status FROM pgflow.run_status('ct_main', '$d') WHERE task_name = 'ct_consome')
+        "SELECT (SELECT status FROM conduit.run_status('ct_main', '$d') WHERE task_name = 'ct_main__contract_fato')
+             || '|' || (SELECT status FROM conduit.run_status('ct_main', '$d') WHERE task_name = 'ct_consome')
              || '|' || string_agg(check_name || ':' || status || ':' || failing_rows, ',' ORDER BY check_name, column_name)
-         FROM pgflow.contract_results
+         FROM conduit.contract_results
          WHERE dag_name = 'ct_main' AND run_date = '$d' AND status <> 'PASS'"
 done
 expect_match "a mensagem de erro da portão lista a violação" \
     "Contrato de t_ct.fato violado em 2024-03-09: rows: 0 linha" \
-    "SELECT error FROM pgflow.run_status('ct_main', '2024-03-09') WHERE task_name = 'ct_main__contract_fato'"
+    "SELECT error FROM conduit.run_status('ct_main', '2024-03-09') WHERE task_name = 'ct_main__contract_fato'"
 expect_value "o escritor terminou: o dado fica para investigação" "SUCCESS" \
-    "SELECT status FROM pgflow.run_status('ct_main', '2024-03-05') WHERE task_name = 'ct_carga'"
+    "SELECT status FROM conduit.run_status('ct_main', '2024-03-05') WHERE task_name = 'ct_carga'"
 expect_true "unique composto também acusa a chave repetida" \
-    "SELECT status = 'FAIL' FROM pgflow.contract_results
+    "SELECT status = 'FAIL' FROM conduit.contract_results
      WHERE dag_name = 'ct_main' AND run_date = '2024-03-03' AND check_name = 'unique' AND column_name = 'd, id'"
-expect_ok "clear_run" "CALL pgflow.clear_run('ct_main', '2024-03-02')"
+expect_ok "clear_run" "CALL conduit.clear_run('ct_main', '2024-03-02')"
 expect_value "clear_run apaga os resultados da run" "0" \
     "SELECT count(*) FROM dag_engine.contract_results c JOIN dag_engine.dag_runs r USING (run_id) WHERE r.dag_name = 'ct_main' AND r.run_date = '2024-03-02'"
 
-section "API pública: pgflow.contracts e pgflow.check_contract"
-expect_value "pgflow.contracts: tabela, portão, escritores, partição e severidade" \
+section "API pública: conduit.contracts e conduit.check_contract"
+expect_value "conduit.contracts: tabela, portão, escritores, partição e severidade" \
     "t_ct.fato|ct_main__contract_fato|{ct_carga}|d|error" \
     "SELECT table_name || '|' || gate_task || '|' || writer_tasks::TEXT || '|' || partition_column || '|' || severity
-     FROM pgflow.contracts WHERE dag_name = 'ct_main'"
+     FROM conduit.contracts WHERE dag_name = 'ct_main'"
 expect_value "check_contract avalia agora, sem registrar" "13|rows:FAIL|0" \
     "SELECT count(*) || '|' || max(check_name || ':' || status) FILTER (WHERE status <> 'PASS') || '|'
             || (SELECT count(*) FROM dag_engine.contract_results WHERE run_id IS NULL)
-     FROM pgflow.check_contract('ct_main', 't_ct.fato', '2024-03-09')"
+     FROM conduit.check_contract('ct_main', 't_ct.fato', '2024-03-09')"
 expect_value "check_contract sem data: a tabela inteira" "PASS" \
-    "SELECT status FROM pgflow.check_contract('ct_main', 't_ct.fato') WHERE check_name = 'rows'"
+    "SELECT status FROM conduit.check_contract('ct_main', 't_ct.fato') WHERE check_name = 'rows'"
 expect_error "check_contract de tabela sem contrato" 'não tem contrato para t_ct.dim' \
-    "SELECT * FROM pgflow.check_contract('ct_main', 't_ct.dim')"
+    "SELECT * FROM conduit.check_contract('ct_main', 't_ct.dim')"
 expect_error "check_contract de DAG inexistente" 'DAG "ct_nada" não encontrado' \
-    "SELECT * FROM pgflow.check_contract('ct_nada', 't_ct.fato')"
+    "SELECT * FROM conduit.check_contract('ct_nada', 't_ct.fato')"
 
 section "Severidade warn, retries e fallback síncrono"
 WARN_CONTRACT='{"table": "t_ct.fato", "partition": "d", "severity": "warn",
   "columns": {"valor": {"min": 0}}, "expressions": [{"name": "qtd", "sql": "qtd > 0", "severity": "error"}]}'
 deploy "$(main_spec "$WARN_CONTRACT")"
 sql "INSERT INTO t_ct.defeito VALUES ('2024-04-01', 'min')" >/dev/null
-expect_ok "warn registra e não bloqueia" "CALL pgflow.run('ct_main', '2024-04-01')"
+expect_ok "warn registra e não bloqueia" "CALL conduit.run('ct_main', '2024-04-01')"
 expect_value "resultado WARN e consumidor SUCCESS" "WARN|SUCCESS" \
-    "SELECT (SELECT status FROM pgflow.contract_results WHERE dag_name = 'ct_main' AND run_date = '2024-04-01' AND check_name = 'min')
-         || '|' || (SELECT status FROM pgflow.run_status('ct_main', '2024-04-01') WHERE task_name = 'ct_consome')"
+    "SELECT (SELECT status FROM conduit.contract_results WHERE dag_name = 'ct_main' AND run_date = '2024-04-01' AND check_name = 'min')
+         || '|' || (SELECT status FROM conduit.run_status('ct_main', '2024-04-01') WHERE task_name = 'ct_consome')"
 sql "INSERT INTO t_ct.defeito VALUES ('2024-04-02', 'expr')" >/dev/null
-expect_ok "expressão com severity própria (error) falha a portão" "CALL pgflow.run('ct_main', '2024-04-02', raise_on_failure => false)"
-expect_value "… e a run termina FAILED" "FAILED" "SELECT status FROM pgflow.runs WHERE dag_name = 'ct_main' AND run_date = '2024-04-02'"
+expect_ok "expressão com severity própria (error) falha a portão" "CALL conduit.run('ct_main', '2024-04-02', raise_on_failure => false)"
+expect_value "… e a run termina FAILED" "FAILED" "SELECT status FROM conduit.runs WHERE dag_name = 'ct_main' AND run_date = '2024-04-02'"
 
 set_db_guc dag_engine.worker_dsn "host=/nonexistent port=1 dbname=nada connect_timeout=1"
 sql "INSERT INTO t_ct.defeito VALUES ('2024-04-03', 'expr')" >/dev/null
-sql "CALL pgflow.run('ct_main', '2024-04-03', raise_on_failure => false)" >/dev/null
+sql "CALL conduit.run('ct_main', '2024-04-03', raise_on_failure => false)" >/dev/null
 reset_db_guc dag_engine.worker_dsn
 expect_value "fallback síncrono: a portão roda inline e grava a violação" "SYNC_FALLBACK|FAILED|FAIL" \
-    "SELECT (SELECT worker || '|' || status FROM pgflow.run_status('ct_main', '2024-04-03') WHERE task_name = 'ct_main__contract_fato')
-         || '|' || (SELECT status FROM pgflow.contract_results WHERE dag_name = 'ct_main' AND run_date = '2024-04-03' AND check_name = 'expression')"
+    "SELECT (SELECT worker || '|' || status FROM conduit.run_status('ct_main', '2024-04-03') WHERE task_name = 'ct_main__contract_fato')
+         || '|' || (SELECT status FROM conduit.contract_results WHERE dag_name = 'ct_main' AND run_date = '2024-04-03' AND check_name = 'expression')"
 expect_error "a portão fora de uma run" "proc_contract_gate roda dentro de uma run" \
     "CALL dag_engine.proc_contract_gate('t_ct.fato', '2024-04-01')"
 
 section "Versões"
 deploy "$(spec ct_ver '[{"task_name":"ct_v_carga","call_fn":"t_ct.carga"}]')"
 deploy "$(spec ct_ver '[{"task_name":"ct_v_carga","call_fn":"t_ct.carga"}]' '"contracts":[{"table":"t_ct.fato","partition":"d","rows":{"min":1}}]')"
-expect_value "adicionar um contrato é MINOR" "v1.1.0" "SELECT version FROM pgflow.versions WHERE dag_name = 'ct_ver' AND is_active"
+expect_value "adicionar um contrato é MINOR" "v1.1.0" "SELECT version FROM conduit.versions WHERE dag_name = 'ct_ver' AND is_active"
 expect_match "o diff da versão nomeia o contrato" "\[MINOR\] contrato de t_ct.fato: contrato adicionado \(aperta\)" \
-    "SELECT change_summary FROM pgflow.versions WHERE dag_name = 'ct_ver' AND is_active"
+    "SELECT change_summary FROM conduit.versions WHERE dag_name = 'ct_ver' AND is_active"
 deploy "$(spec ct_ver '[{"task_name":"ct_v_carga","call_fn":"t_ct.carga"}]' '"contracts":[{"table":"t_ct.fato","partition":"d","rows":{"min":1},"severity":"error","name":"ct_ver__contract_fato","tasks":["ct_v_carga"]}]')"
-expect_value "defaults escritos explicitamente não criam versão" "2" "SELECT count(*) FROM pgflow.versions WHERE dag_name = 'ct_ver'"
-expect_ok "run da v1.1.0" "CALL pgflow.run('ct_ver', '2024-05-01')"
+expect_value "defaults escritos explicitamente não criam versão" "2" "SELECT count(*) FROM conduit.versions WHERE dag_name = 'ct_ver'"
+expect_ok "run da v1.1.0" "CALL conduit.run('ct_ver', '2024-05-01')"
 deploy "$(spec ct_ver '[{"task_name":"ct_v_carga","call_fn":"t_ct.carga"}]' '"contracts":[{"table":"t_ct.fato","partition":"d","rows":{"min":100}}]')"
 expect_value "a run executa o contrato da própria versão" "1" \
-    "SELECT dag_engine.fn_run_contract(r.run_id, 't_ct.fato')->'rows'->>'min' FROM pgflow.runs r WHERE dag_name = 'ct_ver' AND run_date = '2024-05-01'"
+    "SELECT dag_engine.fn_run_contract(r.run_id, 't_ct.fato')->'rows'->>'min' FROM conduit.runs r WHERE dag_name = 'ct_ver' AND run_date = '2024-05-01'"
 reset_dags "${DAGS[@]}"
 sql "DROP SCHEMA t_ct CASCADE" >/dev/null
 finish

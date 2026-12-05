@@ -38,8 +38,8 @@ CONS_TASKS='[{"task_name":"cc_le","call_fn":"t_cc.le"},
 CONSUMER='{"table": "t_cc.fonte", "role": "consumer", "partition": "d",
            "columns": {"valor": {"not_null": true}}, "rows": {"min": 1}}'
 cons_spec() { spec cc_cons "$CONS_TASKS" "\"allow_disconnected\": true, \"contracts\": [${1:-$CONSUMER}]"; }
-bad() { expect_error "$1" "$2" "SELECT pgflow.validate_spec('$(cons_spec "$3" | sed "s/'/''/g")')"; }
-status_of() { echo "SELECT string_agg(task_name || ':' || status, ',' ORDER BY task_name) FROM pgflow.run_status('cc_cons', '$1')"; }
+bad() { expect_error "$1" "$2" "SELECT conduit.validate_spec('$(cons_spec "$3" | sed "s/'/''/g")')"; }
+status_of() { echo "SELECT string_agg(task_name || ':' || status, ',' ORDER BY task_name) FROM conduit.run_status('cc_cons', '$1')"; }
 
 section "Validação do role"
 bad "role inválido" '"role" deve ser "producer" ou "consumer"' '{"table":"t_cc.fonte","role":"leitor"}'
@@ -63,26 +63,26 @@ deploy "$(cons_spec)"
 expect_value "portão sem dependências; a leitora depende dela; as outras não" \
     "cc_cons__contract_fonte:{}|cc_indep:{}|cc_le:{cc_cons__contract_fonte}|cc_pos:{cc_le}" \
     "SELECT string_agg(task_name || ':' || dependencies::TEXT, '|' ORDER BY task_name) FROM dag_engine.tasks WHERE dag_name = 'cc_cons'"
-expect_value "pgflow.contracts mostra o role e as leitoras" "consumer|{cc_le}|{}" \
-    "SELECT role || '|' || reader_tasks::TEXT || '|' || writer_tasks::TEXT FROM pgflow.contracts WHERE dag_name = 'cc_cons'"
+expect_value "conduit.contracts mostra o role e as leitoras" "consumer|{cc_le}|{}" \
+    "SELECT role || '|' || reader_tasks::TEXT || '|' || writer_tasks::TEXT FROM conduit.contracts WHERE dag_name = 'cc_cons'"
 
 section "Runs"
 sql "INSERT INTO t_cc.fonte SELECT '2024-07-01', g, g FROM generate_series(1, 4) g" >/dev/null
-expect_ok "fonte boa: run passa" "CALL pgflow.run('cc_cons', '2024-07-01')"
+expect_ok "fonte boa: run passa" "CALL conduit.run('cc_cons', '2024-07-01')"
 expect_value "resultados do consumidor gravados" "rows:PASS,valor:PASS" \
-    "SELECT string_agg(COALESCE(column_name, check_name) || ':' || status, ',' ORDER BY COALESCE(column_name, check_name)) FROM pgflow.contract_results
+    "SELECT string_agg(COALESCE(column_name, check_name) || ':' || status, ',' ORDER BY COALESCE(column_name, check_name)) FROM conduit.contract_results
      WHERE dag_name = 'cc_cons' AND run_date = '2024-07-01'"
 expect_value "a leitora leu a fonte" "10" "SELECT total FROM t_cc.saida WHERE d = '2024-07-01'"
-expect_ok "fonte vazia em 2024-07-02: run falha sem erro" "CALL pgflow.run('cc_cons', '2024-07-02', raise_on_failure => false)"
+expect_ok "fonte vazia em 2024-07-02: run falha sem erro" "CALL conduit.run('cc_cons', '2024-07-02', raise_on_failure => false)"
 expect_value "portão FAILED, leitora e descendentes bloqueadas, task independente roda" \
     "cc_cons__contract_fonte:FAILED,cc_indep:SUCCESS,cc_le:UPSTREAM_FAILED,cc_pos:UPSTREAM_FAILED" "$(status_of 2024-07-02)"
 expect_value "a leitora não rodou sobre a fonte vazia" "0" "SELECT count(*) FROM t_cc.saida WHERE d = '2024-07-02'"
 deploy "$(cons_spec '{"table": "t_cc.fonte", "role": "consumer", "partition": "d", "rows": {"min": 1}, "severity": "warn"}')"
-expect_ok "com severity warn a run segue" "CALL pgflow.run('cc_cons', '2024-07-03')"
+expect_ok "com severity warn a run segue" "CALL conduit.run('cc_cons', '2024-07-03')"
 expect_value "… e registra o WARN" "rows:WARN" \
-    "SELECT check_name || ':' || status FROM pgflow.contract_results WHERE dag_name = 'cc_cons' AND run_date = '2024-07-03'"
+    "SELECT check_name || ':' || status FROM conduit.contract_results WHERE dag_name = 'cc_cons' AND run_date = '2024-07-03'"
 expect_value "check_contract avalia o contrato do consumidor" "rows|PASS|4" \
-    "SELECT check_name || '|' || status || '|' || failing_rows FROM pgflow.check_contract('cc_cons', 't_cc.fonte', '2024-07-01')"
+    "SELECT check_name || '|' || status || '|' || failing_rows FROM conduit.check_contract('cc_cons', 't_cc.fonte', '2024-07-01')"
 
 section "Entre DAGs: quem lê uma tabela com contrato roda depois de quem a escreve"
 PROD_CONTRACT='{"table": "t_cc.fonte", "partition": "d", "rows": {"min": 1}}'
@@ -94,13 +94,13 @@ expect_error "fora de ordem é recusado, mesmo com lineage_check warn" \
     'DAGs fora de ordem para tabela\(s\) com data contract: cc_o_leitor lê t_cc.fonte, escrita por cc_o_prod \(contrato no DAG cc_prod\)' \
     "$(deploy_sql "$(spec cc_orch "$WRONG" '"allow_disconnected": true')")"
 expect_ok "lineage_check off desliga a conferência" \
-    "SELECT pgflow.validate_spec('$(spec cc_orch "$WRONG" '"allow_disconnected": true, "lineage_check": "off"')')"
+    "SELECT conduit.validate_spec('$(spec cc_orch "$WRONG" '"allow_disconnected": true, "lineage_check": "off"')')"
 expect_ok "na ordem certa é aceito" "$(deploy_sql "$(spec cc_orch "$RIGHT")")"
-expect_ok "orquestrador roda: escritor, portão do produtor, leitor" "CALL pgflow.run('cc_orch', '2024-07-05')"
+expect_ok "orquestrador roda: escritor, portão do produtor, leitor" "CALL conduit.run('cc_orch', '2024-07-05')"
 expect_value "o leitor leu a fonte conferida" "6" "SELECT total FROM t_cc.saida WHERE d = '2024-07-05'"
 deploy "$(spec cc_prod '[{"task_name":"cc_p_carga","call_fn":"t_cc.escreve_fonte"}]')"
 expect_match "sem contrato no produtor, fora de ordem é só aviso" 'WARNING:.*cc_o_leitor lê t_cc.fonte, escrita por cc_o_prod' \
-    "SELECT pgflow.validate_spec('$(spec cc_orch "$WRONG" '"allow_disconnected": true')')"
+    "SELECT conduit.validate_spec('$(spec cc_orch "$WRONG" '"allow_disconnected": true')')"
 
 reset_dags "${DAGS[@]}"
 sql "DROP SCHEMA t_cc CASCADE" >/dev/null

@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 03_runner_helpers
+-- pg_conduit engine — 03_runner_helpers
 -- ==============================================================================
 -- fn_prev_scheduled_date, v_task_health, v_task_percentiles,
 -- fn_validate_single_graph (conectividade) e fn_validate_spec (validação completa do spec).
@@ -152,7 +152,7 @@ $$;
 -- semver, diff de versões, Mermaid de versão histórica). dag_versions.spec guarda o que o
 -- usuário escreveu; comparações entre versões usam esta forma, então escrever o mesmo
 -- spec de outro jeito (atalho, defaults explícitos) não cria versão.
---   - atalho "trigger": "<dag>" → "call_fn": "pgflow.trigger_dag",
+--   - atalho "trigger": "<dag>" → "call_fn": "conduit.trigger_dag",
 --     "call_args": [{"literal": "<dag>"}, "$1"]; exclusivo com call_fn/call_args/chunk_config
 --   - "medallion_layer" (obsoleta) vira "layer"; as duas com valores diferentes: erro.
 --     layer com caixa normalizada (fn_normalize_layer)
@@ -195,11 +195,11 @@ BEGIN
                 FROM unnest(ARRAY['call_fn', 'call_args', 'chunk_config']) k WHERE v_task ? k;
                 IF v_conflict IS NOT NULL THEN
                     RAISE EXCEPTION 'DAG Spec Error: a task "%" usa "trigger" junto com %.', v_tname, v_conflict
-                        USING HINT = '"trigger": "<dag>" equivale a "call_fn": "pgflow.trigger_dag" com '
+                        USING HINT = '"trigger": "<dag>" equivale a "call_fn": "conduit.trigger_dag" com '
                                   || '"call_args": [{"literal": "<dag>"}, "$1"]: use uma das duas formas.';
                 END IF;
                 v_task := (v_task - 'trigger') || jsonb_build_object(
-                    'call_fn',   'pgflow.trigger_dag',
+                    'call_fn',   'conduit.trigger_dag',
                     'call_args', jsonb_build_array(jsonb_build_object('literal', v_task->'trigger'), '$1'));
             END IF;
 
@@ -410,7 +410,7 @@ $$;
 --   - dependência que não é uma task do próprio spec (typo, outro DAG)
 --   - chunk_config inválido (chaves, column, buckets, method), ou task particionada que
 --     não recebe o chunk: nem o token do método em call_args, nem uma chamada direta a
---     pgflow.in_chunk (hash) / pgflow.chunk_window (range) no corpo da rotina
+--     conduit.in_chunk (hash) / conduit.chunk_window (range) no corpo da rotina
 --     (senão cada chunk processaria TODOS os dados)
 --   - contracts inválidos (fn_validate_contracts: tabela, colunas, tipos, regras, escritores)
 --   - task_name (inclusive sub-tasks _chunk_N e tasks-portão de contrato) que já pertence a OUTRO DAG
@@ -632,8 +632,8 @@ BEGIN
             v_expr := dag_engine.fn_render_call_arg(v_arg, DATE '2000-01-01',
                                                     'true', '2000-01-01 00:00:00', '2000-01-01 05:59:59');
             BEGIN
-                EXECUTE format('PREPARE pgflow_validate_arg AS SELECT (%s)', v_expr);
-                DEALLOCATE pgflow_validate_arg;
+                EXECUTE format('PREPARE conduit_validate_arg AS SELECT (%s)', v_expr);
+                DEALLOCATE conduit_validate_arg;
             EXCEPTION WHEN OTHERS THEN
                 GET STACKED DIAGNOSTICS v_bad = MESSAGE_TEXT;
                 RAISE EXCEPTION 'DAG Spec Error: argumento #% da task "%" (%) não é uma expressão SQL válida: %.',
@@ -651,8 +651,8 @@ BEGIN
         INTO v_expr
         FROM jsonb_array_elements(v_task->'call_args') WITH ORDINALITY AS x(a, o);
         BEGIN
-            EXECUTE format('PREPARE pgflow_validate_call AS SELECT %s(%s)', v_task->>'call_fn', COALESCE(v_expr, ''));
-            DEALLOCATE pgflow_validate_call;
+            EXECUTE format('PREPARE conduit_validate_call AS SELECT %s(%s)', v_task->>'call_fn', COALESCE(v_expr, ''));
+            DEALLOCATE conduit_validate_call;
         EXCEPTION
             WHEN wrong_object_type THEN NULL;
             WHEN OTHERS THEN
@@ -704,8 +704,8 @@ BEGIN
         END IF;
 
         -- A task precisa receber o chunk, senão todos os chunks processam tudo: pelos
-        -- tokens em call_args (forma antiga) ou chamando pgflow.in_chunk (hash) /
-        -- pgflow.chunk_window (range) diretamente no corpo da rotina. Só chamadas
+        -- tokens em call_args (forma antiga) ou chamando conduit.in_chunk (hash) /
+        -- conduit.chunk_window (range) diretamente no corpo da rotina. Só chamadas
         -- diretas são vistas (leitura do texto da rotina, como fn_table_lineage).
         v_args := (v_task->'call_args')::TEXT;
         IF NOT (CASE v_method
@@ -717,15 +717,15 @@ BEGIN
                 WHERE p.proname = split_part(v_task->>'call_fn', '.', 2)
                   AND p.pronamespace = (SELECT oid FROM pg_namespace
                                         WHERE nspname = split_part(v_task->>'call_fn', '.', 1))
-                  AND p.prosrc ~* ('pgflow\s*\.\s*' || CASE v_method WHEN 'hash' THEN 'in_chunk' ELSE 'chunk_window' END || '\s*\('))
+                  AND p.prosrc ~* ('conduit\s*\.\s*' || CASE v_method WHEN 'hash' THEN 'in_chunk' ELSE 'chunk_window' END || '\s*\('))
         THEN
             RAISE EXCEPTION 'DAG Spec Error: task "%" usa chunking % mas não recebe o chunk: o corpo de "%" não chama %, e call_args não contém %.',
                 v_task->>'task_name', v_method, v_task->>'call_fn',
-                CASE v_method WHEN 'hash' THEN 'pgflow.in_chunk(<coluna>)' ELSE 'pgflow.chunk_window()' END,
+                CASE v_method WHEN 'hash' THEN 'conduit.in_chunk(<coluna>)' ELSE 'conduit.chunk_window()' END,
                 CASE v_method WHEN 'hash' THEN '"$chunk_filter"' ELSE '"$range_start" e "$range_end"' END
                 USING HINT = CASE v_method
-                    WHEN 'hash' THEN 'Filtre as linhas com WHERE pgflow.in_chunk(<coluna>) na própria rotina.'
-                    ELSE 'Filtre as linhas com WHERE <timestamp> <@ pgflow.chunk_window() na própria rotina.' END;
+                    WHEN 'hash' THEN 'Filtre as linhas com WHERE conduit.in_chunk(<coluna>) na própria rotina.'
+                    ELSE 'Filtre as linhas com WHERE <timestamp> <@ conduit.chunk_window() na própria rotina.' END;
         END IF;
         IF v_method = 'hash' AND strpos(v_args, '$chunk_filter') > 0 AND NOT v_cfg ? 'column' THEN
             RAISE EXCEPTION 'DAG Spec Error: chunk_config da task "%" exige "column" (texto) com o token "$chunk_filter".',
@@ -738,12 +738,12 @@ BEGIN
     -- task_name só precisa ser único dentro do DAG (#28): outro DAG pode usar os mesmos nomes.
     PERFORM dag_engine.fn_validate_contracts(p_spec);
 
-    -- DAG de DAGs: pgflow.trigger_dag recebe o DAG filho como literal; ele precisa
+    -- DAG de DAGs: conduit.trigger_dag recebe o DAG filho como literal; ele precisa
     -- existir e não pode (direta ou indiretamente) disparar este DAG.
-    FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks) WHERE value->>'call_fn' = 'pgflow.trigger_dag' LOOP
+    FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks) WHERE value->>'call_fn' = 'conduit.trigger_dag' LOOP
         v_child := v_task->'call_args'->0->>'literal';
         IF v_child IS NULL THEN
-            RAISE EXCEPTION 'DAG Spec Error: a task "%" chama pgflow.trigger_dag sem o nome do DAG como 1º argumento literal.',
+            RAISE EXCEPTION 'DAG Spec Error: a task "%" chama conduit.trigger_dag sem o nome do DAG como 1º argumento literal.',
                 v_task->>'task_name'
                 USING HINT = 'Use "trigger": "outro_dag" (ou "call_args": [{"literal": "outro_dag"}, "$1"]).';
         END IF;
@@ -759,7 +759,7 @@ BEGIN
             UNION ALL
             SELECT (t.call_args->0->>'literal')::TEXT, a.caminho || (t.call_args->0->>'literal')::TEXT
             FROM dag_engine.tasks t JOIN alcance a ON t.dag_name = a.dag
-            WHERE t.call_fn = 'pgflow.trigger_dag'
+            WHERE t.call_fn = 'conduit.trigger_dag'
               AND NOT (t.call_args->0->>'literal') = ANY (a.caminho[2:])
         )
         SELECT array_to_string(caminho, ' → ') INTO v_bad FROM alcance WHERE dag = v_dag_name LIMIT 1;
@@ -781,7 +781,7 @@ BEGIN
                                  f.task_name, f.table_name, f.dependency, c.dag_name), '; ')
         INTO v_bad
         FROM dag_engine.fn_lineage_findings(p_spec) f
-        JOIN LATERAL (SELECT k.dag_name FROM pgflow.contracts k
+        JOIN LATERAL (SELECT k.dag_name FROM conduit.contracts k
                       WHERE k.role = 'producer' AND to_regclass(k.table_name) = to_regclass(f.table_name)
                       ORDER BY k.dag_name LIMIT 1) c ON TRUE
         WHERE f.finding = 'MISSING_DAG_ORDER';
@@ -800,7 +800,7 @@ BEGIN
         IF v_bad IS NOT NULL AND p_spec->>'lineage_check' = 'strict' THEN
             RAISE EXCEPTION 'DAG Spec Error: dependência(s) faltando pela linhagem de tabelas: %.', v_bad
                 USING HINT = 'Declare a dependência ou, se a ordem não importa (fatias disjuntas), '
-                          || 'use "lineage_check": "warn". Detalhes: pgflow.lineage_check(dag).';
+                          || 'use "lineage_check": "warn". Detalhes: conduit.lineage_check(dag).';
         ELSIF v_bad IS NOT NULL AND p_warn THEN
             RAISE WARNING 'DAG Spec: dependência(s) faltando pela linhagem de tabelas: %.', v_bad
                 USING HINT = 'Declare a dependência, ou "lineage_check": "off" se a ordem não importa.';

@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 07_versioning
+-- pg_conduit engine — 07_versioning
 -- ==============================================================================
 -- Semver (parse/compare/suggest), saúde cumulativa por versão,
 -- proc_deploy_dag, fn_diff_versions, vw_version_lineage.
@@ -651,7 +651,7 @@ BEGIN
     WHERE l LIKE '%] contrato de %(aperta)';
     IF v_line IS NOT NULL THEN
         RAISE WARNING 'DAG "%": contrato(s) mais restrito(s): %', v_dag_name, v_line
-            USING HINT = 'Dados que passavam podem falhar a portão. Confira antes com pgflow.check_contract(dag, tabela, data).';
+            USING HINT = 'Dados que passavam podem falhar a portão. Confira antes com conduit.check_contract(dag, tabela, data).';
     END IF;
 END;
 $$;

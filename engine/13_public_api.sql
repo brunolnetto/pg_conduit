@@ -1,35 +1,35 @@
 -- ==============================================================================
--- pgflow engine — 13_public_api
+-- pg_conduit engine — 13_public_api
 -- ==============================================================================
--- Schema pgflow: a API pública e estável do motor. Nomes em inglês, parâmetros
+-- Schema conduit: a API pública e estável do motor. Nomes em inglês, parâmetros
 -- sem prefixo (para chamada nomeada: run_date => ...), saída silenciosa por padrão.
 --
---   Ações:     pgflow.deploy, pgflow.run, pgflow.catchup, pgflow.clear_run, pgflow.reset_dag
---   Em tasks:  pgflow.trigger_dag (DAG de DAGs), pgflow.report_rows (volume processado)
---   Consulta:  pgflow.dags, pgflow.runs, pgflow.versions, pgflow.run_status(),
---              pgflow.validate_spec(), pgflow.mermaid(), pgflow.diff_versions(),
---              pgflow.lineage_check()
---   Diagnóstico: pgflow.health, pgflow.run_profile, pgflow.version_performance,
---              pgflow.diff_versions(dag), pgflow.report (por DAG, com os DAGs disparados)
---   Data contracts (engine/14): pgflow.contracts, pgflow.contract_results, pgflow.check_contract()
+--   Ações:     conduit.deploy, conduit.run, conduit.catchup, conduit.clear_run, conduit.reset_dag
+--   Em tasks:  conduit.trigger_dag (DAG de DAGs), conduit.report_rows (volume processado)
+--   Consulta:  conduit.dags, conduit.runs, conduit.versions, conduit.run_status(),
+--              conduit.validate_spec(), conduit.mermaid(), conduit.diff_versions(),
+--              conduit.lineage_check()
+--   Diagnóstico: conduit.health, conduit.run_profile, conduit.version_performance,
+--              conduit.diff_versions(dag), conduit.report (por DAG, com os DAGs disparados)
+--   Data contracts (engine/14): conduit.contracts, conduit.contract_results, conduit.check_contract()
 --
 -- dag_engine, dag_medallion e dag_semantic são internos: podem mudar entre versões.
 -- As rotinas dag_engine.proc_* continuam disponíveis por compatibilidade.
 -- ==============================================================================
 
-CREATE SCHEMA IF NOT EXISTS pgflow;
+CREATE SCHEMA IF NOT EXISTS conduit;
 
 -- ------------------------------------------------------------------------------
 -- Ações
 -- ------------------------------------------------------------------------------
-CREATE OR REPLACE PROCEDURE pgflow.deploy(spec JSONB, summary TEXT DEFAULT NULL)
+CREATE OR REPLACE PROCEDURE conduit.deploy(spec JSONB, summary TEXT DEFAULT NULL)
 LANGUAGE plpgsql AS $$
 BEGIN
     CALL dag_engine.proc_deploy_dag(spec, summary);
 END;
 $$;
 
-CREATE OR REPLACE PROCEDURE pgflow.run(
+CREATE OR REPLACE PROCEDURE conduit.run(
     dag_name         TEXT,
     run_date         DATE    DEFAULT CURRENT_DATE - 1,
     show_progress    BOOLEAN DEFAULT FALSE,
@@ -41,7 +41,7 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE PROCEDURE pgflow.catchup(
+CREATE OR REPLACE PROCEDURE conduit.catchup(
     dag_name      TEXT,
     date_from     DATE,
     date_to       DATE,
@@ -54,14 +54,14 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE PROCEDURE pgflow.clear_run(dag_name TEXT, run_date DATE, show_progress BOOLEAN DEFAULT FALSE)
+CREATE OR REPLACE PROCEDURE conduit.clear_run(dag_name TEXT, run_date DATE, show_progress BOOLEAN DEFAULT FALSE)
 LANGUAGE plpgsql AS $$
 BEGIN
     CALL dag_engine.proc_clear_run(dag_name, run_date, show_progress);
 END;
 $$;
 
-CREATE OR REPLACE PROCEDURE pgflow.reset_dag(dag_name TEXT, show_progress BOOLEAN DEFAULT FALSE)
+CREATE OR REPLACE PROCEDURE conduit.reset_dag(dag_name TEXT, show_progress BOOLEAN DEFAULT FALSE)
 LANGUAGE plpgsql AS $$
 BEGIN
     CALL dag_engine.proc_reset_dag(dag_name, show_progress);
@@ -71,25 +71,25 @@ $$;
 -- DAG de DAGs: chamada pelas tasks do orquestrador. No manifest, o atalho
 --   {"task_name": "...", "trigger": "filho"}
 -- equivale à forma longa (fn_normalize_spec expande uma na outra):
---   {"task_name": "...", "call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "filho"}, "$1"]}
+--   {"task_name": "...", "call_fn": "conduit.trigger_dag", "call_args": [{"literal": "filho"}, "$1"]}
 -- Roda o DAG filho numa sessão própria (tasks executam dentro de uma função, onde o
--- COMMIT interno de pgflow.run não é permitido), espera o fim e falha se ele falhar.
+-- COMMIT interno de conduit.run não é permitido), espera o fim e falha se ele falhar.
 -- Run filha já em SUCCESS no dia é reaproveitada; FAILED/DEADLOCK é refeita.
 -- A run filha herda o run_type da run do orquestrador e guarda parent_run_id.
-CREATE OR REPLACE PROCEDURE pgflow.trigger_dag(dag_name TEXT, run_date DATE)
+CREATE OR REPLACE PROCEDURE conduit.trigger_dag(dag_name TEXT, run_date DATE)
 LANGUAGE plpgsql AS $$
 DECLARE
     v_dag      TEXT := trigger_dag.dag_name;
     v_date     DATE := trigger_dag.run_date;
-    v_parent   INT  := NULLIF(current_setting('pgflow.current_run_id', true), '')::INT;
+    v_parent   INT  := NULLIF(current_setting('conduit.current_run_id', true), '')::INT;
     v_run_type TEXT;
     v_run_id   INT;
     v_status   TEXT;
-    v_conn     TEXT := 'pgflow_trigger_' || pg_backend_pid();
+    v_conn     TEXT := 'conduit_trigger_' || pg_backend_pid();
     v_err      TEXT;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions v WHERE v.dag_name = v_dag AND v.is_active) THEN
-        RAISE EXCEPTION 'DAG "%" não encontrado', v_dag USING HINT = 'Consulte pgflow.dags.';
+        RAISE EXCEPTION 'DAG "%" não encontrado', v_dag USING HINT = 'Consulte conduit.dags.';
     END IF;
     SELECT r.run_type INTO v_run_type FROM dag_engine.dag_runs r WHERE r.run_id = v_parent;
 
@@ -110,7 +110,7 @@ BEGIN
             PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_clear_run(%L, %L, FALSE)', v_dag, v_date));
         END IF;
         -- A run filha nasce com parent_run_id (proc_run_dag lê o GUC da sessão)
-        PERFORM dblink_exec(v_conn, format('SET pgflow.parent_run_id = %L', COALESCE(v_parent::TEXT, '')));
+        PERFORM dblink_exec(v_conn, format('SET conduit.parent_run_id = %L', COALESCE(v_parent::TEXT, '')));
         PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_run_dag(%L, %L, FALSE, %L, FALSE)',
                                            v_dag, v_date, COALESCE(v_run_type, 'INCREMENTAL')));
         PERFORM dblink_exec(v_conn, format(
@@ -124,11 +124,11 @@ BEGIN
     PERFORM dblink_disconnect(v_conn);
 
     SELECT r.status, r.first_error INTO v_status, v_err
-    FROM pgflow.runs r WHERE r.dag_name = v_dag AND r.run_date = v_date;
+    FROM conduit.runs r WHERE r.dag_name = v_dag AND r.run_date = v_date;
     IF v_status IS DISTINCT FROM 'SUCCESS' THEN
         RAISE EXCEPTION 'DAG "%" terminou % em %: %', v_dag, COALESCE(v_status, 'sem run'), v_date,
             COALESCE(v_err, 'sem erro registrado')
-            USING HINT = format('Detalhes: SELECT * FROM pgflow.run_status(%L, %L);', v_dag, v_date);
+            USING HINT = format('Detalhes: SELECT * FROM conduit.run_status(%L, %L);', v_dag, v_date);
     END IF;
 END;
 $$;
@@ -137,38 +137,38 @@ $$;
 -- informar quantas linhas ela processou. Soma quando chamada mais de uma vez na mesma
 -- execução; o motor grava o total em task_instances.rows_processed ao fim da task, e
 -- daí ele chega a fato_task_exec, silver_throughput e à detecção de anomalia de volume.
---   INSERT ...; GET DIAGNOSTICS v_n = ROW_COUNT; PERFORM pgflow.report_rows(v_n);
-CREATE OR REPLACE FUNCTION pgflow.report_rows(rows BIGINT)
+--   INSERT ...; GET DIAGNOSTICS v_n = ROW_COUNT; PERFORM conduit.report_rows(v_n);
+CREATE OR REPLACE FUNCTION conduit.report_rows(rows BIGINT)
 RETURNS VOID LANGUAGE sql AS $$
-    SELECT set_config('pgflow.rows_processed',
-        (COALESCE(NULLIF(current_setting('pgflow.rows_processed', true), '')::BIGINT, 0)
+    SELECT set_config('conduit.rows_processed',
+        (COALESCE(NULLIF(current_setting('conduit.rows_processed', true), '')::BIGINT, 0)
          + COALESCE(report_rows.rows, 0))::TEXT,
         true);
 $$;
 
 -- Contexto da run, para usar de dentro de uma task (fn_bgw_task define
--- pgflow.current_run_id na sessão da task, assíncrona ou no fallback síncrono).
+-- conduit.current_run_id na sessão da task, assíncrona ou no fallback síncrono).
 -- O parâmetro de data explícito ($1) continua a forma recomendada: deixa a procedure
 -- chamável à mão. Estas funções completam, não substituem.
-CREATE OR REPLACE FUNCTION pgflow.run_id()
+CREATE OR REPLACE FUNCTION conduit.run_id()
 RETURNS INT LANGUAGE sql STABLE AS $$
-    SELECT NULLIF(current_setting('pgflow.current_run_id', true), '')::INT;
+    SELECT NULLIF(current_setting('conduit.current_run_id', true), '')::INT;
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.dag_name()
+CREATE OR REPLACE FUNCTION conduit.dag_name()
 RETURNS TEXT LANGUAGE sql STABLE AS $$
-    SELECT r.dag_name::TEXT FROM dag_engine.dag_runs r WHERE r.run_id = pgflow.run_id();
+    SELECT r.dag_name::TEXT FROM dag_engine.dag_runs r WHERE r.run_id = conduit.run_id();
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.run_date()
+CREATE OR REPLACE FUNCTION conduit.run_date()
 RETURNS DATE LANGUAGE plpgsql STABLE AS $$
 DECLARE
     v_date DATE;
 BEGIN
-    SELECT r.run_date INTO v_date FROM dag_engine.dag_runs r WHERE r.run_id = pgflow.run_id();
+    SELECT r.run_date INTO v_date FROM dag_engine.dag_runs r WHERE r.run_id = conduit.run_id();
     IF v_date IS NULL THEN
-        RAISE EXCEPTION 'pgflow.run_date() chamada fora de uma run'
-            USING HINT = 'Só existe dentro de uma task executada pelo pgflow; fora dela, passe a data como parâmetro.';
+        RAISE EXCEPTION 'conduit.run_date() chamada fora de uma run'
+            USING HINT = 'Só existe dentro de uma task executada pelo pg_conduit; fora dela, passe a data como parâmetro.';
     END IF;
     RETURN v_date;
 END;
@@ -178,17 +178,17 @@ $$;
 -- run executa. DAG sem schedule (filho de um DAG de DAGs) usa o schedule do
 -- orquestrador que o disparou (parent_run_id, subindo enquanto não houver schedule);
 -- sem schedule em nenhum nível, ou fora de uma run, d - 1.
-CREATE OR REPLACE FUNCTION pgflow.prev_run_date(d DATE DEFAULT NULL)
+CREATE OR REPLACE FUNCTION conduit.prev_run_date(d DATE DEFAULT NULL)
 RETURNS DATE LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    v_date     DATE := COALESCE(prev_run_date.d, pgflow.run_date());
+    v_date     DATE := COALESCE(prev_run_date.d, conduit.run_date());
     v_schedule TEXT;
 BEGIN
     WITH RECURSIVE chain AS (
         SELECT r.run_id, r.parent_run_id, v.spec->>'schedule' AS schedule, 1 AS depth
         FROM dag_engine.dag_runs r
         LEFT JOIN dag_engine.dag_versions v ON v.version_id = r.version_id
-        WHERE r.run_id = pgflow.run_id()
+        WHERE r.run_id = conduit.run_id()
         UNION ALL
         SELECT r.run_id, r.parent_run_id, v.spec->>'schedule', c.depth + 1
         FROM chain c
@@ -202,10 +202,10 @@ END;
 $$;
 
 -- Chunking sem SQL dinâmico: numa task com chunk_config, fn_bgw_task define o chunk
--- corrente na sessão (pgflow.chunk_index, pgflow.chunk_buckets, pgflow.chunk_method) e a
+-- corrente na sessão (conduit.chunk_index, conduit.chunk_buckets, conduit.chunk_method) e a
 -- rotina filtra as próprias linhas com SQL estático, sem mudar de assinatura:
---   ... WHERE pgflow.in_chunk(cliente_id)         -- method "hash"
---   ... WHERE ts <@ pgflow.chunk_window()         -- method "range"
+--   ... WHERE conduit.in_chunk(cliente_id)         -- method "hash"
+--   ... WHERE ts <@ conduit.chunk_window()         -- method "range"
 -- O deploy exige a chamada direta no corpo da rotina (ou os tokens em call_args).
 --
 -- in_chunk: o mesmo predicado do token $chunk_filter, (hashtext(v::text) & 2147483647)
@@ -214,31 +214,31 @@ $$;
 -- expande na consulta (inline). Custo medido: ~0,2 µs por linha acima do predicado
 -- literal (as 3 leituras de configuração são por linha), pequeno perto do trabalho
 -- de uma task.
-CREATE OR REPLACE FUNCTION pgflow.in_chunk(value anyelement)
+CREATE OR REPLACE FUNCTION conduit.in_chunk(value anyelement)
 RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
     SELECT CASE
-        WHEN current_setting('pgflow.chunk_method', true) IS DISTINCT FROM 'hash' THEN TRUE
+        WHEN current_setting('conduit.chunk_method', true) IS DISTINCT FROM 'hash' THEN TRUE
         ELSE (COALESCE(hashtext(value::TEXT), 0) & 2147483647)
-             % current_setting('pgflow.chunk_buckets')::INT = current_setting('pgflow.chunk_index')::INT
+             % current_setting('conduit.chunk_buckets')::INT = current_setting('conduit.chunk_index')::INT
     END;
 $$;
 
 -- chunk_window: janela semiaberta [início, fim) do chunk "range" dentro do dia da run
 -- (o dia dividido em buckets faixas contíguas); fora de um chunk range, o dia inteiro
--- de pgflow.run_date() (fora de uma run: ERROR, como run_date()).
-CREATE OR REPLACE FUNCTION pgflow.chunk_window()
+-- de conduit.run_date() (fora de uma run: ERROR, como run_date()).
+CREATE OR REPLACE FUNCTION conduit.chunk_window()
 RETURNS TSRANGE LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    v_day     TIMESTAMP := pgflow.run_date()::TIMESTAMP;
+    v_day     TIMESTAMP := conduit.run_date()::TIMESTAMP;
     v_index   INT;
     v_buckets INT;
     v_step    INTERVAL;
 BEGIN
-    IF current_setting('pgflow.chunk_method', true) IS DISTINCT FROM 'range' THEN
+    IF current_setting('conduit.chunk_method', true) IS DISTINCT FROM 'range' THEN
         RETURN tsrange(v_day, v_day + INTERVAL '1 day', '[)');
     END IF;
-    v_index   := current_setting('pgflow.chunk_index')::INT;
-    v_buckets := current_setting('pgflow.chunk_buckets')::INT;
+    v_index   := current_setting('conduit.chunk_index')::INT;
+    v_buckets := current_setting('conduit.chunk_buckets')::INT;
     v_step    := INTERVAL '1 day' / v_buckets;
     RETURN tsrange(v_day + v_step * v_index,
                    CASE WHEN v_index = v_buckets - 1 THEN v_day + INTERVAL '1 day'
@@ -268,7 +268,7 @@ RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
     FROM unnest(p_pairs) p;
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.task(
+CREATE OR REPLACE FUNCTION conduit.task(
     task_name           TEXT,
     call_fn             TEXT,
     call_args           JSONB   DEFAULT NULL,
@@ -292,7 +292,7 @@ CREATE OR REPLACE FUNCTION pgflow.task(
 $$;
 
 -- Task que dispara outro DAG para a mesma data (atalho "trigger" do manifest)
-CREATE OR REPLACE FUNCTION pgflow.trigger(
+CREATE OR REPLACE FUNCTION conduit.trigger(
     task_name           TEXT,
     dag                 TEXT,
     depends_on          TEXT[]  DEFAULT NULL,
@@ -311,7 +311,7 @@ CREATE OR REPLACE FUNCTION pgflow.trigger(
         jsonb_build_array('layer', trigger.layer)]);
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.contract(
+CREATE OR REPLACE FUNCTION conduit.contract(
     table_name     TEXT,
     name           TEXT    DEFAULT NULL,
     role           TEXT    DEFAULT NULL,
@@ -342,7 +342,7 @@ CREATE OR REPLACE FUNCTION pgflow.contract(
         jsonb_build_array('tasks', to_jsonb(contract.tasks))]);
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.dag(
+CREATE OR REPLACE FUNCTION conduit.dag(
     name               TEXT,
     tasks              JSONB[],
     description        TEXT    DEFAULT NULL,
@@ -361,7 +361,7 @@ CREATE OR REPLACE FUNCTION pgflow.dag(
         jsonb_build_array('contracts', to_jsonb(dag.contracts))]);
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.validate_spec(spec JSONB)
+CREATE OR REPLACE FUNCTION conduit.validate_spec(spec JSONB)
 RETURNS VOID LANGUAGE plpgsql AS $$
 BEGIN
     IF jsonb_typeof(spec) IS DISTINCT FROM 'object' OR spec->>'name' IS NULL THEN
@@ -371,7 +371,7 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE VIEW pgflow.dags AS
+CREATE OR REPLACE VIEW conduit.dags AS
 SELECT
     t.dag_name,
     v.version_tag    AS version,
@@ -392,7 +392,7 @@ LEFT JOIN LATERAL (
     ORDER BY r.run_date DESC LIMIT 1
 ) lr ON TRUE;
 
-CREATE OR REPLACE VIEW pgflow.runs AS
+CREATE OR REPLACE VIEW conduit.runs AS
 SELECT
     r.run_id,
     r.dag_name,
@@ -415,7 +415,7 @@ LEFT JOIN dag_engine.dag_versions v   ON v.version_id = r.version_id
 LEFT JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
 GROUP BY r.run_id, v.version_tag;
 
-CREATE OR REPLACE VIEW pgflow.versions AS
+CREATE OR REPLACE VIEW conduit.versions AS
 SELECT
     dag_name,
     version_id,
@@ -430,8 +430,8 @@ SELECT
 FROM dag_engine.dag_versions;
 
 -- rows_processed entrou no retorno: CREATE OR REPLACE não muda o tipo de retorno
-DROP FUNCTION IF EXISTS pgflow.run_status(TEXT, DATE);
-CREATE FUNCTION pgflow.run_status(dag_name TEXT, run_date DATE DEFAULT NULL)
+DROP FUNCTION IF EXISTS conduit.run_status(TEXT, DATE);
+CREATE FUNCTION conduit.run_status(dag_name TEXT, run_date DATE DEFAULT NULL)
 RETURNS TABLE (
     run_id      INT,
     task_name   TEXT,
@@ -470,19 +470,19 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.mermaid(dag_name TEXT, version_id INT DEFAULT NULL)
+CREATE OR REPLACE FUNCTION conduit.mermaid(dag_name TEXT, version_id INT DEFAULT NULL)
 RETURNS TEXT LANGUAGE sql STABLE AS $$
     SELECT dag_engine.fn_dag_to_mermaid(mermaid.dag_name, mermaid.version_id);
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.diff_versions(from_version_id INT, to_version_id INT)
+CREATE OR REPLACE FUNCTION conduit.diff_versions(from_version_id INT, to_version_id INT)
 RETURNS TABLE (change_type TEXT, task_name TEXT, detail TEXT)
 LANGUAGE sql STABLE AS $$
     SELECT * FROM dag_engine.fn_diff_versions(from_version_id, to_version_id);
 $$;
 
 -- Dependencies do DAG ativo × linhagem de tabelas das rotinas (o que o deploy avisa)
-CREATE OR REPLACE FUNCTION pgflow.lineage_check(dag_name TEXT)
+CREATE OR REPLACE FUNCTION conduit.lineage_check(dag_name TEXT)
 RETURNS TABLE (finding TEXT, task_name TEXT, dependency TEXT, table_name TEXT, detail TEXT)
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
@@ -491,7 +491,7 @@ BEGIN
     SELECT v.spec INTO v_spec FROM dag_engine.dag_versions v
     WHERE v.dag_name = lineage_check.dag_name AND v.is_active;
     IF v_spec IS NULL THEN
-        RAISE EXCEPTION 'DAG "%" não encontrado', lineage_check.dag_name USING HINT = 'Consulte pgflow.dags.';
+        RAISE EXCEPTION 'DAG "%" não encontrado', lineage_check.dag_name USING HINT = 'Consulte conduit.dags.';
     END IF;
     RETURN QUERY SELECT * FROM dag_engine.fn_lineage_findings(v_spec);
 END;
@@ -499,16 +499,16 @@ $$;
 
 -- Os mesmos achados para um spec ainda não deployado (antes do deploy, num CI ou ao
 -- escrever o DAG). Um literal sem tipo continua indo para a versão por nome; passe o spec
--- como jsonb. Só a linhagem: a estrutura do spec é conferida por pgflow.validate_spec.
-CREATE OR REPLACE FUNCTION pgflow.lineage_check(spec JSONB)
+-- como jsonb. Só a linhagem: a estrutura do spec é conferida por conduit.validate_spec.
+CREATE OR REPLACE FUNCTION conduit.lineage_check(spec JSONB)
 RETURNS TABLE (finding TEXT, task_name TEXT, dependency TEXT, table_name TEXT, detail TEXT)
 LANGUAGE plpgsql STABLE AS $$
 BEGIN
     -- manifest ({"tasks": [...]}) ou o formato legado (o array de tasks)
     IF spec IS NULL OR jsonb_typeof(COALESCE(dag_engine.fn_normalize_spec(spec)->'tasks',
                                              dag_engine.fn_normalize_spec(spec))) IS DISTINCT FROM 'array' THEN
-        RAISE EXCEPTION 'pgflow.lineage_check: spec sem "tasks"'
-            USING HINT = 'Passe o manifest do DAG ({"name": ..., "tasks": [...]}); confira a estrutura com pgflow.validate_spec.';
+        RAISE EXCEPTION 'conduit.lineage_check: spec sem "tasks"'
+            USING HINT = 'Passe o manifest do DAG ({"name": ..., "tasks": [...]}); confira a estrutura com conduit.validate_spec.';
     END IF;
     RETURN QUERY SELECT * FROM dag_engine.fn_lineage_findings(spec);
 END;
@@ -519,13 +519,13 @@ $$;
 -- Num orquestrador, inclui os DAGs que ele dispara (recursivamente); cada linha
 -- traz o dag_name, e nenhuma linha mistura DAGs.
 -- ------------------------------------------------------------------------------
--- fn_dag_family: o DAG e os que ele alcança por pgflow.trigger_dag (versões ativas)
+-- fn_dag_family: o DAG e os que ele alcança por conduit.trigger_dag (versões ativas)
 CREATE OR REPLACE FUNCTION dag_engine.fn_dag_family(p_dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, depth INT)
 LANGUAGE plpgsql STABLE AS $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions v WHERE v.dag_name = p_dag_name AND v.is_active) THEN
-        RAISE EXCEPTION 'DAG "%" não encontrado', p_dag_name USING HINT = 'Consulte pgflow.dags.';
+        RAISE EXCEPTION 'DAG "%" não encontrado', p_dag_name USING HINT = 'Consulte conduit.dags.';
     END IF;
     RETURN QUERY
     WITH RECURSIVE fam(dag, depth, path) AS (
@@ -533,7 +533,7 @@ BEGIN
         UNION ALL
         SELECT (t.call_args->0->>'literal')::TEXT, f.depth + 1, f.path || (t.call_args->0->>'literal')::TEXT
         FROM fam f JOIN dag_engine.tasks t ON t.dag_name = f.dag
-        WHERE t.call_fn = 'pgflow.trigger_dag'
+        WHERE t.call_fn = 'conduit.trigger_dag'
           AND NOT (t.call_args->0->>'literal') = ANY (f.path)
     )
     SELECT fam.dag, min(fam.depth)::INT FROM fam GROUP BY fam.dag;
@@ -551,7 +551,7 @@ LANGUAGE sql STABLE AS $$
     JOIN dag_engine.tasks t ON t.dag_name = f.dag_name;
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.health(dag_name TEXT)
+CREATE OR REPLACE FUNCTION conduit.health(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, task_name TEXT, total_runs BIGINT, success_rate NUMERIC, retry_rate NUMERIC,
                p50_ms NUMERIC, p95_ms NUMERIC, health_score NUMERIC, health_label TEXT)
 LANGUAGE sql STABLE AS $$
@@ -562,7 +562,7 @@ LANGUAGE sql STABLE AS $$
     ORDER BY ft.dag_name, h.health_score, h.task_name;
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.run_profile(dag_name TEXT, run_date DATE DEFAULT NULL)
+CREATE OR REPLACE FUNCTION conduit.run_profile(dag_name TEXT, run_date DATE DEFAULT NULL)
 RETURNS TABLE (dag_name TEXT, task_name TEXT, status TEXT, attempt INT, start_offset_ms NUMERIC,
                queue_wait_ms NUMERIC, duration_ms NUMERIC, rows_processed BIGINT, sla_status TEXT, anomaly TEXT)
 LANGUAGE sql STABLE AS $$
@@ -597,7 +597,7 @@ LANGUAGE sql STABLE AS $$
     ORDER BY ti.start_ts NULLS LAST, r.dag_name, ti.task_name;
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.version_performance(dag_name TEXT)
+CREATE OR REPLACE FUNCTION conduit.version_performance(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, version TEXT, is_active BOOLEAN, deployed_at TIMESTAMP, runs BIGINT,
                success_rate NUMERIC, avg_wall_ms NUMERIC, median_wall_ms NUMERIC)
 LANGUAGE sql STABLE AS $$
@@ -607,14 +607,14 @@ LANGUAGE sql STABLE AS $$
            round(avg(r.duration_ms)::NUMERIC, 1),
            round((percentile_cont(0.5) WITHIN GROUP (ORDER BY r.duration_ms))::NUMERIC, 1)
     FROM dag_engine.fn_dag_family(version_performance.dag_name) f
-    JOIN pgflow.versions v ON v.dag_name = f.dag_name AND f.depth = 0
-    LEFT JOIN pgflow.runs r ON r.dag_name = v.dag_name AND r.version = v.version
+    JOIN conduit.versions v ON v.dag_name = f.dag_name AND f.depth = 0
+    LEFT JOIN conduit.runs r ON r.dag_name = v.dag_name AND r.version = v.version
     GROUP BY v.dag_name, v.version_id, v.version, v.is_active, v.deployed_at
     ORDER BY v.version_id;
 $$;
 
 -- Diff entre as duas últimas versões do DAG (vazio se só há uma)
-CREATE OR REPLACE FUNCTION pgflow.diff_versions(dag_name TEXT)
+CREATE OR REPLACE FUNCTION conduit.diff_versions(dag_name TEXT)
 RETURNS TABLE (change_type TEXT, task_name TEXT, detail TEXT)
 LANGUAGE sql STABLE AS $$
     WITH last2 AS (
@@ -627,7 +627,7 @@ LANGUAGE sql STABLE AS $$
     WHERE EXISTS (SELECT 1 FROM last2 WHERE n = 2);
 $$;
 
-CREATE OR REPLACE FUNCTION pgflow.report(dag_name TEXT)
+CREATE OR REPLACE FUNCTION conduit.report(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, run_date DATE, run_type TEXT, run_status TEXT, total_tasks BIGINT,
                failed_tasks BIGINT, upstream_failed_tasks BIGINT, retried_tasks BIGINT, wall_clock_ms NUMERIC,
                sla_breaches BIGINT, failure_detail TEXT, sla_breach_detail TEXT, anomaly_detail TEXT)
@@ -647,112 +647,112 @@ $$;
 -- Tabelas temporárias de trabalho (DROP TABLE IF EXISTS) não devem gerar NOTICE para o usuário
 ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN) SET client_min_messages = warning;
 
-COMMENT ON SCHEMA pgflow IS
-    'API pública do pgflow (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
+COMMENT ON SCHEMA conduit IS
+    'API pública do pg_conduit (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
     'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check(). '
     'Diagnóstico por DAG: health(), run_profile(), version_performance(), diff_versions(dag), report(). '
     'Data contracts: contracts, contract_results, check_contract().';
 COMMENT ON SCHEMA dag_engine IS
-    'Interno do pgflow: metadados, execução e versionamento. Use o schema pgflow; '
+    'Interno do pg_conduit: metadados, execução e versionamento. Use o schema conduit; '
     'as rotinas proc_* daqui são mantidas por compatibilidade.';
 COMMENT ON SCHEMA dag_medallion IS
-    'Interno do pgflow: telemetria de execução em camadas Bronze/Silver/Gold (somente leitura).';
+    'Interno do pg_conduit: telemetria de execução em camadas Bronze/Silver/Gold (somente leitura).';
 COMMENT ON SCHEMA dag_semantic IS
-    'Interno do pgflow: relatórios operacionais e gerenciais sobre a telemetria (somente leitura).';
+    'Interno do pg_conduit: relatórios operacionais e gerenciais sobre a telemetria (somente leitura).';
 
-COMMENT ON FUNCTION pgflow.dag(TEXT, JSONB[], TEXT, TEXT, BOOLEAN, TEXT, JSONB[]) IS
-    'Monta o manifest de um DAG (o JSON de pgflow.deploy) a partir de pgflow.task, pgflow.trigger e pgflow.contract. '
+COMMENT ON FUNCTION conduit.dag(TEXT, JSONB[], TEXT, TEXT, BOOLEAN, TEXT, JSONB[]) IS
+    'Monta o manifest de um DAG (o JSON de conduit.deploy) a partir de conduit.task, conduit.trigger e conduit.contract. '
     'Emite só as chaves passadas; a validação acontece no deploy. O mesmo DAG em JSON é a mesma versão.';
-COMMENT ON FUNCTION pgflow.task(TEXT, TEXT, JSONB, TEXT[], INT, INT, BIGINT, TEXT, JSONB) IS
+COMMENT ON FUNCTION conduit.task(TEXT, TEXT, JSONB, TEXT[], INT, INT, BIGINT, TEXT, JSONB) IS
     'Uma task do manifest: task_name, call_fn e as chaves opcionais (depends_on = dependencies, retries = max_retries).';
-COMMENT ON FUNCTION pgflow.trigger(TEXT, TEXT, TEXT[], INT, INT, BIGINT, TEXT) IS
+COMMENT ON FUNCTION conduit.trigger(TEXT, TEXT, TEXT[], INT, INT, BIGINT, TEXT) IS
     'Uma task que dispara outro DAG para a mesma data (chave "trigger" do manifest).';
-COMMENT ON FUNCTION pgflow.contract(TEXT, TEXT, TEXT, TEXT, JSONB, TEXT[], JSONB, JSONB, JSONB, JSONB, BOOLEAN, TEXT, TEXT[]) IS
+COMMENT ON FUNCTION conduit.contract(TEXT, TEXT, TEXT, TEXT, JSONB, TEXT[], JSONB, JSONB, JSONB, JSONB, BOOLEAN, TEXT, TEXT[]) IS
     'Um data contract do manifest (table_name = table, unique_key = unique; as regras de colunas seguem em JSON).';
-COMMENT ON PROCEDURE pgflow.deploy(JSONB, TEXT) IS
+COMMENT ON PROCEDURE conduit.deploy(JSONB, TEXT) IS
     'Valida e publica um manifest {name, description?, schedule?, allow_disconnected?, lineage_check?, contracts?, tasks[]}. '
     'Cria uma nova versão (semver automático) só quando o spec muda; registra o job pg_cron se houver schedule.';
-COMMENT ON PROCEDURE pgflow.run(TEXT, DATE, BOOLEAN, BOOLEAN) IS
+COMMENT ON PROCEDURE conduit.run(TEXT, DATE, BOOLEAN, BOOLEAN) IS
     'Executa o DAG para run_date (padrão: ontem). Falha com ERROR se o DAG não existe, se a run '
     'já existe (use clear_run) ou se a run termina FAILED/DEADLOCK (raise_on_failure => false só reporta). '
     'Faz COMMIT interno: não chame dentro de BEGIN/COMMIT.';
-COMMENT ON PROCEDURE pgflow.catchup(TEXT, DATE, DATE, BOOLEAN, INT) IS
+COMMENT ON PROCEDURE conduit.catchup(TEXT, DATE, DATE, BOOLEAN, INT) IS
     'Backfill de date_from a date_to (inclusivos). Pula dias com SUCCESS, refaz os demais e, '
     'ao final, falha com ERROR listando os dias que não terminaram em SUCCESS. '
     'version_id fixa uma versão histórica durante o backfill. Não chame dentro de BEGIN/COMMIT.';
-COMMENT ON PROCEDURE pgflow.clear_run(TEXT, DATE, BOOLEAN) IS
+COMMENT ON PROCEDURE conduit.clear_run(TEXT, DATE, BOOLEAN) IS
     'Remove a run (e sua telemetria) de um dia para permitir reprocessá-lo, junto com as runs '
-    'que ela disparou via pgflow.trigger_dag. Não desfaz dados de negócio: tasks devem ser idempotentes.';
-COMMENT ON PROCEDURE pgflow.reset_dag(TEXT, BOOLEAN) IS
+    'que ela disparou via conduit.trigger_dag. Não desfaz dados de negócio: tasks devem ser idempotentes.';
+COMMENT ON PROCEDURE conduit.reset_dag(TEXT, BOOLEAN) IS
     'Remove todo o estado de um DAG (runs, versões, tasks, telemetria, alertas, job pg_cron). '
     'Outros DAGs e as tabelas de negócio não são afetados.';
-COMMENT ON PROCEDURE pgflow.trigger_dag(TEXT, DATE) IS
+COMMENT ON PROCEDURE conduit.trigger_dag(TEXT, DATE) IS
     'DAG de DAGs: executa outro DAG na mesma data. No manifest: "trigger": "<dag>" '
-    '(ou call_fn pgflow.trigger_dag com call_args [{"literal": "<dag>"}, "$1"]). '
+    '(ou call_fn conduit.trigger_dag com call_args [{"literal": "<dag>"}, "$1"]). '
     'Espera o fim e falha se ele falhar; run filha já em SUCCESS é reaproveitada. '
     'A run filha registra parent_run_id, e clear_run do orquestrador limpa também as runs filhas.';
-COMMENT ON FUNCTION pgflow.validate_spec(JSONB) IS
-    'Dry-run: valida um manifest sem gravar nada. Retorna sem erro se pgflow.deploy aceitaria o spec.';
-COMMENT ON FUNCTION pgflow.run_status(TEXT, DATE) IS
+COMMENT ON FUNCTION conduit.validate_spec(JSONB) IS
+    'Dry-run: valida um manifest sem gravar nada. Retorna sem erro se conduit.deploy aceitaria o spec.';
+COMMENT ON FUNCTION conduit.run_status(TEXT, DATE) IS
     'Tasks de uma run (padrão: a mais recente do DAG) com status, tentativa, tempos, worker, erro e linhas processadas.';
-COMMENT ON FUNCTION pgflow.report_rows(BIGINT) IS
+COMMENT ON FUNCTION conduit.report_rows(BIGINT) IS
     'Chamada de dentro de uma task: informa (e soma) as linhas processadas, gravadas em rows_processed.';
-COMMENT ON FUNCTION pgflow.run_id() IS
+COMMENT ON FUNCTION conduit.run_id() IS
     'Chamada de dentro de uma task: run_id da run corrente (NULL fora de uma run).';
-COMMENT ON FUNCTION pgflow.dag_name() IS
+COMMENT ON FUNCTION conduit.dag_name() IS
     'Chamada de dentro de uma task: nome do DAG da run corrente (NULL fora de uma run).';
-COMMENT ON FUNCTION pgflow.run_date() IS
+COMMENT ON FUNCTION conduit.run_date() IS
     'Chamada de dentro de uma task: data da run corrente (a mesma de $1, inclusive em backfill). '
     'Fora de uma run: ERROR.';
-COMMENT ON FUNCTION pgflow.prev_run_date(DATE) IS
-    'Data agendada anterior a d (padrão: pgflow.run_date()), pelo schedule da versão da run ou, '
+COMMENT ON FUNCTION conduit.prev_run_date(DATE) IS
+    'Data agendada anterior a d (padrão: conduit.run_date()), pelo schedule da versão da run ou, '
     'num DAG filho sem schedule, do orquestrador que o disparou. Sem schedule ou fora de uma run: d - 1.';
-COMMENT ON FUNCTION pgflow.in_chunk(anyelement) IS
+COMMENT ON FUNCTION conduit.in_chunk(anyelement) IS
     'Chamada de dentro de uma task com chunk_config method "hash": true se value pertence ao chunk '
     'corrente ((hashtext(value::text) & 2147483647) % buckets = index; NULL cai no chunk 0). Fora de um chunk hash: true.';
-COMMENT ON FUNCTION pgflow.chunk_window() IS
+COMMENT ON FUNCTION conduit.chunk_window() IS
     'Chamada de dentro de uma task com chunk_config method "range": janela semiaberta [início, fim) '
-    'do chunk corrente no dia da run. Fora de um chunk range: o dia inteiro de pgflow.run_date().';
-COMMENT ON FUNCTION pgflow.mermaid(TEXT, INT) IS
+    'do chunk corrente no dia da run. Fora de um chunk range: o dia inteiro de conduit.run_date().';
+COMMENT ON FUNCTION conduit.mermaid(TEXT, INT) IS
     'Diagrama Mermaid (flowchart) do DAG; version_id renderiza uma versão histórica.';
-COMMENT ON FUNCTION pgflow.diff_versions(INT, INT) IS
+COMMENT ON FUNCTION conduit.diff_versions(INT, INT) IS
     'Diferenças entre duas versões de um DAG: tasks adicionadas, removidas e alteradas.';
-COMMENT ON FUNCTION pgflow.health(TEXT) IS
+COMMENT ON FUNCTION conduit.health(TEXT) IS
     'Saúde por task ativa do DAG (e dos DAGs que ele dispara): execuções, taxa de sucesso e de retry, '
     'p50/p95 e health score com rótulo (dag_medallion.gold_pipeline_health).';
-COMMENT ON FUNCTION pgflow.run_profile(TEXT, DATE) IS
+COMMENT ON FUNCTION conduit.run_profile(TEXT, DATE) IS
     'Perfil de uma run (padrão: a última) e das runs filhas que ela disparou: por task, início relativo '
     'ao começo da run, espera na fila, duração, volume, status, SLA e anomalia.';
-COMMENT ON FUNCTION pgflow.version_performance(TEXT) IS
+COMMENT ON FUNCTION conduit.version_performance(TEXT) IS
     'Por versão do DAG: runs, taxa de sucesso e wall time médio e mediano.';
-COMMENT ON FUNCTION pgflow.diff_versions(TEXT) IS
+COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
     'Diferenças entre as duas últimas versões do DAG (vazio se há só uma).';
-COMMENT ON FUNCTION pgflow.report(TEXT) IS
+COMMENT ON FUNCTION conduit.report(TEXT) IS
     'Resumo de plantão da última run do DAG e dos DAGs que ele dispara: status, falhas, retries, '
     'breaches de SLA e anomalias (dag_semantic.rpt_oncall_handoff).';
-COMMENT ON FUNCTION pgflow.lineage_check(TEXT) IS
+COMMENT ON FUNCTION conduit.lineage_check(TEXT) IS
     'Confere as dependencies do DAG ativo com as tabelas que as rotinas leem e escrevem. '
     'MISSING_DEPENDENCY: a task lê uma tabela escrita por outra task do DAG sem depender dela; '
     'MISSING_DAG_ORDER: idem num orquestrador, entre os DAGs disparados; '
     'NO_SHARED_TABLE: dependência sem tabela em comum (informativo). '
     'O deploy faz a mesma checagem conforme "lineage_check" (warn, strict, off).';
-COMMENT ON FUNCTION pgflow.lineage_check(JSONB) IS
-    'Os mesmos achados de pgflow.lineage_check(dag_name) para um spec ainda não deployado, '
-    'por exemplo antes do deploy ou num CI. Só a linhagem: a estrutura é conferida por pgflow.validate_spec.';
-COMMENT ON VIEW pgflow.dags IS
+COMMENT ON FUNCTION conduit.lineage_check(JSONB) IS
+    'Os mesmos achados de conduit.lineage_check(dag_name) para um spec ainda não deployado, '
+    'por exemplo antes do deploy ou num CI. Só a linhagem: a estrutura é conferida por conduit.validate_spec.';
+COMMENT ON VIEW conduit.dags IS
     'Um registro por DAG deployado: versão ativa, schedule, número de tasks e última run.';
-COMMENT ON VIEW pgflow.runs IS
+COMMENT ON VIEW conduit.runs IS
     'Um registro por run: status, versão, duração, contagem de tasks por estado, primeiro erro e, '
-    'para runs disparadas por pgflow.trigger_dag, a run do orquestrador (parent_run_id).';
-COMMENT ON VIEW pgflow.versions IS
+    'para runs disparadas por conduit.trigger_dag, a run do orquestrador (parent_run_id).';
+COMMENT ON VIEW conduit.versions IS
     'Histórico de versões de todos os DAGs, com o spec publicado e a versão pai.';
 
 COMMENT ON TABLE dag_engine.tasks          IS 'Interno: tasks da versão ativa de cada DAG (chave: dag_name, task_name).';
-COMMENT ON TABLE dag_engine.dag_runs       IS 'Interno: uma linha por (DAG, data). Consulte pgflow.runs.';
-COMMENT ON TABLE dag_engine.task_instances IS 'Interno: execução de cada task em cada run. Consulte pgflow.run_status().';
-COMMENT ON TABLE dag_engine.dag_versions   IS 'Interno: versões publicadas. Consulte pgflow.versions.';
-COMMENT ON PROCEDURE dag_engine.proc_deploy_dag(JSONB, TEXT)                      IS 'Compatibilidade: prefira pgflow.deploy.';
-COMMENT ON PROCEDURE dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN, VARCHAR, BOOLEAN, INT) IS 'Compatibilidade: prefira pgflow.run.';
-COMMENT ON PROCEDURE dag_engine.proc_catchup(TEXT, DATE, DATE, BOOLEAN, INT)      IS 'Compatibilidade: prefira pgflow.catchup.';
-COMMENT ON PROCEDURE dag_engine.proc_clear_run(TEXT, DATE, BOOLEAN)               IS 'Compatibilidade: prefira pgflow.clear_run.';
-COMMENT ON PROCEDURE dag_engine.proc_reset_dag(TEXT, BOOLEAN)                     IS 'Compatibilidade: prefira pgflow.reset_dag.';
+COMMENT ON TABLE dag_engine.dag_runs       IS 'Interno: uma linha por (DAG, data). Consulte conduit.runs.';
+COMMENT ON TABLE dag_engine.task_instances IS 'Interno: execução de cada task em cada run. Consulte conduit.run_status().';
+COMMENT ON TABLE dag_engine.dag_versions   IS 'Interno: versões publicadas. Consulte conduit.versions.';
+COMMENT ON PROCEDURE dag_engine.proc_deploy_dag(JSONB, TEXT)                      IS 'Compatibilidade: prefira conduit.deploy.';
+COMMENT ON PROCEDURE dag_engine.proc_run_dag(TEXT, DATE, BOOLEAN, VARCHAR, BOOLEAN, INT) IS 'Compatibilidade: prefira conduit.run.';
+COMMENT ON PROCEDURE dag_engine.proc_catchup(TEXT, DATE, DATE, BOOLEAN, INT)      IS 'Compatibilidade: prefira conduit.catchup.';
+COMMENT ON PROCEDURE dag_engine.proc_clear_run(TEXT, DATE, BOOLEAN)               IS 'Compatibilidade: prefira conduit.clear_run.';
+COMMENT ON PROCEDURE dag_engine.proc_reset_dag(TEXT, BOOLEAN)                     IS 'Compatibilidade: prefira conduit.reset_dag.';

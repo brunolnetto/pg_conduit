@@ -4,14 +4,14 @@
 -- validar_pesos_bridge → alocar_valor_bridge
 -- ==============================================================================
 
-CALL pgflow.deploy(pgflow.dag('saude_alocacao_bridge',
+CALL conduit.deploy(conduit.dag('saude_alocacao_bridge',
     description => 'Alocação do valor das consultas por diagnóstico via bridge com pesos (Kimball)',
     tasks => ARRAY[
-        pgflow.task('validar_pesos_bridge', 'saude.proc_validar_pesos_bridge'),
-        pgflow.task('alocar_valor_bridge', 'saude.proc_alocar_valor_bridge',
+        conduit.task('validar_pesos_bridge', 'saude.proc_validar_pesos_bridge'),
+        conduit.task('alocar_valor_bridge', 'saude.proc_alocar_valor_bridge',
             depends_on => '{validar_pesos_bridge}')],
     contracts => ARRAY[
-        pgflow.contract('saude.alocacao_bridge',
+        conduit.contract('saude.alocacao_bridge',
             partition => 'data_consulta',
             columns => '{
                 "codigo_cid": {"not_null": true, "matches": "^[A-Z][0-9]{2}"},

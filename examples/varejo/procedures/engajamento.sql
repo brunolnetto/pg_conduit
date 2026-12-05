@@ -61,7 +61,7 @@ BEGIN
         SET nome = EXCLUDED.nome, segmento = EXCLUDED.segmento
         WHERE ROW(tgt.nome, tgt.segmento) IS DISTINCT FROM ROW(EXCLUDED.nome, EXCLUDED.segmento);
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;
 
@@ -78,17 +78,17 @@ BEGIN
     FROM varejo.origem_venda v
     WHERE v.data_venda = p_data;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;
 
--- UPSERT "Yesterday + Today". Ontem = data agendada anterior (pgflow.prev_run_date):
+-- UPSERT "Yesterday + Today". Ontem = data agendada anterior (conduit.prev_run_date):
 -- o dia anterior num schedule diário; fora de uma run, p_data_hoje - 1.
 CREATE OR REPLACE PROCEDURE engajamento.proc_acumular_atividade(p_data_hoje DATE)
 LANGUAGE plpgsql AS $$
 DECLARE
     v_n BIGINT;
-    v_data_ontem DATE := pgflow.prev_run_date(p_data_hoje);
+    v_data_ontem DATE := conduit.prev_run_date(p_data_hoje);
 BEGIN
     WITH yesterday AS (
         -- Estado comprimido do dia anterior (leitura de 1 linha por usuário)
@@ -121,7 +121,7 @@ BEGIN
     ON CONFLICT (usuario_id, data_snapshot) DO UPDATE
         SET datas_atividade = EXCLUDED.datas_atividade;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;
 
@@ -150,6 +150,6 @@ BEGIN
     WHERE a.data_snapshot = p_data
     GROUP BY 1, 2, 3;
     GET DIAGNOSTICS v_n = ROW_COUNT;
-    PERFORM pgflow.report_rows(v_n);
+    PERFORM conduit.report_rows(v_n);
 END;
 $$;

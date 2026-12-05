@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 09_catchup
+-- pg_conduit engine — 09_catchup
 -- ==============================================================================
 -- proc_catchup: backfill de um intervalo, com replay opcional de versão histórica.
 -- ==============================================================================
@@ -72,7 +72,7 @@ BEGIN
     END LOOP;
 
     -- Runs BACKFILL não refazem a telemetria global a cada dia: uma vez, aqui, cobre
-    -- também as runs filhas disparadas via pgflow.trigger_dag (que herdam BACKFILL).
+    -- também as runs filhas disparadas via conduit.trigger_dag (que herdam BACKFILL).
     CALL dag_medallion.proc_refresh_global_telemetry();
     COMMIT;
 

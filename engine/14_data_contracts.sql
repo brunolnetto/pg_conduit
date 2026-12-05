@@ -1,5 +1,5 @@
 -- ==============================================================================
--- pgflow engine — 14_data_contracts
+-- pg_conduit engine — 14_data_contracts
 -- ==============================================================================
 -- Data contracts: a chave "contracts" do manifest declara, por tabela escrita pelo
 -- DAG, colunas (tipo, not_null, unique, accepted_values, min/max, matches,
@@ -631,8 +631,8 @@ $$;
 CREATE OR REPLACE PROCEDURE dag_engine.proc_contract_gate(p_table TEXT, p_date DATE)
 LANGUAGE plpgsql AS $$
 DECLARE
-    v_run      INT  := pgflow.run_id();
-    v_task     TEXT := NULLIF(current_setting('pgflow.current_task', true), '');
+    v_run      INT  := conduit.run_id();
+    v_task     TEXT := NULLIF(current_setting('conduit.current_task', true), '');
     v_contract JSONB;
     v_results  JSONB;
     v_failed   TEXT;
@@ -640,7 +640,7 @@ DECLARE
 BEGIN
     IF v_run IS NULL THEN
         RAISE EXCEPTION 'proc_contract_gate roda dentro de uma run'
-            USING HINT = 'Para avaliar um contrato à mão: SELECT * FROM pgflow.check_contract(dag, tabela, data).';
+            USING HINT = 'Para avaliar um contrato à mão: SELECT * FROM conduit.check_contract(dag, tabela, data).';
     END IF;
     v_contract := dag_engine.fn_run_contract(v_run, p_table);
     IF v_contract IS NULL THEN
@@ -683,7 +683,7 @@ $$;
 -- API pública
 -- ------------------------------------------------------------------------------
 -- Contratos da versão ativa de cada DAG
-CREATE OR REPLACE VIEW pgflow.contracts AS
+CREATE OR REPLACE VIEW conduit.contracts AS
 SELECT v.dag_name,
        c->>'table'                                       AS table_name,
        c->>'name'                                        AS gate_task,
@@ -700,38 +700,38 @@ CROSS JOIN LATERAL jsonb_array_elements(COALESCE(dag_engine.fn_normalize_spec(v.
 WHERE v.is_active;
 
 -- Resultado de cada checagem de cada run
-CREATE OR REPLACE VIEW pgflow.contract_results AS
+CREATE OR REPLACE VIEW conduit.contract_results AS
 SELECT r.dag_name, r.run_date, c.run_id, c.task_name AS gate_task, c.attempt, c.table_name,
        c.check_name, c.column_name, c.severity, c.status, c.failing_rows, c.detail, c.checked_at
 FROM dag_engine.contract_results c
 JOIN dag_engine.dag_runs r ON r.run_id = c.run_id;
 
 -- Avalia agora o contrato da versão ativa, sem registrar (diagnóstico)
-CREATE OR REPLACE FUNCTION pgflow.check_contract(dag_name TEXT, table_name TEXT, run_date DATE DEFAULT NULL)
+CREATE OR REPLACE FUNCTION conduit.check_contract(dag_name TEXT, table_name TEXT, run_date DATE DEFAULT NULL)
 RETURNS TABLE (check_name TEXT, column_name TEXT, severity TEXT, status TEXT, failing_rows BIGINT, detail TEXT)
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
     v_contract JSONB;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions v WHERE v.dag_name = check_contract.dag_name AND v.is_active) THEN
-        RAISE EXCEPTION 'DAG "%" não encontrado', check_contract.dag_name USING HINT = 'Consulte pgflow.dags.';
+        RAISE EXCEPTION 'DAG "%" não encontrado', check_contract.dag_name USING HINT = 'Consulte conduit.dags.';
     END IF;
-    SELECT c.contract INTO v_contract FROM pgflow.contracts c
+    SELECT c.contract INTO v_contract FROM conduit.contracts c
     WHERE c.dag_name = check_contract.dag_name AND to_regclass(c.table_name) = to_regclass(check_contract.table_name);
     IF v_contract IS NULL THEN
         RAISE EXCEPTION 'O DAG "%" não tem contrato para %', check_contract.dag_name, check_contract.table_name
-            USING HINT = 'Consulte pgflow.contracts.';
+            USING HINT = 'Consulte conduit.contracts.';
     END IF;
     RETURN QUERY SELECT * FROM dag_engine.fn_eval_contract(v_contract, check_contract.run_date);
 END;
 $$;
 
-COMMENT ON VIEW pgflow.contracts IS
+COMMENT ON VIEW conduit.contracts IS
     'Data contracts da versão ativa de cada DAG: tabela, task-portão, tasks que escrevem a tabela '
     '(role producer) ou que a leem (role consumer), coluna de partição, severidade e o contrato normalizado.';
-COMMENT ON VIEW pgflow.contract_results IS
+COMMENT ON VIEW conduit.contract_results IS
     'Resultado de cada checagem de contrato em cada run (PASS, WARN, FAIL), com as linhas violadoras. '
     'Inclui as violações que falharam a task-portão.';
-COMMENT ON FUNCTION pgflow.check_contract(TEXT, TEXT, DATE) IS
+COMMENT ON FUNCTION conduit.check_contract(TEXT, TEXT, DATE) IS
     'Avalia agora o contrato de uma tabela (versão ativa do DAG) para uma data (NULL: a tabela inteira), '
     'sem registrar nada.';
