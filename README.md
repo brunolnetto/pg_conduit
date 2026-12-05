@@ -393,6 +393,7 @@ CALL pgflow.deploy('{
        "status":      {"accepted_values": ["paid", "refunded"]}},
      "unique": ["sale_date", "sale_id"],
      "rows": {"min": 1},
+     "volume": {"min_pct": 50, "max_pct": 200},
      "expressions": [{"name": "positive_qty", "sql": "quantity > 0", "severity": "warn"}]}
   ]
 }');
@@ -406,6 +407,8 @@ CALL pgflow.deploy('{
 | `columns.<c>.references` (`table`, `column`) | values without a match in the other table |
 | `unique` (list of columns) | the composite key repeats |
 | `rows` (`min`, `max`) | the row count is outside the range |
+| `volume` (`min_pct`, `max_pct`, `window_days` = 7, `min_history` = 3) | the run date's partition has fewer/more rows than `min_pct`/`max_pct` % of the average of the previous days with rows in the window. With fewer than `min_history` such days it passes, calibrating. Needs `partition` |
+| `freshness` (`max_age_days`) | the newest partition up to the run date is more than `max_age_days` older than it (no date, as in `check_contract` without one: today). Meant for sources read with `role` `consumer`. Needs `partition` |
 | `expressions` (`name`, `sql`, `severity`?) | rows where the expression is not true |
 | `strict_columns` | the table has columns the contract does not declare |
 | `partition` | *(scope)* a `DATE`/`TIMESTAMP` column: content checks look only at the run date's rows. Without it, the whole table |
@@ -426,7 +429,8 @@ How it runs:
   read the table depend on it. Tasks that do not read it run regardless.
 
   ```json
-  {"table": "raw.orders", "role": "consumer", "partition": "order_date", "rows": {"min": 1}}
+  {"table": "raw.orders", "role": "consumer", "partition": "order_date",
+   "rows": {"min": 1}, "freshness": {"max_age_days": 1}}
   ```
 - Across DAGs: when an orchestrator triggers a DAG that reads a table with a producer
   contract in another DAG, the reader must run after the writer. Otherwise the deploy is
