@@ -12,17 +12,14 @@
 -- (view_reconstrucao_scd2); reconciliar_scd2 exige que concordem na data da run.
 -- As tasks independentes não têm dependência entre si (allow_disconnected): só a
 -- reconciliação espera o snapshot e a SCD2.
-CALL pgflow.deploy('{
-    "name": "varejo_dimensoes",
-    "description": "Dimensões de clientes (SCD1/SCD2) e produtos (SCD3) do varejo",
-    "allow_disconnected": true,
-    "tasks": [
-    {"task_name": "snapshot_clientes", "call_fn": "varejo.proc_snapshot_clientes",
-     "call_args": ["$1"]},
-    {"task_name": "upsert_clientes_scd1", "call_fn": "varejo.proc_upsert_clientes_scd1"},
-    {"task_name": "upsert_clientes_scd2", "call_fn": "varejo.proc_upsert_clientes_scd2"},
-    {"task_name": "reconciliar_scd2", "call_fn": "varejo.proc_reconciliar_scd2",
-     "dependencies": ["snapshot_clientes", "upsert_clientes_scd2"]},
-    {"task_name": "upsert_produtos_scd3", "call_fn": "varejo.proc_upsert_produtos_scd3"}
-    ]
-}', 'Spec inicial — dimensões do varejo');
+CALL pgflow.deploy(pgflow.dag('varejo_dimensoes',
+    description => 'Dimensões de clientes (SCD1/SCD2) e produtos (SCD3) do varejo',
+    allow_disconnected => true,
+    tasks => ARRAY[
+        pgflow.task('snapshot_clientes', 'varejo.proc_snapshot_clientes', call_args => '["$1"]'),
+        pgflow.task('upsert_clientes_scd1', 'varejo.proc_upsert_clientes_scd1'),
+        pgflow.task('upsert_clientes_scd2', 'varejo.proc_upsert_clientes_scd2'),
+        pgflow.task('reconciliar_scd2', 'varejo.proc_reconciliar_scd2',
+            depends_on => '{snapshot_clientes,upsert_clientes_scd2}'),
+        pgflow.task('upsert_produtos_scd3', 'varejo.proc_upsert_produtos_scd3')]),
+    'Spec inicial — dimensões do varejo');

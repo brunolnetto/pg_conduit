@@ -77,6 +77,10 @@ Uma task do orquestrador dispara outro DAG na mesma data:
 {"task_name": "disparar_vendas", "trigger": "varejo_vendas", "dependencies": ["disparar_dimensoes"]}
 ```
 
+Nos `dags/` deste diretório os manifests são escritos com as funções SQL
+(`pgflow.dag`, `pgflow.task`, `pgflow.trigger`, `pgflow.contract`); a mesma task fica
+`pgflow.trigger('disparar_vendas', 'varejo_vendas', depends_on => '{disparar_dimensoes}')`.
+
 `"trigger"` é um atalho para `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal":
 "varejo_vendas"}, "$1"]`; a forma longa continua aceita e trocar uma pela outra não cria versão.
 

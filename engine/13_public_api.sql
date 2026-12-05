@@ -250,6 +250,117 @@ $$;
 -- ------------------------------------------------------------------------------
 -- Consulta
 -- ------------------------------------------------------------------------------
+-- ------------------------------------------------------------------------------
+-- Manifest em SQL (#39): funções puras que montam o JSON do manifest. O JSON continua
+-- sendo o artefato versionado (hash, diff e bump são calculados sobre o spec
+-- normalizado), então um DAG escrito com estas funções e o mesmo DAG em JSON são a
+-- mesma versão. Cada função emite só as chaves dos parâmetros passados (não NULL); a
+-- validação continua toda no deploy. Nomes dos parâmetros = chaves do manifest, exceto:
+--   depends_on → dependencies, retries → max_retries (task/trigger), dag → trigger,
+--   table_name → table, unique_key → unique (contract: table e unique são reservadas)
+-- ------------------------------------------------------------------------------
+-- fn_manifest_object: objeto só com os pares de valor não NULL. Não usa jsonb_strip_nulls,
+-- que removeria também os null legítimos de dentro dos valores (ex.: em call_args).
+CREATE OR REPLACE FUNCTION dag_engine.fn_manifest_object(p_pairs JSONB[])
+RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
+    -- jsonb_build_array('k', NULL) guarda um null JSON: o parâmetro não passado
+    SELECT COALESCE(jsonb_object_agg(p->>0, p->1) FILTER (WHERE jsonb_typeof(p->1) <> 'null'), '{}'::JSONB)
+    FROM unnest(p_pairs) p;
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.task(
+    task_name           TEXT,
+    call_fn             TEXT,
+    call_args           JSONB   DEFAULT NULL,
+    depends_on          TEXT[]  DEFAULT NULL,
+    retries             INT     DEFAULT NULL,
+    retry_delay_seconds INT     DEFAULT NULL,
+    sla_ms_override     BIGINT  DEFAULT NULL,
+    layer               TEXT    DEFAULT NULL,
+    chunk_config        JSONB   DEFAULT NULL
+) RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
+    SELECT dag_engine.fn_manifest_object(ARRAY[
+        jsonb_build_array('task_name', task.task_name),
+        jsonb_build_array('call_fn', task.call_fn),
+        jsonb_build_array('call_args', task.call_args),
+        jsonb_build_array('dependencies', to_jsonb(task.depends_on)),
+        jsonb_build_array('max_retries', task.retries),
+        jsonb_build_array('retry_delay_seconds', task.retry_delay_seconds),
+        jsonb_build_array('sla_ms_override', task.sla_ms_override),
+        jsonb_build_array('layer', task.layer),
+        jsonb_build_array('chunk_config', task.chunk_config)]);
+$$;
+
+-- Task que dispara outro DAG para a mesma data (atalho "trigger" do manifest)
+CREATE OR REPLACE FUNCTION pgflow.trigger(
+    task_name           TEXT,
+    dag                 TEXT,
+    depends_on          TEXT[]  DEFAULT NULL,
+    retries             INT     DEFAULT NULL,
+    retry_delay_seconds INT     DEFAULT NULL,
+    sla_ms_override     BIGINT  DEFAULT NULL,
+    layer               TEXT    DEFAULT NULL
+) RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
+    SELECT dag_engine.fn_manifest_object(ARRAY[
+        jsonb_build_array('task_name', trigger.task_name),
+        jsonb_build_array('trigger', trigger.dag),
+        jsonb_build_array('dependencies', to_jsonb(trigger.depends_on)),
+        jsonb_build_array('max_retries', trigger.retries),
+        jsonb_build_array('retry_delay_seconds', trigger.retry_delay_seconds),
+        jsonb_build_array('sla_ms_override', trigger.sla_ms_override),
+        jsonb_build_array('layer', trigger.layer)]);
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.contract(
+    table_name     TEXT,
+    name           TEXT    DEFAULT NULL,
+    role           TEXT    DEFAULT NULL,
+    partition      TEXT    DEFAULT NULL,
+    columns        JSONB   DEFAULT NULL,
+    unique_key     TEXT[]  DEFAULT NULL,
+    rows           JSONB   DEFAULT NULL,
+    volume         JSONB   DEFAULT NULL,
+    freshness      JSONB   DEFAULT NULL,
+    expressions    JSONB   DEFAULT NULL,
+    strict_columns BOOLEAN DEFAULT NULL,
+    severity       TEXT    DEFAULT NULL,
+    tasks          TEXT[]  DEFAULT NULL
+) RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
+    SELECT dag_engine.fn_manifest_object(ARRAY[
+        jsonb_build_array('table', contract.table_name),
+        jsonb_build_array('name', contract.name),
+        jsonb_build_array('role', contract.role),
+        jsonb_build_array('partition', contract.partition),
+        jsonb_build_array('columns', contract.columns),
+        jsonb_build_array('unique', to_jsonb(contract.unique_key)),
+        jsonb_build_array('rows', contract.rows),
+        jsonb_build_array('volume', contract.volume),
+        jsonb_build_array('freshness', contract.freshness),
+        jsonb_build_array('expressions', contract.expressions),
+        jsonb_build_array('strict_columns', contract.strict_columns),
+        jsonb_build_array('severity', contract.severity),
+        jsonb_build_array('tasks', to_jsonb(contract.tasks))]);
+$$;
+
+CREATE OR REPLACE FUNCTION pgflow.dag(
+    name               TEXT,
+    tasks              JSONB[],
+    description        TEXT    DEFAULT NULL,
+    schedule           TEXT    DEFAULT NULL,
+    allow_disconnected BOOLEAN DEFAULT NULL,
+    lineage_check      TEXT    DEFAULT NULL,
+    contracts          JSONB[] DEFAULT NULL
+) RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
+    SELECT dag_engine.fn_manifest_object(ARRAY[
+        jsonb_build_array('name', dag.name),
+        jsonb_build_array('description', dag.description),
+        jsonb_build_array('schedule', dag.schedule),
+        jsonb_build_array('tasks', to_jsonb(dag.tasks)),
+        jsonb_build_array('allow_disconnected', dag.allow_disconnected),
+        jsonb_build_array('lineage_check', dag.lineage_check),
+        jsonb_build_array('contracts', to_jsonb(dag.contracts))]);
+$$;
+
 CREATE OR REPLACE FUNCTION pgflow.validate_spec(spec JSONB)
 RETURNS VOID LANGUAGE plpgsql AS $$
 BEGIN
@@ -532,6 +643,15 @@ COMMENT ON SCHEMA dag_medallion IS
 COMMENT ON SCHEMA dag_semantic IS
     'Interno do pgflow: relatórios operacionais e gerenciais sobre a telemetria (somente leitura).';
 
+COMMENT ON FUNCTION pgflow.dag(TEXT, JSONB[], TEXT, TEXT, BOOLEAN, TEXT, JSONB[]) IS
+    'Monta o manifest de um DAG (o JSON de pgflow.deploy) a partir de pgflow.task, pgflow.trigger e pgflow.contract. '
+    'Emite só as chaves passadas; a validação acontece no deploy. O mesmo DAG em JSON é a mesma versão.';
+COMMENT ON FUNCTION pgflow.task(TEXT, TEXT, JSONB, TEXT[], INT, INT, BIGINT, TEXT, JSONB) IS
+    'Uma task do manifest: task_name, call_fn e as chaves opcionais (depends_on = dependencies, retries = max_retries).';
+COMMENT ON FUNCTION pgflow.trigger(TEXT, TEXT, TEXT[], INT, INT, BIGINT, TEXT) IS
+    'Uma task que dispara outro DAG para a mesma data (chave "trigger" do manifest).';
+COMMENT ON FUNCTION pgflow.contract(TEXT, TEXT, TEXT, TEXT, JSONB, TEXT[], JSONB, JSONB, JSONB, JSONB, BOOLEAN, TEXT, TEXT[]) IS
+    'Um data contract do manifest (table_name = table, unique_key = unique; as regras de colunas seguem em JSON).';
 COMMENT ON PROCEDURE pgflow.deploy(JSONB, TEXT) IS
     'Valida e publica um manifest {name, description?, schedule?, allow_disconnected?, lineage_check?, contracts?, tasks[]}. '
     'Cria uma nova versão (semver automático) só quando o spec muda; registra o job pg_cron se houver schedule.';
