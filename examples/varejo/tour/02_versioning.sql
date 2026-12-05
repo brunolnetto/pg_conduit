@@ -46,7 +46,8 @@ CALL pgflow.deploy('{
        "produto_id":  {"not_null": true},
        "quantidade":  {"min": 1},
        "valor_total": {"type": "numeric", "min": 0}},
-     "rows": {"min": 1}},
+     "rows": {"min": 1},
+     "volume": {"min_pct": 50, "max_pct": 200}},
     {"table": "varejo.dim_cliente_type2", "role": "consumer",
      "columns": {
        "cliente_sk": {"not_null": true, "unique": true},

@@ -11,6 +11,9 @@
 --     depende dos escritores e bloqueia os consumidores deles.
 --   - "role": "consumer": contrato de uma tabela que o DAG só lê (fonte, ou tabela de
 --     outro DAG). A portão roda no início da run e bloqueia as tasks que leem a tabela.
+-- Checagens relativas ao histórico da própria tabela (#36), ambas exigem "partition":
+--   - "volume": linhas da partição da data × média das partições dos dias anteriores;
+--   - "freshness": idade da última partição em relação à data da run.
 -- ==============================================================================
 
 -- Resultado de cada checagem de cada tentativa de uma task-portão
@@ -66,7 +69,7 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_validate_contracts(p_spec JSONB)
 RETURNS VOID LANGUAGE plpgsql AS $$   -- volátil: EXPLAIN não roda em função STABLE
 DECLARE
     c_keys     CONSTANT TEXT[] := ARRAY['table', 'name', 'role', 'partition', 'columns', 'unique', 'rows',
-                                        'expressions', 'strict_columns', 'severity', 'tasks'];
+                                        'volume', 'freshness', 'expressions', 'strict_columns', 'severity', 'tasks'];
     c_col_keys CONSTANT TEXT[] := ARRAY['type', 'not_null', 'unique', 'accepted_values', 'min', 'max',
                                         'matches', 'references'];
     v_contracts JSONB := p_spec->'contracts';
@@ -277,6 +280,39 @@ BEGIN
             END IF;
         END IF;
 
+        -- volume e freshness: relativos às partições da própria tabela
+        IF (v_c ? 'volume' OR v_c ? 'freshness') AND NOT v_c ? 'partition' THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: "%" exige "partition" (a coluna de data das partições).',
+                v_label, CASE WHEN v_c ? 'volume' THEN 'volume' ELSE 'freshness' END;
+        END IF;
+        IF v_c ? 'volume' THEN
+            IF jsonb_typeof(v_c->'volume') <> 'object'
+               OR EXISTS (SELECT 1 FROM jsonb_object_keys(v_c->'volume') k
+                          WHERE k NOT IN ('min_pct', 'max_pct', 'window_days', 'min_history'))
+               OR NOT (v_c->'volume' ? 'min_pct' OR v_c->'volume' ? 'max_pct')
+               OR EXISTS (SELECT 1 FROM jsonb_each(v_c->'volume') e
+                          WHERE jsonb_typeof(e.value) <> 'number' OR (e.value)::NUMERIC < 0)
+               OR EXISTS (SELECT 1 FROM jsonb_each(v_c->'volume') e
+                          WHERE e.key IN ('window_days', 'min_history')
+                            AND ((e.value)::NUMERIC <> trunc((e.value)::NUMERIC) OR (e.value)::NUMERIC < 1))
+               OR (v_c->'volume'->>'min_pct')::NUMERIC > (v_c->'volume'->>'max_pct')::NUMERIC
+               OR COALESCE((v_c->'volume'->>'min_history')::INT, 3) > COALESCE((v_c->'volume'->>'window_days')::INT, 7)
+               OR COALESCE((v_c->'volume'->>'window_days')::INT, 7) > 366 THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: "volume" deve ser {"min_pct"?, "max_pct"?, "window_days"?, "min_history"?}: '
+                                'percentuais >= 0 (min <= max, ao menos um), window_days de 1 a 366 (padrão 7) e '
+                                'min_history de 1 a window_days (padrão 3).', v_label;
+            END IF;
+        END IF;
+        IF v_c ? 'freshness' THEN
+            IF jsonb_typeof(v_c->'freshness') <> 'object'
+               OR EXISTS (SELECT 1 FROM jsonb_object_keys(v_c->'freshness') k WHERE k <> 'max_age_days')
+               OR jsonb_typeof(v_c->'freshness'->'max_age_days') IS DISTINCT FROM 'number'
+               OR (v_c->'freshness'->>'max_age_days')::NUMERIC < 0
+               OR (v_c->'freshness'->>'max_age_days')::NUMERIC <> trunc((v_c->'freshness'->>'max_age_days')::NUMERIC) THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: "freshness" deve ser {"max_age_days": n}, inteiro >= 0.', v_label;
+            END IF;
+        END IF;
+
         -- expressions: compiladas com EXPLAIN, sem executar
         IF v_c ? 'expressions' AND jsonb_typeof(v_c->'expressions') <> 'array' THEN
             RAISE EXCEPTION 'DAG Spec Error: contrato de %: "expressions" deve ser uma lista de {"name", "sql"}.', v_label;
@@ -343,6 +379,11 @@ DECLARE
     v_e      JSONB;
     v_cols   TEXT;
     v_msg    TEXT;
+    v_ref    DATE;
+    v_hist   INT;
+    v_avg    NUMERIC;
+    v_pct    NUMERIC;
+    v_last   DATE;
 BEGIN
     IF p_contract ? 'partition' AND p_date IS NOT NULL THEN
         v_scope := format('%1$I >= %2$L::DATE AND %1$I < %2$L::DATE + 1', p_contract->>'partition', p_date);
@@ -420,6 +461,48 @@ BEGIN
             dag_engine.fn_contract_status(v_sev, (v_n < COALESCE((p_contract->'rows'->>'min')::BIGINT, 0)
                                                OR v_n > COALESCE((p_contract->'rows'->>'max')::BIGINT, v_n))::INT),
             v_n, format('%s linha(s); esperado %s', v_n, p_contract->'rows');
+    END IF;
+
+    -- volume: linhas da partição da data (sem data: a última partição) × média dos dias
+    -- anteriores com linhas, na janela. Com menos de min_history dias, calibrando (PASS).
+    IF p_contract ? 'volume' THEN
+        IF p_date IS NULL THEN
+            EXECUTE format('SELECT max(%I)::DATE FROM %s', p_contract->>'partition', v_rel) INTO v_ref;
+        ELSE
+            v_ref := p_date;
+        END IF;
+        EXECUTE format('SELECT count(*) FROM %1$s WHERE %2$I >= %3$L::DATE AND %2$I < %3$L::DATE + 1',
+                       v_rel, p_contract->>'partition', v_ref) INTO v_n;
+        EXECUTE format('SELECT count(*), avg(n) FROM (SELECT %2$I::DATE AS dia, count(*) AS n FROM %1$s
+                        WHERE %2$I >= %3$L::DATE - %4$s AND %2$I < %3$L::DATE GROUP BY 1) h',
+                       v_rel, p_contract->>'partition', v_ref,
+                       COALESCE((p_contract->'volume'->>'window_days')::INT, 7)) INTO v_hist, v_avg;
+        IF v_hist < COALESCE((p_contract->'volume'->>'min_history')::INT, 3) THEN
+            RETURN QUERY SELECT 'volume'::TEXT, NULL::TEXT, v_sev, 'PASS'::TEXT, v_n,
+                format('%s linha(s); calibrando: %s dia(s) de histórico na janela', v_n, v_hist);
+        ELSE
+            v_pct := round(100.0 * v_n / v_avg, 1);
+            RETURN QUERY SELECT 'volume'::TEXT, NULL::TEXT, v_sev,
+                dag_engine.fn_contract_status(v_sev, (v_pct < COALESCE((p_contract->'volume'->>'min_pct')::NUMERIC, v_pct)
+                                                   OR v_pct > COALESCE((p_contract->'volume'->>'max_pct')::NUMERIC, v_pct))::INT),
+                v_n, format('%s linha(s), %s%% da média de %s dia(s) (%s); esperado %s', v_n, v_pct, v_hist,
+                            round(v_avg, 1), p_contract->'volume');
+        END IF;
+    END IF;
+
+    -- freshness: a última partição tem no máximo max_age_days em relação à data da run
+    -- (sem data: hoje). A tabela inteira, não só a partição da data.
+    IF p_contract ? 'freshness' THEN
+        v_ref := COALESCE(p_date, current_date);
+        EXECUTE format('SELECT max(%I)::DATE FROM %s WHERE %I < %L::DATE + 1',
+                       p_contract->>'partition', v_rel, p_contract->>'partition', v_ref) INTO v_last;
+        RETURN QUERY SELECT 'freshness'::TEXT, NULL::TEXT, v_sev,
+            dag_engine.fn_contract_status(v_sev, (v_last IS NULL
+                OR v_ref - v_last > (p_contract->'freshness'->>'max_age_days')::INT)::INT),
+            NULL::BIGINT,
+            CASE WHEN v_last IS NULL THEN format('nenhuma partição até %s', v_ref)
+                 ELSE format('última partição %s: %s dia(s) antes de %s; máximo %s',
+                             v_last, v_ref - v_last, v_ref, p_contract->'freshness'->>'max_age_days') END;
     END IF;
 
     FOR v_e IN SELECT * FROM jsonb_array_elements(COALESCE(p_contract->'expressions', '[]')) LOOP
