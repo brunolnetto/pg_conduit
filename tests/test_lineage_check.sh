@@ -7,7 +7,7 @@
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DAGS=(ln_orch ln_a ln_view ln_slices ln_chunk ln_fk ln_ctrl ln_w ln_r ln_ver)
+DAGS=(ln_orch ln_a ln_view ln_slices ln_chunk ln_fk ln_ctrl ln_w ln_r ln_ver ln_novo)
 reset_dags "${DAGS[@]}"
 
 sql_script >/dev/null <<'SQL'
@@ -125,6 +125,25 @@ deploy "$(spec ln_ver "[$(t ln_ver_a load_raw)]" '"lineage_check": "off"')"
 expect_value "mudar lineage_check é PATCH" "v1.0.0,v1.0.1" \
     "SELECT string_agg(version, ',' ORDER BY version_id) FROM pgflow.versions WHERE dag_name = 'ln_ver'"
 expect_error "lineage_check de DAG inexistente" 'DAG "ln_nada" não encontrado' "SELECT * FROM pgflow.lineage_check('ln_nada')"
+
+section "pgflow.lineage_check(spec): achados antes do deploy (#40)"
+findings_spec() { echo "SELECT COALESCE(string_agg(finding || ':' || task_name || '>' || dependency || ':' || COALESCE(table_name, '-'), ',' ORDER BY 1), '')
+                        FROM pgflow.lineage_check('${1//\'/\'\'}'::jsonb)"; }
+NOVO="[$(t ln_n_raw load_raw),$(t ln_n_stg build_stg)]"
+expect_value "spec de um DAG nunca deployado: dependência faltando" "MISSING_DEPENDENCY:ln_n_stg>ln_n_raw:t_lin.raw" \
+    "$(findings_spec "$(spec ln_novo "$NOVO" '"allow_disconnected": true')")"
+expect_value "… sem criar versão" "0" "SELECT count(*) FROM pgflow.versions WHERE dag_name = 'ln_novo'"
+expect_value "formato legado (array de tasks)" "MISSING_DEPENDENCY:ln_n_stg>ln_n_raw:t_lin.raw" "$(findings_spec "$NOVO")"
+expect_value "orquestrador com o atalho trigger, fora de ordem" "MISSING_DAG_ORDER:ln_o_r>ln_o_w:t_lin.stg" \
+    "$(findings_spec "$(spec ln_orch "$ORCH_TASKS" '"allow_disconnected": true')")"
+deploy "$(spec ln_novo "$NOVO" '"allow_disconnected": true')"
+expect_value "deployado (com aviso): o spec ativo dá o mesmo achado que a consulta por nome" "true|1" \
+    "SELECT ((SELECT array_agg(f ORDER BY f) FROM pgflow.lineage_check('ln_novo') f)
+            IS NOT DISTINCT FROM
+            (SELECT array_agg(f ORDER BY f) FROM pgflow.lineage_check((SELECT spec FROM pgflow.versions
+                                                                       WHERE dag_name = 'ln_novo' AND is_active)) f))
+           || '|' || (SELECT count(*) FROM pgflow.lineage_check('ln_novo'))"
+expect_error "spec sem tasks" 'pgflow.lineage_check: spec sem "tasks"' "SELECT * FROM pgflow.lineage_check('{\"name\": \"x\"}'::jsonb)"
 
 reset_dags "${DAGS[@]}"
 sql "DROP SCHEMA t_lin CASCADE" >/dev/null

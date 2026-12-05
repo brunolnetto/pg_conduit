@@ -264,7 +264,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `pgflow.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
 | `pgflow.contract_results` | every contract check of every run: status, failing rows, detail |
 | `pgflow.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
-| `pgflow.lineage_check(dag_name)` | `dependencies` that disagree with the tables the routines read and write ([details](#dependencies-and-table-lineage)) |
+| `pgflow.lineage_check(dag_name)`, `pgflow.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
 `diff_versions(dag_name)`) filter by DAG; for an orchestrator they include the DAGs it
@@ -351,7 +351,8 @@ routine body):
 With `"lineage_check": "warn"` (the default) the first two are a `WARNING`; with
 `"strict"` they reject the deploy; `"off"` skips the check. Changing it is a PATCH
 version. `SELECT * FROM pgflow.lineage_check('daily_sales')` lists the findings of the
-active version without deploying.
+active version; `pgflow.lineage_check(spec::jsonb)` does the same for a spec that isn't
+deployed yet (while writing the DAG, or in CI before the deploy).
 
 To keep false positives out:
 
@@ -368,6 +369,28 @@ The parser is regex based. It does not see table names built in dynamic SQL
 `search_path`, follows nothing through other routines a task calls, and gives no
 lineage for overloaded routines or the engine's own (`pgflow.*`, `dag_engine.*`). Child
 DAGs deployed after their orchestrator are checked on the orchestrator's next deploy.
+
+#### Why dependencies are explicit
+
+dbt infers the graph from `ref()`. pgflow could infer it from the same lineage, but the
+lineage is a regex reading of routine bodies, and measured on the 10 DAGs in `examples/`
+(40 tasks) it would build the wrong graph:
+
+| | |
+|---|---|
+| Dependencies inferred (task A reads a table task B writes) | 40 |
+| Dependencies declared | 34 |
+| In both | 15 |
+| Pairs inferred in both directions (A → B and B → A) | 10 |
+
+The 10 two-way pairs are all in `social_grafo`: its tasks write separate slices of the
+same tables, and each `DELETE` counts as a read of the others' slices. The inferred graph
+isn't even acyclic. Add dynamic SQL, which the parser can't see, and ordering-only
+dependencies (a validation gate), which have no table at all.
+
+So the manifest is the source of truth, and the lineage is a check on it: it is good at
+pointing out a dependency you forgot, and the rules above filter the common false
+positives. A wrong guess costs a warning you can read, not a wrong run order.
 
 ### Data contracts
 
