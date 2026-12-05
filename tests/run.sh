@@ -3,7 +3,8 @@
 # Suíte de testes do motor pg_conduit
 # ==============================================================================
 #   1. Cria um banco de teste limpo (TEST_DB, padrão conduit_test) com track_functions=all
-#   2. Carrega pg_conduit.sql e tests/fixtures.sql
+#   2. Instala o motor (INSTALL=script: pg_conduit.sql; INSTALL=extension: CREATE
+#      EXTENSION pg_conduit, que exige `make install` antes) e carrega tests/fixtures.sql
 #   3. Executa cada tests/test_*.sh (ou os passados como argumento)
 #   4. Mede a cobertura: toda rotina dos schemas do motor precisa ter sido executada
 #      e toda view precisa ser verificada por algum teste (exceções justificadas em
@@ -12,6 +13,8 @@
 #   PSQL="psql -h localhost -U conduit -d conduit" tests/run.sh
 #   tests/run.sh tests/test_execution.sh        # um arquivo (sem gate de cobertura)
 #   KEEP_DB=1 tests/run.sh                      # mantém o banco para inspeção
+#   INSTALL=extension tests/run.sh              # contra a extensão instalada; no fim,
+#                                               # DROP EXTENSION tem de remover tudo
 #
 # Requer um papel com CREATEDB; a medição de cobertura requer superusuário.
 # ==============================================================================
@@ -45,7 +48,14 @@ if [[ "$IS_SUPER" == "t" ]]; then
     tdb -c "ALTER DATABASE $TEST_DB SET track_functions = 'all'" >/dev/null
 fi
 
-if ! expand_sql "$PROJECT_ROOT/pg_conduit.sql" | tdb >/dev/null 2>"$TESTS_DIR/.engine_load.log"; then
+INSTALL="${INSTALL:-script}"
+case "$INSTALL" in
+    script)    load_engine() { expand_sql "$PROJECT_ROOT/pg_conduit.sql" | tdb; } ;;
+    extension) load_engine() { tdb -c "CREATE EXTENSION pg_conduit CASCADE"; } ;;
+    *) echo "❌ INSTALL deve ser script ou extension (veio: $INSTALL)"; exit 1 ;;
+esac
+echo "   instalação: $INSTALL"
+if ! load_engine >/dev/null 2>"$TESTS_DIR/.engine_load.log"; then
     echo "❌ falha ao carregar o motor:"; grep -E "ERROR|LINE" "$TESTS_DIR/.engine_load.log" | head; exit 1
 fi
 rm -f "$TESTS_DIR/.engine_load.log"
@@ -117,6 +127,19 @@ if [[ $FULL_RUN -eq 1 ]]; then
     fi
 fi
 
+# DROP EXTENSION remove tudo o que a extensão criou (schemas e objetos do motor)
+DROP_OK=1
+if [[ $FULL_RUN -eq 1 && "$INSTALL" == extension ]]; then
+    echo "◆ DROP EXTENSION"
+    if ! out=$(tdb -c "DROP EXTENSION pg_conduit CASCADE" 2>&1); then
+        DROP_OK=0; echo "    ❌ DROP EXTENSION falhou"; echo "$out" | head -5 | sed 's/^/       │ /'
+    else
+        left=$(tdb -At -c "SELECT COALESCE(string_agg(nspname, ', '), '') FROM pg_namespace WHERE nspname IN ($ENGINE_SCHEMAS)")
+        if [[ -n "$left" ]]; then DROP_OK=0; echo "    ❌ schemas que ficaram: $left"
+        else echo "    ✅ schemas do motor removidos"; fi
+    fi
+fi
+
 [[ "${KEEP_DB:-0}" == "1" ]] || admin -c "DROP DATABASE IF EXISTS $TEST_DB WITH (FORCE)" >/dev/null 2>&1
 
 echo "-----------------------------------------------"
@@ -125,5 +148,8 @@ if [[ ${#FAILED_FILES[@]} -gt 0 ]]; then
 fi
 if [[ $COVERAGE_OK -eq 0 ]]; then
     echo "❌ cobertura incompleta"; exit 1
+fi
+if [[ $DROP_OK -eq 0 ]]; then
+    echo "❌ DROP EXTENSION deixou objetos para trás"; exit 1
 fi
 echo "✅ todos os testes passaram"
