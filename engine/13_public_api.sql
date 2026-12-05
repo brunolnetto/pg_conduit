@@ -386,6 +386,23 @@ BEGIN
 END;
 $$;
 
+-- Os mesmos achados para um spec ainda não deployado (antes do deploy, num CI ou ao
+-- escrever o DAG). Um literal sem tipo continua indo para a versão por nome; passe o spec
+-- como jsonb. Só a linhagem: a estrutura do spec é conferida por pgflow.validate_spec.
+CREATE OR REPLACE FUNCTION pgflow.lineage_check(spec JSONB)
+RETURNS TABLE (finding TEXT, task_name TEXT, dependency TEXT, table_name TEXT, detail TEXT)
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    -- manifest ({"tasks": [...]}) ou o formato legado (o array de tasks)
+    IF spec IS NULL OR jsonb_typeof(COALESCE(dag_engine.fn_normalize_spec(spec)->'tasks',
+                                             dag_engine.fn_normalize_spec(spec))) IS DISTINCT FROM 'array' THEN
+        RAISE EXCEPTION 'pgflow.lineage_check: spec sem "tasks"'
+            USING HINT = 'Passe o manifest do DAG ({"name": ..., "tasks": [...]}); confira a estrutura com pgflow.validate_spec.';
+    END IF;
+    RETURN QUERY SELECT * FROM dag_engine.fn_lineage_findings(spec);
+END;
+$$;
+
 -- ------------------------------------------------------------------------------
 -- Diagnóstico por DAG: fachada fina sobre as views de telemetria, filtrada por DAG.
 -- Num orquestrador, inclui os DAGs que ele dispara (recursivamente); cada linha
@@ -599,6 +616,9 @@ COMMENT ON FUNCTION pgflow.lineage_check(TEXT) IS
     'MISSING_DAG_ORDER: idem num orquestrador, entre os DAGs disparados; '
     'NO_SHARED_TABLE: dependência sem tabela em comum (informativo). '
     'O deploy faz a mesma checagem conforme "lineage_check" (warn, strict, off).';
+COMMENT ON FUNCTION pgflow.lineage_check(JSONB) IS
+    'Os mesmos achados de pgflow.lineage_check(dag_name) para um spec ainda não deployado, '
+    'por exemplo antes do deploy ou num CI. Só a linhagem: a estrutura é conferida por pgflow.validate_spec.';
 COMMENT ON VIEW pgflow.dags IS
     'Um registro por DAG deployado: versão ativa, schedule, número de tasks e última run.';
 COMMENT ON VIEW pgflow.runs IS
