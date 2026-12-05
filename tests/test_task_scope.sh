@@ -111,6 +111,13 @@ expect_value "um SLA_BREACH por DAG no mesmo dia (o cooldown não confunde as ta
     "SELECT string_agg(dag_name || ':' || (payload->>'dag'), '|' ORDER BY dag_name) FROM dag_engine.alert_log
      WHERE alert_type = 'SLA_BREACH' AND task_name = 'carregar' AND run_date = '$YESTERDAY'"
 expect_value "o cooldown segura a repetição de cada DAG" "0" "SELECT dag_engine.fn_check_alerts(0, 60)"
+expect_error "verificações concorrentes são serializadas (a 2ª espera a 1ª gravar)" "lock timeout|bloqueio" \
+    "SELECT dblink_connect('sc_alerts', dag_engine.fn_worker_dsn());
+     SELECT dblink_exec('sc_alerts', 'BEGIN');
+     SELECT * FROM dblink('sc_alerts', 'SELECT dag_engine.fn_check_alerts(0, 60)') AS t(n INT);
+     SET lock_timeout = '300ms';
+     SELECT dag_engine.fn_check_alerts(0, 60);"
+sql "SELECT dblink_disconnect('sc_alerts')" >/dev/null 2>&1
 expect_value "v_alert_log mostra o DAG" "sc_a,sc_b" \
     "SELECT string_agg(dag_name, ',' ORDER BY dag_name) FROM dag_engine.v_alert_log WHERE task_name = 'carregar' AND alert_type = 'SLA_BREACH'"
 

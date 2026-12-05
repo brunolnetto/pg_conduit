@@ -197,6 +197,11 @@ DECLARE
     v_count   INT := 0;
     v_cutoff  TIMESTAMP := clock_timestamp() - (p_cooldown_minutes * INTERVAL '1 minute');
 BEGIN
+    -- Uma verificação por vez: a deduplicação (NOT EXISTS no alert_log) só é segura se
+    -- duas chamadas concorrentes (job pg_cron + chamada manual) não checarem antes de a
+    -- outra gravar. Em READ COMMITTED, cada consulta depois do lock vê o que a anterior gravou.
+    PERFORM pg_advisory_xact_lock(hashtext('dag_engine.fn_check_alerts'));
+
     -- --------------------------------------------------------
     -- CONDIÇÃO 1: Health Score abaixo do threshold
     -- --------------------------------------------------------
