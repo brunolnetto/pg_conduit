@@ -442,7 +442,13 @@ How it runs:
   failing rows), including the attempts that failed. `pgflow.contracts` lists the active
   contracts; `SELECT * FROM pgflow.check_contract('daily_sales', 'sales.fact', '2024-05-04')`
   evaluates one now, without recording.
-- Adding, removing or changing a contract is a MINOR version.
+- A contract change is versioned by what it does to the guarantee readers rely on, rule by rule:
+  - **loosening** (a rule or a contract removed, a wider range or `accepted_values`, a composite `unique` with more columns, `severity` `error` → `warn`, `partition` added) is **MAJOR**;
+  - a change that **can't be compared** (another `matches` regex, `type`, `role`, expression SQL, `volume.window_days`, a non-numeric `min`/`max`) is also **MAJOR**;
+  - **tightening** (a new rule or contract, a narrower range or set, `warn` → `error`) is **MINOR**, and the deploy raises a WARNING, because data that passed before may now fail: check it first with `pgflow.check_contract`;
+  - `name` and `tasks` are **PATCH**.
+
+  The version's diff names each rule, e.g. `[MAJOR] contrato de varejo.fato_vendas: columns.status.not_null: true → — (afrouxa)`.
 
 ### Failures are errors
 

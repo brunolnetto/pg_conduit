@@ -178,18 +178,20 @@ BEGIN
             p_new_spec->>'allow_disconnected'));
     END IF;
 
-    -- Data contracts: um contrato adicionado, removido ou alterado é MINOR (uma linha por tabela)
+    -- Data contracts, pela compatibilidade com quem lê a tabela (fn_contract_changes, #37):
+    -- afrouxar ou mudar sem comparação é MAJOR, apertar é MINOR, name/tasks é PATCH
     FOR v_rec IN
         WITH a AS (SELECT c->>'table' AS tbl, c FROM jsonb_array_elements(COALESCE(v_active_spec->'contracts', '[]')) c),
              b AS (SELECT c->>'table' AS tbl, c FROM jsonb_array_elements(COALESCE(p_new_spec->'contracts', '[]')) c)
-        SELECT COALESCE(a.tbl, b.tbl) AS tbl,
-               CASE WHEN a.tbl IS NULL THEN 'adicionado' WHEN b.tbl IS NULL THEN 'removido' ELSE 'alterado' END AS what
+        SELECT COALESCE(a.tbl, b.tbl) AS tbl, x.bump, x.change, x.detail
         FROM a FULL JOIN b ON a.tbl = b.tbl
+        CROSS JOIN LATERAL dag_engine.fn_contract_changes(a.c, b.c) x
         WHERE a.c IS DISTINCT FROM b.c
-        ORDER BY 1
+        ORDER BY 1, 4
     LOOP
-        v_bump       := dag_engine.fn_higher_bump(v_bump, 'MINOR');
-        v_diff_lines := array_append(v_diff_lines, format('  [MINOR] contrato de %s: %s', v_rec.tbl, v_rec.what));
+        v_bump       := dag_engine.fn_higher_bump(v_bump, v_rec.bump);
+        v_diff_lines := array_append(v_diff_lines, format('  [%s] contrato de %s: %s (%s)',
+                                                          v_rec.bump, v_rec.tbl, v_rec.detail, v_rec.change));
     END LOOP;
 
     IF (v_active_spec->>'lineage_check') IS DISTINCT FROM (p_new_spec->>'lineage_check') THEN
@@ -642,6 +644,15 @@ BEGIN
     FOREACH v_line IN ARRAY string_to_array(v_suggestion.diff_summary, E'\n') LOOP
         IF trim(v_line) != '' THEN RAISE NOTICE '   %', v_line; END IF;
     END LOOP;
+
+    -- Contrato mais restrito (#37): runs que passavam podem falhar a partir desta versão
+    SELECT string_agg(trim(l), '; ') INTO v_line
+    FROM unnest(string_to_array(v_suggestion.diff_summary, E'\n')) l
+    WHERE l LIKE '%] contrato de %(aperta)';
+    IF v_line IS NOT NULL THEN
+        RAISE WARNING 'DAG "%": contrato(s) mais restrito(s): %', v_dag_name, v_line
+            USING HINT = 'Dados que passavam podem falhar a portão. Confira antes com pgflow.check_contract(dag, tabela, data).';
+    END IF;
 END;
 $$;
 

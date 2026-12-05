@@ -222,7 +222,7 @@ section "Versões"
 deploy "$(spec ct_ver '[{"task_name":"ct_v_carga","call_fn":"t_ct.carga"}]')"
 deploy "$(spec ct_ver '[{"task_name":"ct_v_carga","call_fn":"t_ct.carga"}]' '"contracts":[{"table":"t_ct.fato","partition":"d","rows":{"min":1}}]')"
 expect_value "adicionar um contrato é MINOR" "v1.1.0" "SELECT version FROM pgflow.versions WHERE dag_name = 'ct_ver' AND is_active"
-expect_match "o diff da versão nomeia o contrato" "contrato de t_ct.fato: adicionado" \
+expect_match "o diff da versão nomeia o contrato" "\[MINOR\] contrato de t_ct.fato: contrato adicionado \(aperta\)" \
     "SELECT change_summary FROM pgflow.versions WHERE dag_name = 'ct_ver' AND is_active"
 deploy "$(spec ct_ver '[{"task_name":"ct_v_carga","call_fn":"t_ct.carga"}]' '"contracts":[{"table":"t_ct.fato","partition":"d","rows":{"min":1},"severity":"error","name":"ct_ver__contract_fato","tasks":["ct_v_carga"]}]')"
 expect_value "defaults escritos explicitamente não criam versão" "2" "SELECT count(*) FROM pgflow.versions WHERE dag_name = 'ct_ver'"
