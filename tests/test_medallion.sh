@@ -568,8 +568,9 @@ expect_value "sem tabela particionada nem criação de partições por run" "0|0
             (SELECT COUNT(*) FROM pg_proc WHERE proname = 'proc_ensure_partition')"
 
 section "Grão por DAG: outro DAG nos mesmos dias"
+# durações diferentes: com as duas em 0.05 s os percentuais empatavam em 50,00 e ambas eram CRITICAL PATH
 deploy "$(spec md_twin '[{"task_name":"md_twin_a","call_fn":"t.sleep","call_args":["$1",0.05]},
-                          {"task_name":"md_twin_b","call_fn":"t.sleep","call_args":["$1",0.05],"dependencies":["md_twin_a"]}]')"
+                          {"task_name":"md_twin_b","call_fn":"t.sleep","call_args":["$1",0.1],"dependencies":["md_twin_a"]}]')"
 expect_ok "catchup de md_twin nos 6 primeiros dias de md_fan" "CALL pgflow.catchup('md_twin', '2023-03-01', '2023-03-06')"
 expect_value "gold_cross_run_correlation: só pares do mesmo DAG; md_fan intacto" "0|6|30" \
     "SELECT (SELECT COUNT(*) FROM dag_medallion.gold_cross_run_correlation
