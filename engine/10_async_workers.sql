@@ -182,7 +182,13 @@ RETURNS TABLE (
     sla_ms_override     BIGINT,
     parent_task         VARCHAR(100),
     chunk_index         INT
-) LANGUAGE sql STABLE AS $$
+) LANGUAGE sql STABLE ROWS 20
+-- jit = off: inlined na consulta que a chama, as estimativas das funções JSONB passavam do
+-- jit_above_cost e o JIT compilava a consulta a cada run e a cada deploy (~300 ms, contra
+-- < 1 ms sem JIT; issue #45). O SET também impede o inlining: a função roda como function
+-- scan, com o próprio plano. ROWS 20: estimativa realista para o tamanho de um DAG.
+SET jit = off
+AS $$
     WITH normalized AS (
         SELECT dag_engine.fn_normalize_spec(p_spec) AS s
     ),
