@@ -248,6 +248,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `pgflow.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `pgflow.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
 | `pgflow.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
+| `pgflow.lineage_check(dag_name)` | `dependencies` that disagree with the tables the routines read and write ([details](#dependencies-and-table-lineage)) |
 
 ### Manifest
 
@@ -276,6 +277,7 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 |---|---|
 | `name` *(required)*, `description`, `schedule` | `schedule`: 5-field cron, `@daily`-style macro or `N seconds` |
 | `allow_disconnected` | `true` accepts independent chains in one DAG (default: a single connected graph) |
+| `lineage_check` | `"warn"` (default), `"strict"` or `"off"`: how the deploy treats `dependencies` that disagree with the tables the routines read and write, see [Dependencies and table lineage](#dependencies-and-table-lineage) |
 | `tasks[].task_name`, `tasks[].call_fn` *(required; `call_fn` unless `trigger`)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique across the engine: prefix it with the DAG name |
 | `tasks[].trigger` | name of a DAG to run for the same date (DAG of DAGs), instead of `call_fn`/`call_args`. Shorthand for `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1"]`; cannot be combined with `call_fn`, `call_args` or `chunk_config` |
 | `tasks[].call_args` | when omitted, resolved from the routine's arity: `["$1"]` (the run date) if it accepts one argument, `[]` if it accepts only zero (a `WARNING` flags a single non-date parameter). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
@@ -300,11 +302,48 @@ anything, and reject with a message naming the task and the fix:
   a cycle across DAGs, and `pgflow.trigger_dag` calls without a literal child DAG;
 - invalid `chunk_config`, or a chunked task whose routine does not receive the chunk (no
   direct call to `pgflow.in_chunk` / `pgflow.chunk_window` in its body, and no token in `call_args`);
-- an invalid `schedule` (checked even without pg_cron).
+- an invalid `schedule` (checked even without pg_cron);
+- with `"lineage_check": "strict"`, a task that reads a table another task writes without
+  depending on it ([Dependencies and table lineage](#dependencies-and-table-lineage)).
 
 A redeploy that changes nothing (or only task order, explicit defaults or `trigger` written
 in the long form) creates no version: versions are compared on the normalized spec, while
 `pgflow.versions` keeps the manifest as written.
+
+### Dependencies and table lineage
+
+`dependencies` are declared, not inferred. The deploy checks them against the tables each
+routine reads and writes (the same lineage `pgflow.mermaid` draws, parsed from the
+routine body):
+
+- **Missing dependency** (`MISSING_DEPENDENCY`): a task reads a table that another task of
+  the DAG writes, and does not depend on it, directly or transitively.
+- **DAGs out of order** (`MISSING_DAG_ORDER`), on the orchestrator's deploy: a `trigger`
+  task counts as reading and writing what the tasks of the DAGs it reaches do, so a child
+  DAG that reads what a sibling writes must be triggered after it.
+- **Dependency without a shared table** (`NO_SHARED_TABLE`): informative only, as a
+  `NOTICE`. Ordering-only dependencies are normal (a validation gate, a fixed order).
+
+With `"lineage_check": "warn"` (the default) the first two are a `WARNING`; with
+`"strict"` they reject the deploy; `"off"` skips the check. Changing it is a PATCH
+version. `SELECT * FROM pgflow.lineage_check('daily_sales')` lists the findings of the
+active version without deploying.
+
+To keep false positives out:
+
+- reading a table the task itself writes is not consumption (`DELETE FROM` is parsed as a
+  read; Yesterday + Today; tasks that own disjoint slices of a table);
+- the check works on the manifest, before chunk expansion: the chunks of one task are
+  the same routine and never depend on each other;
+- reading a view counts as reading the tables under it; writing a table with a foreign
+  key counts as sharing the referenced table, but not as consuming it (tasks often
+  write disjoint slices of the referenced table).
+
+The parser is regex based. It does not see table names built in dynamic SQL
+(`format('%I', ...)`), resolves unqualified names to `public` regardless of
+`search_path`, follows nothing through other routines a task calls, and gives no
+lineage for overloaded routines or the engine's own (`pgflow.*`, `dag_engine.*`). Child
+DAGs deployed after their orchestrator are checked on the orchestrator's next deploy.
 
 ### Failures are errors
 
@@ -503,7 +542,8 @@ END $$;                                                -- 3. no COMMIT / ROLLBAC
 **What the deploy checks** ([Validation happens at deploy time](#validation-happens-at-deploy-time)):
 the routine exists and accepts the arguments, the argument types match, a chunked routine
 calls the chunk functions, `trigger_dag` targets exist. It warns when the single parameter
-is not a date. **What it cannot check:** idempotency, transaction control inside the body,
+is not a date, and when a task reads a table that another task writes without depending
+on it ([Dependencies and table lineage](#dependencies-and-table-lineage)). **What it cannot check:** idempotency, transaction control inside the body,
 whether the volume is reported, and whether two tasks write overlapping slices. Those are
 the author's part of the contract; `examples/*/analise/verificacoes.sql` shows how to
 assert some of them after a run (e.g. that every writing task reported its volume).

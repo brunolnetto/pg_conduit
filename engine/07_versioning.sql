@@ -178,6 +178,14 @@ BEGIN
             p_new_spec->>'allow_disconnected'));
     END IF;
 
+    IF (v_active_spec->>'lineage_check') IS DISTINCT FROM (p_new_spec->>'lineage_check') THEN
+        v_bump       := dag_engine.fn_higher_bump(v_bump, 'PATCH');
+        v_diff_lines := array_append(v_diff_lines, format(
+            '  [PATCH] lineage_check: %s → %s',
+            v_active_spec->>'lineage_check',
+            p_new_spec->>'lineage_check'));
+    END IF;
+
     -- ── Diff de tasks ──────────────────────────────────────────────────────
     FOR v_rec IN
         WITH

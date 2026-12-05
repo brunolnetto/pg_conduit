@@ -7,7 +7,8 @@
 --   Ações:     pgflow.deploy, pgflow.run, pgflow.catchup, pgflow.clear_run, pgflow.reset_dag
 --   Em tasks:  pgflow.trigger_dag (DAG de DAGs), pgflow.report_rows (volume processado)
 --   Consulta:  pgflow.dags, pgflow.runs, pgflow.versions, pgflow.run_status(),
---              pgflow.validate_spec(), pgflow.mermaid(), pgflow.diff_versions()
+--              pgflow.validate_spec(), pgflow.mermaid(), pgflow.diff_versions(),
+--              pgflow.lineage_check()
 --
 -- dag_engine, dag_medallion e dag_semantic são internos: podem mudar entre versões.
 -- As rotinas dag_engine.proc_* continuam disponíveis por compatibilidade.
@@ -366,6 +367,22 @@ LANGUAGE sql STABLE AS $$
     SELECT * FROM dag_engine.fn_diff_versions(from_version_id, to_version_id);
 $$;
 
+-- Dependencies do DAG ativo × linhagem de tabelas das rotinas (o que o deploy avisa)
+CREATE OR REPLACE FUNCTION pgflow.lineage_check(dag_name TEXT)
+RETURNS TABLE (finding TEXT, task_name TEXT, dependency TEXT, table_name TEXT, detail TEXT)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_spec JSONB;
+BEGIN
+    SELECT v.spec INTO v_spec FROM dag_engine.dag_versions v
+    WHERE v.dag_name = lineage_check.dag_name AND v.is_active;
+    IF v_spec IS NULL THEN
+        RAISE EXCEPTION 'DAG "%" não encontrado', lineage_check.dag_name USING HINT = 'Consulte pgflow.dags.';
+    END IF;
+    RETURN QUERY SELECT * FROM dag_engine.fn_lineage_findings(v_spec);
+END;
+$$;
+
 -- ------------------------------------------------------------------------------
 -- Documentação (\dn+, \df+, \dv+ e ferramentas de catálogo leem estes comentários)
 -- ------------------------------------------------------------------------------
@@ -374,7 +391,7 @@ ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN
 
 COMMENT ON SCHEMA pgflow IS
     'API pública do pgflow (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
-    'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions().';
+    'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check().';
 COMMENT ON SCHEMA dag_engine IS
     'Interno do pgflow: metadados, execução e versionamento. Use o schema pgflow; '
     'as rotinas proc_* daqui são mantidas por compatibilidade.';
@@ -384,7 +401,7 @@ COMMENT ON SCHEMA dag_semantic IS
     'Interno do pgflow: relatórios operacionais e gerenciais sobre a telemetria (somente leitura).';
 
 COMMENT ON PROCEDURE pgflow.deploy(JSONB, TEXT) IS
-    'Valida e publica um manifest {name, description?, schedule?, allow_disconnected?, tasks[]}. '
+    'Valida e publica um manifest {name, description?, schedule?, allow_disconnected?, lineage_check?, tasks[]}. '
     'Cria uma nova versão (semver automático) só quando o spec muda; registra o job pg_cron se houver schedule.';
 COMMENT ON PROCEDURE pgflow.run(TEXT, DATE, BOOLEAN, BOOLEAN) IS
     'Executa o DAG para run_date (padrão: ontem). Falha com ERROR se o DAG não existe, se a run '
@@ -431,6 +448,12 @@ COMMENT ON FUNCTION pgflow.mermaid(TEXT, INT) IS
     'Diagrama Mermaid (flowchart) do DAG; version_id renderiza uma versão histórica.';
 COMMENT ON FUNCTION pgflow.diff_versions(INT, INT) IS
     'Diferenças entre duas versões de um DAG: tasks adicionadas, removidas e alteradas.';
+COMMENT ON FUNCTION pgflow.lineage_check(TEXT) IS
+    'Confere as dependencies do DAG ativo com as tabelas que as rotinas leem e escrevem. '
+    'MISSING_DEPENDENCY: a task lê uma tabela escrita por outra task do DAG sem depender dela; '
+    'MISSING_DAG_ORDER: idem num orquestrador, entre os DAGs disparados; '
+    'NO_SHARED_TABLE: dependência sem tabela em comum (informativo). '
+    'O deploy faz a mesma checagem conforme "lineage_check" (warn, strict, off).';
 COMMENT ON VIEW pgflow.dags IS
     'Um registro por DAG deployado: versão ativa, schedule, número de tasks e última run.';
 COMMENT ON VIEW pgflow.runs IS

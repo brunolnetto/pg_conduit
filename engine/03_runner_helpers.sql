@@ -157,7 +157,7 @@ $$;
 --     se a rotina aceita 1 argumento, [] se aceita só 0
 --   - defaults da task: dependencies [], max_retries 0, retry_delay_seconds 5
 --   - defaults de chunk_config: buckets 4, method "range"
---   - default do manifest: allow_disconnected false
+--   - defaults do manifest: allow_disconnected false, lineage_check "warn"
 -- Chaves opcionais sem default (layer, medallion_layer, sla_ms_override, chunk_config,
 -- schedule, description) não são criadas. Idempotente e tolerante a specs malformados:
 -- não converte tipos (isso é de fn_validate_spec, que valida o resultado desta função).
@@ -230,7 +230,7 @@ BEGIN
     END LOOP;
 
     IF jsonb_typeof(p_spec) = 'object' THEN
-        RETURN '{"allow_disconnected": false}'::JSONB || jsonb_set(p_spec, '{tasks}', v_out);
+        RETURN '{"allow_disconnected": false, "lineage_check": "warn"}'::JSONB || jsonb_set(p_spec, '{tasks}', v_out);
     END IF;
     RETURN v_out;
 END;
@@ -325,7 +325,10 @@ $$;
 --     (senão cada chunk processaria TODOS os dados)
 --   - task_name (inclusive sub-tasks _chunk_N) que já pertence a OUTRO DAG
 -- Por fim valida que o grafo é único e conexo (fn_validate_single_graph), a menos
--- que o manifest declare "allow_disconnected": true.
+-- que o manifest declare "allow_disconnected": true, e confere as dependencies com a
+-- linhagem de tabelas (fn_lineage_findings), conforme "lineage_check":
+--   "warn" (padrão): WARNING para dependência faltando, NOTICE para dependência sem
+--   tabela em comum; "strict": dependência faltando é erro; "off": não confere.
 -- p_warn: emite os WARNINGs (FALSE em proc_load_dag_spec, que revalida um spec que o
 -- deploy acabou de validar). Avisa, sem recusar:
 --   - task sem call_args cuja rotina recebe $1 num parâmetro que não é DATE/TIMESTAMP
@@ -334,7 +337,8 @@ DROP FUNCTION IF EXISTS dag_engine.fn_validate_spec(JSONB);
 CREATE OR REPLACE FUNCTION dag_engine.fn_validate_spec(p_spec JSONB, p_warn BOOLEAN DEFAULT TRUE)
 RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
-    c_spec_keys CONSTANT TEXT[] := ARRAY['name', 'description', 'schedule', 'tasks', 'allow_disconnected'];
+    c_spec_keys CONSTANT TEXT[] := ARRAY['name', 'description', 'schedule', 'tasks', 'allow_disconnected',
+                                         'lineage_check'];
     c_task_keys CONSTANT TEXT[] := ARRAY['task_name', 'call_fn', 'call_args', 'trigger', 'dependencies',
                                          'medallion_layer', 'layer', 'max_retries',
                                          'retry_delay_seconds', 'sla_ms_override', 'chunk_config'];
@@ -384,6 +388,11 @@ BEGIN
         END IF;
         IF p_spec ? 'allow_disconnected' AND jsonb_typeof(p_spec->'allow_disconnected') <> 'boolean' THEN
             RAISE EXCEPTION 'DAG Spec Error: "allow_disconnected" deve ser true ou false.';
+        END IF;
+        IF p_spec ? 'lineage_check' AND (jsonb_typeof(p_spec->'lineage_check') <> 'string'
+                                         OR p_spec->>'lineage_check' NOT IN ('warn', 'strict', 'off')) THEN
+            RAISE EXCEPTION 'DAG Spec Error: "lineage_check" inválido: %.', p_spec->'lineage_check'
+                USING HINT = 'Use "warn" (padrão), "strict" ou "off".';
         END IF;
         IF p_spec ? 'schedule' AND jsonb_typeof(p_spec->'schedule') <> 'null' THEN
             IF jsonb_typeof(p_spec->'schedule') <> 'string'
@@ -681,6 +690,32 @@ BEGIN
 
     IF COALESCE((p_spec->>'allow_disconnected')::BOOLEAN, FALSE) IS FALSE THEN
         PERFORM dag_engine.fn_validate_single_graph(p_spec);
+    END IF;
+
+    -- dependencies × linhagem de tabelas (fn_lineage_findings): "warn" avisa, "strict"
+    -- recusa as dependências faltando (no DAG e, num orquestrador, entre os DAGs filhos)
+    IF COALESCE(p_spec->>'lineage_check', 'warn') <> 'off' THEN
+        SELECT string_agg(format('%s lê %s, escrita por %s%s', f.task_name, f.table_name, f.dependency,
+                                 CASE WHEN f.finding = 'MISSING_DAG_ORDER' THEN ' (' || f.detail || ')' ELSE '' END),
+                          '; ')
+        INTO v_bad
+        FROM dag_engine.fn_lineage_findings(p_spec) f
+        WHERE f.finding IN ('MISSING_DEPENDENCY', 'MISSING_DAG_ORDER');
+        IF v_bad IS NOT NULL AND p_spec->>'lineage_check' = 'strict' THEN
+            RAISE EXCEPTION 'DAG Spec Error: dependência(s) faltando pela linhagem de tabelas: %.', v_bad
+                USING HINT = 'Declare a dependência ou, se a ordem não importa (fatias disjuntas), '
+                          || 'use "lineage_check": "warn". Detalhes: pgflow.lineage_check(dag).';
+        ELSIF v_bad IS NOT NULL AND p_warn THEN
+            RAISE WARNING 'DAG Spec: dependência(s) faltando pela linhagem de tabelas: %.', v_bad
+                USING HINT = 'Declare a dependência, ou "lineage_check": "off" se a ordem não importa.';
+        END IF;
+        IF p_warn THEN
+            SELECT string_agg(format('%s → %s', f.task_name, f.dependency), ', ') INTO v_bad
+            FROM dag_engine.fn_lineage_findings(p_spec) f WHERE f.finding = 'NO_SHARED_TABLE';
+            IF v_bad IS NOT NULL THEN
+                RAISE NOTICE 'DAG Spec: dependência(s) sem tabela em comum (só de ordem): %.', v_bad;
+            END IF;
+        END IF;
     END IF;
 END;
 $$;
