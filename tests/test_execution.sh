@@ -2,12 +2,13 @@
 # ==============================================================================
 # Execução: paralelismo async (dblink), ordem por dependências, transições de
 # estado, retries, propagação de falha, fallback síncrono, timeout de worker,
-# chunking hash/range com dados reais (cada linha processada exatamente uma vez),
+# chunking hash/range com dados reais (cada linha processada exatamente uma vez), pelos
+# tokens em call_args e por pgflow.in_chunk / pgflow.chunk_window (SQL estático),
 # volume processado (pgflow.report_rows e funções que retornam contagem)
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DAGS=(ex_par ex_retry ex_retry_fail ex_fail ex_sync ex_timeout ex_hash ex_range ex_rows)
+DAGS=(ex_par ex_retry ex_retry_fail ex_fail ex_sync ex_timeout ex_hash ex_range ex_rows ex_hash_fn ex_range_fn ex_win)
 reset_dags "${DAGS[@]}"
 
 # Configuração por banco (vale para as próximas sessões: o coordenador lê o GUC)
@@ -52,6 +53,40 @@ LANGUAGE sql AS $$ SELECT '123' $$;
 CREATE PROCEDURE t_ex.process_range(p DATE, s TIMESTAMP, e TIMESTAMP)
 LANGUAGE sql AS $$
     INSERT INTO t_ex.out_range SELECT id FROM t_ex.items WHERE ts BETWEEN s AND e
+$$;
+-- Chunking sem SQL dinâmico: a rotina mantém a assinatura (só a data) e filtra com as funções
+CREATE TABLE t_ex.out_hash_fn  (id INT, idx TEXT, run_date DATE);
+CREATE TABLE t_ex.out_range_fn (id INT, win TEXT);
+CREATE TABLE t_ex.windows (task TEXT, win TEXT);
+CREATE PROCEDURE t_ex.process_hash_fn(p DATE)
+LANGUAGE plpgsql AS $$
+DECLARE v_n BIGINT;
+BEGIN
+    INSERT INTO t_ex.out_hash_fn
+    SELECT id, current_setting('pgflow.chunk_index'), p FROM t_ex.items WHERE pgflow.in_chunk(id);
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
+END $$;
+CREATE PROCEDURE t_ex.process_range_fn(p DATE)
+LANGUAGE sql AS $$
+    INSERT INTO t_ex.out_range_fn SELECT id, pgflow.chunk_window()::TEXT FROM t_ex.items WHERE ts <@ pgflow.chunk_window()
+$$;
+-- Em quais dos 4 chunks hash um valor cai (simula o chunk corrente na sessão)
+CREATE FUNCTION t_ex.chunks_of(v INT) RETURNS TEXT
+LANGUAGE plpgsql AS $$
+DECLARE v_out TEXT[] := '{}';
+BEGIN
+    PERFORM set_config('pgflow.chunk_method', 'hash', true);
+    PERFORM set_config('pgflow.chunk_buckets', '4', true);
+    FOR i IN 0..3 LOOP
+        PERFORM set_config('pgflow.chunk_index', i::TEXT, true);
+        IF pgflow.in_chunk(v) THEN v_out := v_out || i::TEXT; END IF;
+    END LOOP;
+    RETURN array_to_string(v_out, ',');
+END $$;
+CREATE PROCEDURE t_ex.window_of(p DATE)
+LANGUAGE sql AS $$
+    INSERT INTO t_ex.windows VALUES ('window_of', pgflow.chunk_window()::TEXT || '|' || pgflow.in_chunk(42))
 $$;
 SQL
 
@@ -192,6 +227,49 @@ expect_value "todas as linhas do dia processadas exatamente uma vez, inclusive n
     "SELECT COUNT(*) || '|' || COUNT(DISTINCT id) FROM t_ex.out_range"
 expect_value "borda 05:59:59.999999 / 06:00:00 / 23:59:59.999999 cobertas" "5" \
     "SELECT COUNT(*) FROM t_ex.out_range WHERE id BETWEEN 1000 AND 1004"
+
+section "Chunking com pgflow.in_chunk / pgflow.chunk_window (SQL estático)"
+deploy "$(spec ex_hash_fn '[{"task_name":"ex_hash_fn_proc","call_fn":"t_ex.process_hash_fn",
+   "chunk_config":{"method":"hash","buckets":4}}]')"
+expect_value "deploy aceita a rotina que chama pgflow.in_chunk, sem tokens nem column" "4" \
+    "SELECT COUNT(*) FROM dag_engine.tasks WHERE dag_name = 'ex_hash_fn'"
+expect_ok "run com chunking hash por in_chunk" "CALL pgflow.run('ex_hash_fn', '2024-04-01')"
+expect_value "todas as 205 linhas processadas, nenhuma repetida" "205|205|4" \
+    "SELECT COUNT(*) || '|' || COUNT(DISTINCT id) || '|' || COUNT(DISTINCT idx) FROM t_ex.out_hash_fn WHERE run_date = '2024-04-01'"
+expect_value "in_chunk é o mesmo predicado do token \$chunk_filter (mesmo chunk para cada linha)" "205|0" \
+    "SELECT COUNT(*) || '|' || COUNT(*) FILTER (WHERE right(h.chunk, 1) <> f.idx)
+     FROM t_ex.out_hash h JOIN t_ex.out_hash_fn f USING (id) WHERE f.run_date = '2024-04-01'"
+expect_value "cada chunk informa o próprio volume" "205" \
+    "SELECT SUM(rows_processed) FROM pgflow.run_status('ex_hash_fn', '2024-04-01')"
+set_db_guc dag_engine.worker_dsn "host=/nonexistent port=1 dbname=nada connect_timeout=1"
+expect_ok "chunking por in_chunk no fallback síncrono" "CALL pgflow.run('ex_hash_fn', '2024-04-02')"
+reset_db_guc dag_engine.worker_dsn
+expect_value "fallback síncrono: o chunk de cada task não vaza para a próxima" "SYNC_FALLBACK|205|205|4" \
+    "SELECT (SELECT MIN(worker) FROM pgflow.run_status('ex_hash_fn', '2024-04-02')) || '|' ||
+            COUNT(*) || '|' || COUNT(DISTINCT id) || '|' || COUNT(DISTINCT idx)
+     FROM t_ex.out_hash_fn WHERE run_date = '2024-04-02'"
+
+deploy "$(spec ex_range_fn '[{"task_name":"ex_range_fn_proc","call_fn":"t_ex.process_range_fn","chunk_config":{"buckets":4}}]')"
+expect_ok "run com chunking range por chunk_window" "CALL pgflow.run('ex_range_fn', '2024-04-01')"
+expect_value "todas as linhas do dia exatamente uma vez, em 4 janelas" "205|205|4" \
+    "SELECT COUNT(*) || '|' || COUNT(DISTINCT id) || '|' || COUNT(DISTINCT win) FROM t_ex.out_range_fn"
+expect_value "bordas 05:59:59.999999 / 06:00:00 / 23:59:59.999999 cobertas" "5" \
+    "SELECT COUNT(*) FROM t_ex.out_range_fn WHERE id BETWEEN 1000 AND 1004"
+expect_value "janelas semiabertas [início, fim), contíguas, cobrindo o dia" \
+    '["2024-04-01 00:00:00","2024-04-01 06:00:00"),["2024-04-01 06:00:00","2024-04-01 12:00:00"),["2024-04-01 12:00:00","2024-04-01 18:00:00"),["2024-04-01 18:00:00","2024-04-02 00:00:00")' \
+    "SELECT string_agg(DISTINCT win, ',' ORDER BY win) FROM t_ex.out_range_fn"
+
+deploy "$(spec ex_win '[{"task_name":"ex_win_a","call_fn":"t_ex.window_of"}]')"
+expect_ok "task sem chunk_config chama as funções" "CALL pgflow.run('ex_win', '2024-04-01')"
+expect_value "fora de um chunk: chunk_window() = o dia da run, in_chunk() = true" \
+    '["2024-04-01 00:00:00","2024-04-02 00:00:00")|true' "SELECT win FROM t_ex.windows"
+expect_value "in_chunk() fora de uma run: true" "t" "SELECT pgflow.in_chunk(42)"
+expect_value "cada valor cai em exatamente um chunk; NULL cai no chunk 0" "1|0" \
+    "SELECT (SELECT COUNT(*) FROM generate_series(1, 50) g WHERE t_ex.chunks_of(g) !~ '^[0-3]\$') + 1 || '|' || t_ex.chunks_of(NULL)"
+expect_error "chunk_window() fora de uma run" "fora de uma run" "SELECT pgflow.chunk_window()"
+expect_error "hash com rotina que só chama chunk_window é recusado (a função tem de ser a do método)" \
+    'usa chunking hash mas não recebe o chunk: o corpo de "t_ex.process_range_fn" não chama pgflow.in_chunk' \
+    "$(deploy_sql "$(spec ex_win '[{"task_name":"ex_win_a","call_fn":"t_ex.process_range_fn","chunk_config":{"method":"hash","buckets":2}}]')")"
 
 section "Volume processado (rows_processed)"
 deploy "$(spec ex_rows '[

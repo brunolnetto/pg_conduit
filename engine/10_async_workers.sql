@@ -63,10 +63,19 @@ DECLARE
     v_ret_type    TEXT;
     v_ret         TEXT;
     v_rows        BIGINT;
+    v_chunk_index INT;
+    v_chunk_cfg   JSONB;
 BEGIN
     -- Run corrente visível para a task (pgflow.trigger_dag liga a run filha a ela)
     PERFORM set_config('pgflow.current_run_id', p_run_id::TEXT, true);
     PERFORM set_config('pgflow.rows_processed', '', true);   -- acumulado por pgflow.report_rows
+    -- Chunk corrente (pgflow.in_chunk, pgflow.chunk_window), da topologia fixada na run
+    SELECT ti.chunk_index, ti.chunk_config INTO v_chunk_index, v_chunk_cfg
+    FROM dag_engine.task_instances ti
+    WHERE ti.run_id = p_run_id AND ti.task_name = p_task_name;
+    PERFORM set_config('pgflow.chunk_index',   COALESCE(v_chunk_index::TEXT, ''), true);
+    PERFORM set_config('pgflow.chunk_buckets', COALESCE(v_chunk_cfg->>'buckets', ''), true);
+    PERFORM set_config('pgflow.chunk_method',  COALESCE(v_chunk_cfg->>'method', ''), true);
     IF p_sql LIKE 'SELECT %' THEN
         -- Função: o tipo do retorno decide se ele é uma contagem de linhas
         EXECUTE format('SELECT pg_typeof(r)::TEXT, r::TEXT FROM (%s) AS q(r)', p_sql)

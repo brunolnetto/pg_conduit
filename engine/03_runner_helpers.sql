@@ -319,8 +319,10 @@ $$;
 --     identificadores inexistentes falham no deploy e não na execução
 --   - schedule que não é uma expressão cron
 --   - dependência que não é uma task do próprio spec (typo, outro DAG)
---   - chunk_config inválido (chaves, column, buckets, method) ou call_args sem o
---     token do método (senão cada chunk processaria TODOS os dados)
+--   - chunk_config inválido (chaves, column, buckets, method), ou task particionada que
+--     não recebe o chunk: nem o token do método em call_args, nem uma chamada direta a
+--     pgflow.in_chunk (hash) / pgflow.chunk_window (range) no corpo da rotina
+--     (senão cada chunk processaria TODOS os dados)
 --   - task_name (inclusive sub-tasks _chunk_N) que já pertence a OUTRO DAG
 -- Por fim valida que o grafo é único e conexo (fn_validate_single_graph), a menos
 -- que o manifest declare "allow_disconnected": true.
@@ -583,8 +585,8 @@ BEGIN
                 v_task->>'task_name', v_bad USING HINT = 'Chaves aceitas: column, buckets, method.';
         END IF;
 
-        IF jsonb_typeof(v_cfg->'column') IS DISTINCT FROM 'string' OR btrim(v_cfg->>'column') = '' THEN
-            RAISE EXCEPTION 'DAG Spec Error: chunk_config da task "%" exige "column" (texto).', v_task->>'task_name';
+        IF v_cfg ? 'column' AND (jsonb_typeof(v_cfg->'column') IS DISTINCT FROM 'string' OR btrim(v_cfg->>'column') = '') THEN
+            RAISE EXCEPTION 'DAG Spec Error: chunk_config.column da task "%" deve ser texto.', v_task->>'task_name';
         END IF;
 
         IF v_cfg ? 'buckets' AND (jsonb_typeof(v_cfg->'buckets') <> 'number'
@@ -604,14 +606,32 @@ BEGIN
                 v_task->>'task_name', v_method USING HINT = 'Métodos aceitos: hash, range (padrão).';
         END IF;
 
-        -- Sem o token, todos os chunks recebem os mesmos argumentos e processam tudo.
+        -- A task precisa receber o chunk, senão todos os chunks processam tudo: pelos
+        -- tokens em call_args (forma antiga) ou chamando pgflow.in_chunk (hash) /
+        -- pgflow.chunk_window (range) diretamente no corpo da rotina. Só chamadas
+        -- diretas são vistas (leitura do texto da rotina, como fn_table_lineage).
         v_args := (v_task->'call_args')::TEXT;
-        IF v_method = 'hash' AND strpos(v_args, '$chunk_filter') = 0 THEN
-            RAISE EXCEPTION 'DAG Spec Error: task "%" usa chunking hash mas call_args não contém "$chunk_filter".',
-                v_task->>'task_name';
+        IF NOT (CASE v_method
+                    WHEN 'hash'  THEN strpos(v_args, '$chunk_filter') > 0
+                    ELSE strpos(v_args, '$range_start') > 0 AND strpos(v_args, '$range_end') > 0
+                END)
+           AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_proc p
+                WHERE p.proname = split_part(v_task->>'call_fn', '.', 2)
+                  AND p.pronamespace = (SELECT oid FROM pg_namespace
+                                        WHERE nspname = split_part(v_task->>'call_fn', '.', 1))
+                  AND p.prosrc ~* ('pgflow\s*\.\s*' || CASE v_method WHEN 'hash' THEN 'in_chunk' ELSE 'chunk_window' END || '\s*\('))
+        THEN
+            RAISE EXCEPTION 'DAG Spec Error: task "%" usa chunking % mas não recebe o chunk: o corpo de "%" não chama %, e call_args não contém %.',
+                v_task->>'task_name', v_method, v_task->>'call_fn',
+                CASE v_method WHEN 'hash' THEN 'pgflow.in_chunk(<coluna>)' ELSE 'pgflow.chunk_window()' END,
+                CASE v_method WHEN 'hash' THEN '"$chunk_filter"' ELSE '"$range_start" e "$range_end"' END
+                USING HINT = CASE v_method
+                    WHEN 'hash' THEN 'Filtre as linhas com WHERE pgflow.in_chunk(<coluna>) na própria rotina.'
+                    ELSE 'Filtre as linhas com WHERE <timestamp> <@ pgflow.chunk_window() na própria rotina.' END;
         END IF;
-        IF v_method = 'range' AND (strpos(v_args, '$range_start') = 0 OR strpos(v_args, '$range_end') = 0) THEN
-            RAISE EXCEPTION 'DAG Spec Error: task "%" usa chunking range mas call_args não contém "$range_start" e "$range_end".',
+        IF v_method = 'hash' AND strpos(v_args, '$chunk_filter') > 0 AND NOT v_cfg ? 'column' THEN
+            RAISE EXCEPTION 'DAG Spec Error: chunk_config da task "%" exige "column" (texto) com o token "$chunk_filter".',
                 v_task->>'task_name';
         END IF;
 

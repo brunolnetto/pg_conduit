@@ -11,7 +11,8 @@
 -- Redeploy com chunking do critical path
 -- snapshot_clientes (varejo_dimensoes) e acumular_atividade (varejo_vendas) são
 -- particionadas em 4 chunks paralelos por hash de cliente_id. A task original é
--- substituída pelos chunks: bump MAJOR calculado pelo motor.
+-- substituída pelos chunks: bump MAJOR calculado pelo motor. As procedures não mudam:
+-- já filtram com pgflow.in_chunk(cliente_id), então o manifest só declara chunk_config.
 -- ==============================================================================
 CALL pgflow.deploy('{
     "name": "varejo_dimensoes",
@@ -19,8 +20,7 @@ CALL pgflow.deploy('{
     "allow_disconnected": true,
     "tasks": [
     {"task_name": "snapshot_clientes", "call_fn": "varejo.proc_snapshot_clientes",
-     "call_args": ["$1", "$chunk_filter"],
-     "chunk_config": {"column": "cliente_id", "buckets": 4, "method": "hash"}},
+     "chunk_config": {"buckets": 4, "method": "hash"}},
     {"task_name": "upsert_clientes_scd1", "call_fn": "varejo.proc_upsert_clientes_scd1"},
     {"task_name": "upsert_clientes_scd2", "call_fn": "varejo.proc_upsert_clientes_scd2"},
     {"task_name": "reconciliar_scd2", "call_fn": "varejo.proc_reconciliar_scd2",
@@ -36,9 +36,8 @@ CALL pgflow.deploy('{
     {"task_name": "ingestao_fato_vendas", "call_fn": "varejo.proc_ingestao_fato_vendas",
      "max_retries": 1, "retry_delay_seconds": 10},
     {"task_name": "acumular_atividade", "call_fn": "varejo.proc_acumular_atividade",
-     "call_args": ["$1", "$chunk_filter"],
      "dependencies": ["ingestao_fato_vendas"],
-     "chunk_config": {"column": "cliente_id", "buckets": 4, "method": "hash"}},
+     "chunk_config": {"buckets": 4, "method": "hash"}},
     {"task_name": "acumular_vendas_mes", "call_fn": "varejo.proc_acumular_vendas_mensal",
      "dependencies": ["acumular_atividade"]},
     {"task_name": "ingestao_gold_diaria", "call_fn": "varejo.proc_ingestao_gold_diaria",

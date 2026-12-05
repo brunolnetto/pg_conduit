@@ -55,15 +55,15 @@ expect_value "task com dependência órfã não foi executada" "0" \
 section "P0.3 chunk_config"
 expect_error "method desconhecido é recusado" 'chunk_config.method da task "t_cb" inválido: "hashh"' \
     "$(deploy_sql "$(spec t_chunk_bad '[{"task_name":"t_cb","call_fn":"pgflow_test.com_filtro","call_args":["$1","$chunk_filter"],"chunk_config":{"column":"x","method":"hashh","buckets":2}}]')")"
-expect_error "hash sem \$chunk_filter nos call_args é recusado" 'não contém "\$chunk_filter"' \
+expect_error "hash sem \$chunk_filter nem pgflow.in_chunk no corpo é recusado" 'não chama pgflow.in_chunk\(<coluna>\), e call_args não contém "\$chunk_filter"' \
     "$(deploy_sql "$(spec t_chunk_bad '[{"task_name":"t_cb","call_fn":"pgflow_test.ok","chunk_config":{"column":"x","method":"hash","buckets":2}}]')")"
-expect_error "range (padrão) sem \$range_start/\$range_end é recusado" 'não contém "\$range_start" e "\$range_end"' \
+expect_error "range (padrão) sem tokens nem pgflow.chunk_window no corpo é recusado" 'não chama pgflow.chunk_window\(\), e call_args não contém "\$range_start" e "\$range_end"' \
     "$(deploy_sql "$(spec t_chunk_bad '[{"task_name":"t_cb","call_fn":"pgflow_test.ok","chunk_config":{"column":"x","buckets":2}}]')")"
 expect_error "buckets fora do intervalo é recusado" 'buckets da task "t_cb" deve estar entre 2 e 64' \
     "$(deploy_sql "$(spec t_chunk_bad '[{"task_name":"t_cb","call_fn":"pgflow_test.com_filtro","call_args":["$1","$chunk_filter"],"chunk_config":{"column":"x","method":"hash","buckets":1}}]')")"
 expect_error "chave desconhecida em chunk_config é recusada" 'chave\(s\) desconhecida\(s\) em chunk_config da task "t_cb": colum' \
     "$(deploy_sql "$(spec t_chunk_bad '[{"task_name":"t_cb","call_fn":"pgflow_test.com_filtro","call_args":["$1","$chunk_filter"],"chunk_config":{"colum":"x","method":"hash"}}]')")"
-expect_error "chunk_config sem column é recusado" 'exige "column"' \
+expect_error "chunk_config sem column é recusado com o token \$chunk_filter" 'exige "column" \(texto\) com o token' \
     "$(deploy_sql "$(spec t_chunk_bad '[{"task_name":"t_cb","call_fn":"pgflow_test.com_filtro","call_args":["$1","$chunk_filter"],"chunk_config":{"method":"hash"}}]')")"
 expect_ok "deploy + run com chunking hash" "$(deploy_sql "$(spec t_chunk_hash '[{"task_name":"t_ch","call_fn":"pgflow_test.com_filtro","call_args":["$1","$chunk_filter"],"chunk_config":{"column":"id","method":"hash","buckets":3}}]')")"
 expect_ok "run hash" "CALL dag_engine.proc_run_dag('t_chunk_hash', '2024-01-01', false)"

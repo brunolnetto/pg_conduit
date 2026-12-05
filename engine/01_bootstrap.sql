@@ -124,10 +124,12 @@ BEGIN
         WHERE oid = p_call_fn::regproc;
     END IF;
 
-    -- Constrói predicado de hash modular se method=hash
+    -- Constrói predicado de hash modular se method=hash (token $chunk_filter, que exige
+    -- "column"; sem ela a rotina filtra sozinha com pgflow.in_chunk)
     IF p_chunk_index IS NOT NULL
        AND p_chunk_config IS NOT NULL
        AND (p_chunk_config->>'method') = 'hash'
+       AND p_chunk_config ? 'column'
     THEN
         v_column  := p_chunk_config->>'column';
         v_buckets := (p_chunk_config->>'buckets')::INT;

@@ -197,6 +197,52 @@ BEGIN
 END;
 $$;
 
+-- Chunking sem SQL dinâmico: numa task com chunk_config, fn_bgw_task define o chunk
+-- corrente na sessão (pgflow.chunk_index, pgflow.chunk_buckets, pgflow.chunk_method) e a
+-- rotina filtra as próprias linhas com SQL estático, sem mudar de assinatura:
+--   ... WHERE pgflow.in_chunk(cliente_id)         -- method "hash"
+--   ... WHERE ts <@ pgflow.chunk_window()         -- method "range"
+-- O deploy exige a chamada direta no corpo da rotina (ou os tokens em call_args).
+--
+-- in_chunk: o mesmo predicado do token $chunk_filter, (hashtext(v::text) & 2147483647)
+-- % buckets = index, exceto que valor NULL cai no chunk 0 (com o token, NULL não caía
+-- em nenhum chunk); true fora de um chunk hash. SQL simples e STABLE: o planner a
+-- expande na consulta (inline). Custo medido: ~0,2 µs por linha acima do predicado
+-- literal (as 3 leituras de configuração são por linha), pequeno perto do trabalho
+-- de uma task.
+CREATE OR REPLACE FUNCTION pgflow.in_chunk(value anyelement)
+RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+    SELECT CASE
+        WHEN current_setting('pgflow.chunk_method', true) IS DISTINCT FROM 'hash' THEN TRUE
+        ELSE (COALESCE(hashtext(value::TEXT), 0) & 2147483647)
+             % current_setting('pgflow.chunk_buckets')::INT = current_setting('pgflow.chunk_index')::INT
+    END;
+$$;
+
+-- chunk_window: janela semiaberta [início, fim) do chunk "range" dentro do dia da run
+-- (o dia dividido em buckets faixas contíguas); fora de um chunk range, o dia inteiro
+-- de pgflow.run_date() (fora de uma run: ERROR, como run_date()).
+CREATE OR REPLACE FUNCTION pgflow.chunk_window()
+RETURNS TSRANGE LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_day     TIMESTAMP := pgflow.run_date()::TIMESTAMP;
+    v_index   INT;
+    v_buckets INT;
+    v_step    INTERVAL;
+BEGIN
+    IF current_setting('pgflow.chunk_method', true) IS DISTINCT FROM 'range' THEN
+        RETURN tsrange(v_day, v_day + INTERVAL '1 day', '[)');
+    END IF;
+    v_index   := current_setting('pgflow.chunk_index')::INT;
+    v_buckets := current_setting('pgflow.chunk_buckets')::INT;
+    v_step    := INTERVAL '1 day' / v_buckets;
+    RETURN tsrange(v_day + v_step * v_index,
+                   CASE WHEN v_index = v_buckets - 1 THEN v_day + INTERVAL '1 day'
+                        ELSE v_day + v_step * (v_index + 1) END,
+                   '[)');
+END;
+$$;
+
 -- ------------------------------------------------------------------------------
 -- Consulta
 -- ------------------------------------------------------------------------------
@@ -375,6 +421,12 @@ COMMENT ON FUNCTION pgflow.run_date() IS
 COMMENT ON FUNCTION pgflow.prev_run_date(DATE) IS
     'Data agendada anterior a d (padrão: pgflow.run_date()), pelo schedule da versão da run ou, '
     'num DAG filho sem schedule, do orquestrador que o disparou. Sem schedule ou fora de uma run: d - 1.';
+COMMENT ON FUNCTION pgflow.in_chunk(anyelement) IS
+    'Chamada de dentro de uma task com chunk_config method "hash": true se value pertence ao chunk '
+    'corrente ((hashtext(value::text) & 2147483647) % buckets = index; NULL cai no chunk 0). Fora de um chunk hash: true.';
+COMMENT ON FUNCTION pgflow.chunk_window() IS
+    'Chamada de dentro de uma task com chunk_config method "range": janela semiaberta [início, fim) '
+    'do chunk corrente no dia da run. Fora de um chunk range: o dia inteiro de pgflow.run_date().';
 COMMENT ON FUNCTION pgflow.mermaid(TEXT, INT) IS
     'Diagrama Mermaid (flowchart) do DAG; version_id renderiza uma versão histórica.';
 COMMENT ON FUNCTION pgflow.diff_versions(INT, INT) IS

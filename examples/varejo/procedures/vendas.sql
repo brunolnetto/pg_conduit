@@ -4,7 +4,7 @@
 -- Fato de vendas, acumuladas, arrays mensais, OBT diária e marts de retenção.
 --
 --   ingestao_fato_vendas   → varejo.proc_ingestao_fato_vendas(date)
---   acumular_atividade     → varejo.proc_acumular_atividade(date, filter)
+--   acumular_atividade     → varejo.proc_acumular_atividade(date)
 --   acumular_vendas_mes    → varejo.proc_acumular_vendas_mensal(date)
 --   ingestao_gold_diaria   → varejo.proc_ingestao_gold_diaria(date)
 --
@@ -93,59 +93,59 @@ CREATE TABLE varejo.fct_atividade_acum (
 );
 
 -- Ontem = data agendada anterior (pgflow.prev_run_date): o dia anterior num schedule
--- diário; fora de uma run, p_data_hoje - 1.
+-- diário; fora de uma run, p_data_hoje - 1. Pronta para chunking hash
+-- (tour/05_chunking.sql): pgflow.in_chunk(cliente_id) deixa passar só os clientes do
+-- chunk corrente, e é true quando a task não é particionada.
 DROP PROCEDURE IF EXISTS varejo.proc_acumular_atividade(DATE, DATE);
 DROP PROCEDURE IF EXISTS varejo.proc_acumular_atividade(DATE, DATE, TEXT);
-CREATE OR REPLACE PROCEDURE varejo.proc_acumular_atividade(p_data_hoje DATE, p_filter TEXT DEFAULT '')
+DROP PROCEDURE IF EXISTS varejo.proc_acumular_atividade(DATE, TEXT);
+CREATE OR REPLACE PROCEDURE varejo.proc_acumular_atividade(p_data_hoje DATE)
 LANGUAGE plpgsql
 AS $$
 DECLARE
     v_data_ontem DATE := pgflow.prev_run_date(p_data_hoje);
-    v_where TEXT := CASE WHEN p_filter <> '' THEN ' AND (' || p_filter || ')' ELSE '' END;
+    v_n          BIGINT;
 BEGIN
-    EXECUTE format($sql$
-        WITH yesterday AS (
-            SELECT cliente_id, datas_atividade, activity_bitmap_32d, activity_bitmap_32m
-            FROM varejo.fct_atividade_acum
-            WHERE data_snapshot = %L::DATE %s
-        ),
-        today AS (
-            SELECT DISTINCT c.cliente_id, f.data_venda AS data_evento
-            FROM varejo.fato_vendas f
-            JOIN varejo.dim_cliente_type2 c ON c.cliente_sk = f.cliente_sk
-            WHERE f.data_venda = %L::DATE %s
-        ),
-        merged AS (
-            SELECT
-                COALESCE(y.cliente_id, t.cliente_id) AS cliente_id,
-                %L::DATE                             AS data_snapshot,
-                CASE
-                    WHEN t.cliente_id IS NOT NULL
-                    THEN array_append(COALESCE(y.datas_atividade, ARRAY[]::DATE[]), t.data_evento)
-                    ELSE COALESCE(y.datas_atividade, ARRAY[]::DATE[])
-                END AS datas_atividade,
-                varejo.shift_activity_bitmap(y.activity_bitmap_32d, t.cliente_id IS NOT NULL) AS activity_bitmap_32d,
-                (CASE WHEN EXTRACT(month FROM %L::DATE) != EXTRACT(month FROM %L::DATE)
-                      THEN COALESCE(y.activity_bitmap_32m, 0::BIGINT) >> 1
-                      ELSE COALESCE(y.activity_bitmap_32m, 0::BIGINT)
-                 END) | CASE WHEN t.cliente_id IS NOT NULL THEN (1::BIGINT << 31) ELSE 0::BIGINT END AS activity_bitmap_32m
-            FROM yesterday y
-            FULL OUTER JOIN today t ON y.cliente_id = t.cliente_id
-        )
-        INSERT INTO varejo.fct_atividade_acum
-            (cliente_id, data_snapshot, datas_atividade, activity_bitmap_32d, activity_bitmap_32m)
-        SELECT cliente_id, data_snapshot, datas_atividade, activity_bitmap_32d, activity_bitmap_32m
-        FROM merged
-        ON CONFLICT (cliente_id, data_snapshot) DO UPDATE SET
-            datas_atividade     = EXCLUDED.datas_atividade,
-            activity_bitmap_32d = EXCLUDED.activity_bitmap_32d,
-            activity_bitmap_32m = EXCLUDED.activity_bitmap_32m
-    $sql$,
-        v_data_ontem, v_where,
-        p_data_hoje,  v_where,
-        p_data_hoje,
-        p_data_hoje, v_data_ontem
-    );
+    WITH yesterday AS (
+        SELECT cliente_id, datas_atividade, activity_bitmap_32d, activity_bitmap_32m
+        FROM varejo.fct_atividade_acum
+        WHERE data_snapshot = v_data_ontem
+          AND pgflow.in_chunk(cliente_id)
+    ),
+    today AS (
+        SELECT DISTINCT c.cliente_id, f.data_venda AS data_evento
+        FROM varejo.fato_vendas f
+        JOIN varejo.dim_cliente_type2 c ON c.cliente_sk = f.cliente_sk
+        WHERE f.data_venda = p_data_hoje
+          AND pgflow.in_chunk(c.cliente_id)
+    ),
+    merged AS (
+        SELECT
+            COALESCE(y.cliente_id, t.cliente_id) AS cliente_id,
+            p_data_hoje                          AS data_snapshot,
+            CASE
+                WHEN t.cliente_id IS NOT NULL
+                THEN array_append(COALESCE(y.datas_atividade, ARRAY[]::DATE[]), t.data_evento)
+                ELSE COALESCE(y.datas_atividade, ARRAY[]::DATE[])
+            END AS datas_atividade,
+            varejo.shift_activity_bitmap(y.activity_bitmap_32d, t.cliente_id IS NOT NULL) AS activity_bitmap_32d,
+            (CASE WHEN EXTRACT(month FROM p_data_hoje) != EXTRACT(month FROM v_data_ontem)
+                  THEN COALESCE(y.activity_bitmap_32m, 0::BIGINT) >> 1
+                  ELSE COALESCE(y.activity_bitmap_32m, 0::BIGINT)
+             END) | CASE WHEN t.cliente_id IS NOT NULL THEN (1::BIGINT << 31) ELSE 0::BIGINT END AS activity_bitmap_32m
+        FROM yesterday y
+        FULL OUTER JOIN today t ON y.cliente_id = t.cliente_id
+    )
+    INSERT INTO varejo.fct_atividade_acum
+        (cliente_id, data_snapshot, datas_atividade, activity_bitmap_32d, activity_bitmap_32m)
+    SELECT cliente_id, data_snapshot, datas_atividade, activity_bitmap_32d, activity_bitmap_32m
+    FROM merged
+    ON CONFLICT (cliente_id, data_snapshot) DO UPDATE SET
+        datas_atividade     = EXCLUDED.datas_atividade,
+        activity_bitmap_32d = EXCLUDED.activity_bitmap_32d,
+        activity_bitmap_32m = EXCLUDED.activity_bitmap_32m;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
 

@@ -237,6 +237,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Run date, from inside a task (error outside a run) | `pgflow.run_date()` |
 | Previous scheduled date, from inside a task | `pgflow.prev_run_date(d DEFAULT pgflow.run_date())` |
 | Current run / DAG, from inside a task (NULL outside a run) | `pgflow.run_id()`, `pgflow.dag_name()` |
+| Filter the current chunk, from inside a chunked task | `pgflow.in_chunk(value)`, `pgflow.chunk_window()` |
 
 | Query | Returns |
 |---|---|
@@ -260,9 +261,8 @@ CALL pgflow.deploy('{
      "call_args": ["$1", {"literal": "full"}],
      "dependencies": ["sales_extract"], "max_retries": 2, "retry_delay_seconds": 10},
     {"task_name": "sales_by_customer", "call_fn": "sales.aggregate",
-     "call_args": ["$1", "$chunk_filter"],
      "dependencies": ["sales_load"],
-     "chunk_config": {"column": "customer_id", "method": "hash", "buckets": 4}}
+     "chunk_config": {"method": "hash", "buckets": 4}}
   ]
 }', 'initial deploy');
 
@@ -281,7 +281,7 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 | `tasks[].dependencies` | names of tasks of the same DAG |
 | `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
 | `tasks[].layer` | layer shown in the diagrams (`pgflow.mermaid`, `vw_topological_sort`). Precedence, the same for the active version and historical ones: `layer` → the layer of the table the task writes (`dag_engine.table_layer_registry`) → `ORCHESTRATION`. `Bronze`/`Silver`/`Gold`/`Semantic` are matched case-insensitively; other values are kept as written. Set it only to override the registry. `medallion_layer` is a deprecated synonym (accepted with a `WARNING`; both with different values is an error) |
-| `tasks[].chunk_config` | `{"column", "buckets" (2–64, default 4), "method": "hash" \| "range"}`. `hash` passes `$chunk_filter` (a predicate); `range` (default) passes `$range_start`/`$range_end`, contiguous inclusive windows covering the whole day |
+| `tasks[].chunk_config` | `{"buckets" (2–64, default 4), "method": "hash" \| "range" (default)}`: the task runs as N parallel chunks. The routine filters its own rows with `pgflow.in_chunk(<column>)` (`hash`) or `<timestamp> <@ pgflow.chunk_window()` (`range`), see [Chunking](#chunking). The older form still works: `$chunk_filter` (needs `"column"`) or `$range_start`/`$range_end` in `call_args` |
 
 ### Validation happens at deploy time
 
@@ -297,7 +297,8 @@ anything, and reject with a message naming the task and the fix:
   owned by another DAG, cycles, disconnected graphs;
 - DAG of DAGs tasks whose child DAG does not exist, that trigger their own DAG or close
   a cycle across DAGs, and `pgflow.trigger_dag` calls without a literal child DAG;
-- invalid `chunk_config`, or `call_args` without the method's token;
+- invalid `chunk_config`, or a chunked task whose routine does not receive the chunk (no
+  direct call to `pgflow.in_chunk` / `pgflow.chunk_window` in its body, and no token in `call_args`);
 - an invalid `schedule` (checked even without pg_cron).
 
 A redeploy that changes nothing (or only task order, explicit defaults or `trigger` written
@@ -397,6 +398,33 @@ END $$;
   weekdays schedule. A child DAG without a schedule uses the schedule of the orchestrator
   that triggered it. With no schedule, or outside a run, it is `d - 1`.
 - `pgflow.run_id()` and `pgflow.dag_name()` identify the current run (NULL outside one).
+
+### Chunking
+
+With `chunk_config`, a task runs as N parallel sub-tasks (`<task>_chunk_<i>`), and each
+one sees its chunk in the session. The routine keeps its signature and filters with
+static SQL:
+
+```sql
+CREATE PROCEDURE sales.aggregate(p_date DATE) LANGUAGE sql AS $$
+    INSERT INTO sales.by_customer
+    SELECT customer_id, sum(amount) FROM sales.fact
+    WHERE sale_date = p_date AND pgflow.in_chunk(customer_id)   -- "method": "hash"
+    GROUP BY customer_id
+$$;
+--  ... WHERE sold_at <@ pgflow.chunk_window()                  -- "method": "range"
+```
+
+- `pgflow.in_chunk(value)`: true when `value` belongs to the current hash chunk
+  (`(hashtext(value::text) & 2147483647) % buckets = index`; NULL goes to chunk 0). Outside
+  a hash chunk it is true, so the same routine works unchunked.
+- `pgflow.chunk_window()`: the chunk's half-open window `[start, end)` within the run date
+  (the day split into `buckets` contiguous slices). Outside a range chunk, the whole run date.
+- The deploy requires a direct call to the method's function in the routine body (or the
+  tokens in `call_args`): a routine that delegates to another function is refused, since
+  accepting it unfiltered would make every chunk process everything.
+- `in_chunk` is inlined by the planner; it costs about 0.2 µs per row more than the literal
+  predicate (it reads the chunk from the session on each row).
 
 ### Volume telemetry
 

@@ -3,7 +3,7 @@
 -- ==============================================================================
 -- Dimensões de clientes e produtos derivadas do raw (origem_*) de setup.sql.
 --
---   snapshot_clientes      → varejo.proc_snapshot_clientes(date, filter)
+--   snapshot_clientes      → varejo.proc_snapshot_clientes(date)
 --   upsert_clientes_scd1   → varejo.proc_upsert_clientes_scd1()
 --   upsert_clientes_scd2   → varejo.proc_upsert_clientes_scd2(date)
 --   reconciliar_scd2       → varejo.proc_reconciliar_scd2(date)
@@ -151,26 +151,26 @@ CREATE TABLE varejo.cliente_snapshot_diario (
 
 -- Procedure Incremental: Captura o estado atual do OLTP como uma "foto" do dia.
 -- Idempotente via ON CONFLICT (reprocessar o dia = sobrescrever a foto).
--- O overload de 1 argumento é removido para evitar ambiguidade com a versão
--- que aceita p_filter (usada pelo motor de DAG para hash chunking).
-DROP PROCEDURE IF EXISTS varejo.proc_snapshot_clientes(DATE);
-CREATE OR REPLACE PROCEDURE varejo.proc_snapshot_clientes(p_data DATE, p_filter TEXT DEFAULT '')
+-- Pronta para chunking hash (tour/05_chunking.sql): pgflow.in_chunk(cliente_id) deixa
+-- passar só os clientes do chunk corrente, e é true quando a task não é particionada.
+DROP PROCEDURE IF EXISTS varejo.proc_snapshot_clientes(DATE, TEXT);
+CREATE OR REPLACE PROCEDURE varejo.proc_snapshot_clientes(p_data DATE)
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
-    EXECUTE format(
-        'INSERT INTO varejo.cliente_snapshot_diario
-             (cliente_id, data_snapshot, nome, estado, segmento)
-         SELECT cliente_id, %L, nome, estado, segmento
-         FROM varejo.origem_cliente
-         %s
-         ON CONFLICT (cliente_id, data_snapshot) DO UPDATE SET
-             nome     = EXCLUDED.nome,
-             estado   = EXCLUDED.estado,
-             segmento = EXCLUDED.segmento',
-        p_data,
-        CASE WHEN p_filter <> '' THEN 'WHERE ' || p_filter ELSE '' END
-    );
+    INSERT INTO varejo.cliente_snapshot_diario
+        (cliente_id, data_snapshot, nome, estado, segmento)
+    SELECT cliente_id, p_data, nome, estado, segmento
+    FROM varejo.origem_cliente
+    WHERE pgflow.in_chunk(cliente_id)
+    ON CONFLICT (cliente_id, data_snapshot) DO UPDATE SET
+        nome     = EXCLUDED.nome,
+        estado   = EXCLUDED.estado,
+        segmento = EXCLUDED.segmento;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
 
