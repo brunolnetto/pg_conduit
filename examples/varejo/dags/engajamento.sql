@@ -6,15 +6,13 @@
 -- ==============================================================================
 
 -- Engajamento: fato de atividade e tabela cumulativa (Yesterday + Today)
-CALL pgflow.deploy('{
-    "name": "varejo_engajamento",
-    "description": "Fato de atividade de clientes e tabela cumulativa de engajamento",
-    "tasks": [
-    {"task_name": "derivar_usuarios_dim", "call_fn": "engajamento.proc_derivar_usuarios_dim"},
-    {"task_name": "derivar_atividade_fato", "call_fn": "engajamento.proc_derivar_atividade_fato"},
-    {"task_name": "acumular_atividade_usuario", "call_fn": "engajamento.proc_acumular_atividade",
-     "dependencies": ["derivar_atividade_fato"]},
-    {"task_name": "engajamento_por_segmento", "call_fn": "engajamento.proc_engajamento_por_segmento",
-     "dependencies": ["derivar_usuarios_dim", "acumular_atividade_usuario"]}
-    ]
-}', 'Spec inicial — engajamento do varejo');
+CALL pgflow.deploy(pgflow.dag('varejo_engajamento',
+    description => 'Fato de atividade de clientes e tabela cumulativa de engajamento',
+    tasks => ARRAY[
+        pgflow.task('derivar_usuarios_dim', 'engajamento.proc_derivar_usuarios_dim'),
+        pgflow.task('derivar_atividade_fato', 'engajamento.proc_derivar_atividade_fato'),
+        pgflow.task('acumular_atividade_usuario', 'engajamento.proc_acumular_atividade',
+            depends_on => '{derivar_atividade_fato}'),
+        pgflow.task('engajamento_por_segmento', 'engajamento.proc_engajamento_por_segmento',
+            depends_on => '{derivar_usuarios_dim,acumular_atividade_usuario}')]),
+    'Spec inicial — engajamento do varejo');

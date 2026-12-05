@@ -236,6 +236,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 |---|---|
 | Write a task routine (signature, idempotency, volume, chunking) | see [Writing a task](#writing-a-task) |
 | Validate and publish a manifest (automatic semver) | `CALL pgflow.deploy(spec jsonb, summary text DEFAULT NULL)` |
+| Build the manifest in SQL instead of JSON | `pgflow.dag(name, tasks => ARRAY[pgflow.task(...), pgflow.trigger(...)], contracts => ARRAY[pgflow.contract(...)])`, see [Writing the manifest in SQL](#writing-the-manifest-in-sql) |
 | Dry-run validation, writes nothing | `SELECT pgflow.validate_spec(spec jsonb)` |
 | Run one date (default: yesterday) | `CALL pgflow.run(dag_name, run_date, show_progress => false, raise_on_failure => true)` |
 | Backfill a range (inclusive) | `CALL pgflow.catchup(dag_name, date_from, date_to, show_progress => false, version_id => NULL)` |
@@ -306,6 +307,81 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 | `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
 | `tasks[].layer` | layer shown in the diagrams (`pgflow.mermaid`, `vw_topological_sort`). Precedence, the same for the active version and historical ones: `layer` → the layer of the table the task writes (`dag_engine.table_layer_registry`) → `ORCHESTRATION`. `Bronze`/`Silver`/`Gold`/`Semantic` are matched case-insensitively; other values are kept as written. Set it only to override the registry. `medallion_layer` is a deprecated synonym (accepted with a `WARNING`; both with different values is an error) |
 | `tasks[].chunk_config` | `{"buckets" (2–64, default 4), "method": "hash" \| "range" (default)}`: the task runs as N parallel chunks. The routine filters its own rows with `pgflow.in_chunk(<column>)` (`hash`) or `<timestamp> <@ pgflow.chunk_window()` (`range`), see [Chunking](#chunking). The older form still works: `$chunk_filter` (needs `"column"`) or `$range_start`/`$range_end` in `call_args` |
+
+#### Writing the manifest in SQL
+
+`pgflow.dag`, `pgflow.task`, `pgflow.trigger` and `pgflow.contract` build the same JSON
+from named parameters, so you don't write JSON inside a SQL string. They only assemble
+the manifest: each emits just the keys you pass, the JSON is still what gets versioned,
+and validation still happens at deploy. The same DAG written either way is the same
+version: deploying one over the other reports `Spec idêntico ao ativo` and creates nothing.
+
+<table>
+<tr><th>JSON</th><th>SQL</th></tr>
+<tr><td>
+
+```sql
+CALL pgflow.deploy('{
+  "name": "daily_sales",
+  "schedule": "0 2 * * *",
+  "tasks": [
+    {"task_name": "sales_extract",
+     "call_fn": "sales.extract"},
+    {"task_name": "sales_load",
+     "call_fn": "sales.load",
+     "dependencies": ["sales_extract"],
+     "max_retries": 2},
+    {"task_name": "run_reports",
+     "trigger": "reports_daily",
+     "dependencies": ["sales_load"]}
+  ],
+  "contracts": [
+    {"table": "sales.fact_sales",
+     "partition": "sale_date",
+     "unique": ["sale_id"],
+     "rows": {"min": 1}}
+  ]
+}');
+```
+
+</td><td>
+
+```sql
+CALL pgflow.deploy(pgflow.dag('daily_sales',
+  schedule => '0 2 * * *',
+  tasks => ARRAY[
+    pgflow.task('sales_extract',
+                'sales.extract'),
+    pgflow.task('sales_load', 'sales.load',
+      depends_on => '{sales_extract}',
+      retries => 2),
+    pgflow.trigger('run_reports',
+                   'reports_daily',
+      depends_on => '{sales_load}')],
+  contracts => ARRAY[
+    pgflow.contract('sales.fact_sales',
+      partition => 'sale_date',
+      unique_key => '{sale_id}',
+      rows => '{"min": 1}')]));
+```
+
+</td></tr>
+</table>
+
+Parameters are named after the manifest keys, except where SQL needs another name:
+
+| Function | Parameter | Manifest key |
+|---|---|---|
+| `pgflow.task`, `pgflow.trigger` | `depends_on text[]` | `dependencies` |
+| `pgflow.task`, `pgflow.trigger` | `retries` | `max_retries` |
+| `pgflow.trigger` | `dag` (2nd argument) | `trigger` |
+| `pgflow.contract` | `table_name` (1st argument) | `table` |
+| `pgflow.contract` | `unique_key text[]` | `unique` |
+
+Nested values stay JSON: `call_args`, `chunk_config`, and the contract's `columns`,
+`rows`, `volume`, `freshness` and `expressions`. All the DAGs in `examples/` are written
+this way. A test derives the keys from the lists the deploy accepts, so a new manifest
+key without a parameter fails the suite.
 
 ### Validation happens at deploy time
 
