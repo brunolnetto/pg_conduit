@@ -59,8 +59,8 @@ run_diagnostico() {
 }
 
 # Falha cedo, com orientação, se o banco não responde. Caso comum: ambiente criado
-# antes de uma troca de nomes (container pgflow_postgres, do tempo em que o projeto se
-# chamava pgflow, ou curso_modelagem_postgres, banco curso_modelagem, usuário aluno). Veja "Upgrading an existing environment" no README.
+# antes da troca de nomes (container curso_modelagem_postgres, banco curso_modelagem,
+# usuário aluno). Veja "Upgrading an existing environment" no README.
 check_connection() {
     local out
     if out=$(echo "SELECT 1" | $PSQL -X -q -At 2>&1); then return 0; fi
@@ -70,7 +70,7 @@ check_connection() {
         echo "     → O volume foi criado com os nomes antigos (usuário aluno, banco curso_modelagem)."
         echo "       Recrie o ambiente: docker compose up -d --build (veja "Upgrading" no README)"
     elif grep -q 'No such container' <<<"$out" \
-         && old=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -xE 'pgflow_postgres|curso_modelagem_postgres'); then
+         && old=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -x curso_modelagem_postgres); then
         echo "     → Container antigo ($old) encontrado; o atual é conduit_postgres."
         echo "       Recrie o ambiente: docker compose up -d --build (veja "Upgrading" no README)"
     elif grep -qiE 'docker API|docker daemon|response from daemon|Cannot connect' <<<"$out"; then

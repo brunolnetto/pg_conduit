@@ -134,31 +134,6 @@ To re-run initialization from scratch: `docker compose down -v && docker compose
 
 ### Upgrading an existing environment
 
-#### From pgflow
-
-This project was called **pgflow** until December 2026; it was renamed to avoid clashing
-with other PostgreSQL projects of the same name. The public API moved from the `pgflow`
-schema to `conduit` (`pgflow.deploy` → `conduit.deploy`, and so on), the runtime GUCs
-from `pgflow.*` to `conduit.*`, the entry point from `pgflow_engine.sql` to
-`pg_conduit.sql`, and the Docker names from `pgflow` to `conduit` (container
-`conduit_postgres`, database and user `conduit`, volume `<project>_conduit_data`).
-
-With Docker, `docker compose up -d --build` creates a **fresh** environment next to the
-old `pgflow_postgres` (the examples rebuild themselves from their raw seeds). For a
-database you want to keep, upgrade it in place:
-
-```bash
-psql -v ON_ERROR_STOP=1 -f pg_conduit.sql                   # creates the conduit schema
-psql -v ON_ERROR_STOP=1 -f scripts/migrate_from_pgflow.sql  # one-time migration
-```
-
-The migration rewrites `pgflow.trigger_dag` in the stored specs, tasks and run history
-(redeploying the converted manifest then reports an identical spec, no new version),
-drops the `pgflow` schema and warns about every routine of yours that still calls
-`pgflow.*` (`report_rows`, `in_chunk`, `run_date`...): recreate those with `conduit.*`.
-
-#### From curso_modelagem
-
 Older checkouts created the container `curso_modelagem_postgres` (database
 `curso_modelagem`, user `aluno`) on the volume `<project>_postgres_data`. The volume is
 now `<project>_conduit_data` (`<project>` is the compose project name, by default the
