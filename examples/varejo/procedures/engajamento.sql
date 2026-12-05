@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS engajamento.engajamento_diario (
 
 CREATE OR REPLACE PROCEDURE engajamento.proc_derivar_usuarios_dim()
 LANGUAGE plpgsql AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
     INSERT INTO engajamento.usuarios_dim AS tgt (usuario_id, nome, segmento)
     SELECT src.cliente_id, src.nome, src.segmento
@@ -58,12 +60,16 @@ BEGIN
     ON CONFLICT (usuario_id) DO UPDATE
         SET nome = EXCLUDED.nome, segmento = EXCLUDED.segmento
         WHERE ROW(tgt.nome, tgt.segmento) IS DISTINCT FROM ROW(EXCLUDED.nome, EXCLUDED.segmento);
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
 
 -- APPEND incremental da fato: só o dia processado (delete + insert = idempotente)
 CREATE OR REPLACE PROCEDURE engajamento.proc_derivar_atividade_fato(p_data DATE)
 LANGUAGE plpgsql AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
     DELETE FROM engajamento.usuarios_atividade_fato WHERE data_evento = p_data;
 
@@ -71,6 +77,8 @@ BEGIN
     SELECT DISTINCT v.cliente_id, v.data_venda
     FROM varejo.origem_venda v
     WHERE v.data_venda = p_data;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
 
@@ -79,6 +87,7 @@ $$;
 CREATE OR REPLACE PROCEDURE engajamento.proc_acumular_atividade(p_data_hoje DATE)
 LANGUAGE plpgsql AS $$
 DECLARE
+    v_n BIGINT;
     v_data_ontem DATE := pgflow.prev_run_date(p_data_hoje);
 BEGIN
     WITH yesterday AS (
@@ -111,12 +120,16 @@ BEGIN
     FROM merged
     ON CONFLICT (usuario_id, data_snapshot) DO UPDATE
         SET datas_atividade = EXCLUDED.datas_atividade;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
 
 -- Distribuição de engajamento materializada como camada Gold (O(1) sobre a acumulada)
 CREATE OR REPLACE PROCEDURE engajamento.proc_engajamento_por_segmento(p_data DATE)
 LANGUAGE plpgsql AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
     DELETE FROM engajamento.engajamento_diario WHERE data_snapshot = p_data;
 
@@ -136,5 +149,7 @@ BEGIN
     JOIN engajamento.usuarios_dim d ON d.usuario_id = a.usuario_id
     WHERE a.data_snapshot = p_data
     GROUP BY 1, 2, 3;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;

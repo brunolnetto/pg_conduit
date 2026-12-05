@@ -226,6 +226,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 
 | Action | Call |
 |---|---|
+| Write a task routine (signature, idempotency, volume, chunking) | see [Writing a task](#writing-a-task) |
 | Validate and publish a manifest (automatic semver) | `CALL pgflow.deploy(spec jsonb, summary text DEFAULT NULL)` |
 | Dry-run validation, writes nothing | `SELECT pgflow.validate_spec(spec jsonb)` |
 | Run one date (default: yesterday) | `CALL pgflow.run(dag_name, run_date, show_progress => false, raise_on_failure => true)` |
@@ -451,6 +452,61 @@ Throughput (`dag_engine.v_throughput_metrics`) and cross-task correlation
 (`dag_medallion.gold_cross_run_correlation`) are computed per DAG: one row per
 `(dag_name, run_date)`, and pairs only between tasks of the same DAG, so DAGs that run
 on the same day do not mix.
+
+### Writing a task
+
+A task is a procedure or function that the engine calls once per run date. The contract,
+in one place:
+
+```sql
+CREATE PROCEDURE sales.load_day(p_date DATE)          -- 1. one DATE parameter (or none)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_prev DATE := pgflow.prev_run_date(p_date);       -- 5. context, if needed
+    v_n    BIGINT;
+BEGIN
+    DELETE FROM sales.daily WHERE sale_date = p_date;  -- 2. idempotent: owns its date
+    INSERT INTO sales.daily
+    SELECT p_date, customer_id, sum(amount)
+    FROM sales.fact
+    WHERE sale_date = p_date AND pgflow.in_chunk(customer_id)   -- 6. only if chunked
+    GROUP BY customer_id;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);                   -- 4. volume
+END $$;                                                -- 3. no COMMIT / ROLLBACK
+```
+
+1. **Signature.** A procedure or function, schema-qualified, taking the run date as its
+   only parameter, or nothing. With one parameter `call_args` can be omitted (it defaults
+   to `["$1"]`; with none, to `[]`). Keeping the date as a parameter keeps the routine
+   callable by hand.
+2. **Idempotent.** Running the same date twice gives the same result: delete-then-insert
+   of the date, `ON CONFLICT ... DO UPDATE`, or `TRUNCATE` + insert for a full snapshot.
+   Retries, `clear_run` and `catchup` all rely on it.
+3. **No transaction control.** The task runs inside a function call: no `COMMIT` or
+   `ROLLBACK`. An error rolls back the whole attempt and triggers the retries; raise an
+   exception to fail the task (a validation task is just a routine that raises).
+4. **Volume.** Report the rows written with `pgflow.report_rows(n)` (it sums across calls),
+   or make the task a function returning the count. In `LANGUAGE sql`:
+   `WITH ins AS (INSERT ... RETURNING 1) SELECT pgflow.report_rows(count(*)) FROM ins;`.
+   See [Volume telemetry](#volume-telemetry).
+5. **Context.** `pgflow.run_date()`, `pgflow.prev_run_date()`, `pgflow.run_id()`,
+   `pgflow.dag_name()` ([Run context](#run-context)). Use `prev_run_date` instead of
+   `p_date - 1` for cumulative tables, so weekday schedules and backfills stay right.
+6. **Chunking.** A chunked task filters with `pgflow.in_chunk()` or `pgflow.chunk_window()`
+   ([Chunking](#chunking)). Chunks run in parallel with no order between them: each one
+   writes only its own slice, and nothing in a chunk may depend on another chunk's rows.
+7. **Shared tables.** Two tasks that write the same table must write disjoint slices
+   (e.g. one `tipo_relacao` each, as in `examples/social`), or depend on each other.
+   Otherwise their delete-then-insert steps race.
+
+**What the deploy checks** ([Validation happens at deploy time](#validation-happens-at-deploy-time)):
+the routine exists and accepts the arguments, the argument types match, a chunked routine
+calls the chunk functions, `trigger_dag` targets exist. It warns when the single parameter
+is not a date. **What it cannot check:** idempotency, transaction control inside the body,
+whether the volume is reported, and whether two tasks write overlapping slices. Those are
+the author's part of the contract; `examples/*/analise/verificacoes.sql` shows how to
+assert some of them after a run (e.g. that every writing task reported its volume).
 
 ---
 

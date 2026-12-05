@@ -45,6 +45,11 @@ examples/<domínio>/
   `scripts/setup_database.sql` antes de `pgflow_engine.sql`); DAGs depois dele, com os
   filhos antes do orquestrador, porque o deploy recusa `"trigger"` para DAG inexistente.
 - **`executar.sql` é um arquivo só:** cada passo depende do anterior.
+- **Cada procedure segue o contrato de task** do README principal
+  ([Writing a task](../README.md#writing-a-task)): a data da run como único parâmetro,
+  idempotente para a data, sem `COMMIT`, e com o volume escrito reportado por
+  `pgflow.report_rows` (as que só validam ou reconciliam não reportam).
+  `analise/verificacoes.sql` confere esse último ponto depois das runs.
 
 Pré-requisito comum: o motor (`pgflow_engine.sql`). Execute fora de transação:
 

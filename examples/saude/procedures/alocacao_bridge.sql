@@ -41,6 +41,8 @@ $$;
 -- A.2 Alocação com peso (sem ele o valor por diagnóstico inflaria)
 CREATE OR REPLACE PROCEDURE saude.proc_alocar_valor_bridge(p_data DATE)
 LANGUAGE plpgsql AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
     DELETE FROM saude.alocacao_bridge WHERE data_consulta = p_data;
 
@@ -55,5 +57,7 @@ BEGIN
     JOIN saude.dim_diagnostico d ON b.diagnostico_id = d.diagnostico_id
     WHERE f.data_consulta = p_data
     GROUP BY f.data_consulta, d.codigo_cid, d.descricao;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;

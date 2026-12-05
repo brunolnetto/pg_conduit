@@ -29,6 +29,8 @@ CREATE TABLE varejo.dim_cliente_type1 (
 CREATE OR REPLACE PROCEDURE varejo.proc_upsert_clientes_scd1()
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
     INSERT INTO varejo.dim_cliente_type1 AS tgt (cliente_id, nome, estado, segmento)
         SELECT src.cliente_id, src.nome, src.estado, src.segmento
@@ -41,6 +43,8 @@ BEGIN
         nome = EXCLUDED.nome,
         estado = EXCLUDED.estado,
         segmento = EXCLUDED.segmento;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
 
@@ -89,6 +93,8 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE PROCEDURE varejo.proc_upsert_clientes_scd2(p_data_processamento DATE)
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
     WITH deltas AS (
         SELECT 
@@ -129,6 +135,8 @@ BEGIN
         nome = EXCLUDED.nome,
         properties = EXCLUDED.properties,
         properties_diff = EXCLUDED.properties_diff;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
 
@@ -278,6 +286,8 @@ CREATE TABLE varejo.dim_produto_type3 (
 CREATE OR REPLACE PROCEDURE varejo.proc_upsert_produtos_scd3(p_data_processamento DATE)
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
     INSERT INTO varejo.dim_produto_type3 (
         produto_id, nome_produto, categoria_atual, categoria_anterior, data_mudanca_categoria
@@ -306,5 +316,7 @@ BEGIN
         END,
         categoria_atual = EXCLUDED.categoria_atual,
         nome_produto = EXCLUDED.nome_produto;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;

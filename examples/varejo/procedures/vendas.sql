@@ -170,6 +170,7 @@ CREATE OR REPLACE PROCEDURE varejo.proc_acumular_vendas_mensal(p_data_hoje DATE)
 LANGUAGE plpgsql
 AS $$
 DECLARE
+    v_n BIGINT;
     v_primeiro_dia DATE;
     v_dia_do_mes INTEGER;
 BEGIN
@@ -212,6 +213,8 @@ BEGIN
                             + EXCLUDED.valores_diarios[v_dia_do_mes],
         -- Bitwise OR para marcar presença no dia sem perder o histórico do mês
         atividade_bitmap = fct_vendas_mensal_array.atividade_bitmap | EXCLUDED.atividade_bitmap;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
 
@@ -247,6 +250,8 @@ CREATE TABLE varejo.fct_metricas_diarias (
 CREATE OR REPLACE PROCEDURE varejo.proc_ingestao_gold_diaria(p_data_processamento DATE)
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
     DELETE FROM varejo.fct_metricas_diarias WHERE data_ref = p_data_processamento;
 
@@ -297,6 +302,8 @@ BEGIN
             COALESCE(v.day_revenue, 0)
         FROM vendas v
         FULL OUTER JOIN atividade_acumulada a ON v.segmento = a.segmento;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
 

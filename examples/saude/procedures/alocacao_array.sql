@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS saude.alocacao_array (
 -- B.1 Desnormaliza a bridge para dentro da fato (arrays alinhados por posição)
 CREATE OR REPLACE PROCEDURE saude.proc_derivar_fato_array(p_data DATE)
 LANGUAGE plpgsql AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
     DELETE FROM saude.fato_consulta_bigdata WHERE data_consulta = p_data;
 
@@ -42,12 +44,16 @@ BEGIN
     JOIN saude.dim_diagnostico d ON b.diagnostico_id = d.diagnostico_id
     WHERE f.data_consulta = p_data
     GROUP BY f.consulta_id, f.data_consulta, f.valor_consulta;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
 
 -- B.2 Alocação no estilo Big Data (EXPLODE/UNNEST, sem JOIN com bridge/dimensão)
 CREATE OR REPLACE PROCEDURE saude.proc_alocar_valor_array(p_data DATE)
 LANGUAGE plpgsql AS $$
+DECLARE
+    v_n BIGINT;
 BEGIN
     DELETE FROM saude.alocacao_array WHERE data_consulta = p_data;
 
@@ -60,5 +66,7 @@ BEGIN
          UNNEST(f.diagnosticos_cid, f.pesos_relevancia) AS t(cid_diagnostico, peso)
     WHERE f.data_consulta = p_data
     GROUP BY f.data_consulta, t.cid_diagnostico;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);
 END;
 $$;
