@@ -66,7 +66,7 @@ sla_violations AS (
         ) FILTER (WHERE sb.sla_status != '🟢 DENTRO DO SLA')           AS sla_breach_detail
     FROM dag_medallion.mgold_sla_breach sb
     JOIN dag_medallion.fato_task_exec f2
-        ON f2.task_name = sb.task_name AND f2.run_date = sb.run_date
+        ON f2.dag_name IS NOT DISTINCT FROM sb.dag_name AND f2.task_name = sb.task_name AND f2.run_date = sb.run_date
     GROUP BY f2.run_id
 ),
 anomalies AS (
@@ -212,10 +212,11 @@ monthly_sla AS (
             100.0 * COUNT(*) FILTER (WHERE sb.sla_status != '🟢 DENTRO DO SLA') / COUNT(*), 2
         )                                                               AS breach_rate_pct
     FROM dag_medallion.mgold_sla_breach sb
-    -- gold_sla_breach não tem run_id: a execução SUCCESS do mesmo (run_date, task_name)
-    -- é única (índice único de mgold_sla_breach) e leva à run e ao DAG
+    -- gold_sla_breach não tem run_id: a execução SUCCESS do mesmo (run_date, dag_name,
+    -- task_name) é única (índice único de mgold_sla_breach) e leva à run
     JOIN dag_medallion.fato_task_exec f
-      ON f.run_date = sb.run_date AND f.task_name = sb.task_name AND f.final_status = 'SUCCESS'
+      ON f.run_date = sb.run_date AND f.dag_name IS NOT DISTINCT FROM sb.dag_name
+     AND f.task_name = sb.task_name AND f.final_status = 'SUCCESS'
     JOIN dag_engine.dag_runs dr ON dr.run_id = f.run_id
     GROUP BY dr.dag_name, DATE_TRUNC('month', sb.run_date)::DATE, sb.task_name
 ),
@@ -258,7 +259,7 @@ agg_health AS (
     FROM dag_medallion.task_health_array_mensal h
     JOIN dag_engine.dag_versions v ON v.version_id = h.version_id
     -- Exclui tasks em calibração; usa mview para performance
-    JOIN dag_medallion.mgold_pipeline_health gph ON gph.task_name = h.task_name
+    JOIN dag_medallion.mgold_pipeline_health gph ON gph.dag_name = v.dag_name AND gph.task_name = h.task_name
     WHERE gph.health_label != '🔵 CALIBRANDO'
     GROUP BY v.dag_name, h.mes_referencia
 )
@@ -297,6 +298,7 @@ CREATE OR REPLACE VIEW dag_semantic.rpt_version_impact AS
 WITH version_stats AS (
     -- Grain: task_name física × version
     SELECT
+        dr.dag_name,
         f.task_name,
         regexp_replace(f.task_name, '_chunk_\d+$', '')                  AS logical_task_name,
         f.task_name ~ '_chunk_\d+$'                                     AS is_chunk,
@@ -320,13 +322,14 @@ WITH version_stats AS (
     JOIN dag_engine.dag_runs dr     ON dr.run_id    = f.run_id
     JOIN dag_engine.dag_versions dv ON dv.version_id = dr.version_id
     WHERE f.run_type = 'INCREMENTAL'
-    GROUP BY f.task_name, dv.version_tag, dv.deployed_at, dv.change_summary
+    GROUP BY dr.dag_name, f.task_name, dv.version_tag, dv.deployed_at, dv.change_summary
 ),
 rolled_up AS (
     -- Grain: logical_task_name × version — chunks colapsados para a task pai
     -- Wall time do grupo = MAX(avg_exec_ms) = chunk mais lento (gargalo real)
     -- effective_exec_ms = wall time ÷ chunk_count (latência percebida em paralelo)
     SELECT
+        dag_name,
         logical_task_name,
         version_tag,
         MAX(deployed_at)                                               AS deployed_at,
@@ -346,25 +349,26 @@ rolled_up AS (
         ROUND(AVG(avg_queue_wait_ms), 2)                               AS avg_queue_wait_ms,
         MAX(p95_ms)                                                    AS p95_ms
     FROM version_stats
-    GROUP BY logical_task_name, version_tag
+    GROUP BY dag_name, logical_task_name, version_tag
 ),
 compared AS (
     SELECT *,
-        LAG(avg_exec_ms)       OVER (PARTITION BY logical_task_name ORDER BY deployed_at)
+        LAG(avg_exec_ms)       OVER (PARTITION BY dag_name, logical_task_name ORDER BY deployed_at)
                                                                         AS prev_avg_exec_ms,
-        LAG(effective_exec_ms) OVER (PARTITION BY logical_task_name ORDER BY deployed_at)
+        LAG(effective_exec_ms) OVER (PARTITION BY dag_name, logical_task_name ORDER BY deployed_at)
                                                                         AS prev_effective_exec_ms,
-        LAG(avg_queue_wait_ms) OVER (PARTITION BY logical_task_name ORDER BY deployed_at)
+        LAG(avg_queue_wait_ms) OVER (PARTITION BY dag_name, logical_task_name ORDER BY deployed_at)
                                                                         AS prev_avg_queue_wait_ms,
-        LAG(success_rate)      OVER (PARTITION BY logical_task_name ORDER BY deployed_at)
+        LAG(success_rate)      OVER (PARTITION BY dag_name, logical_task_name ORDER BY deployed_at)
                                                                         AS prev_success_rate,
-        LAG(p95_ms)            OVER (PARTITION BY logical_task_name ORDER BY deployed_at)
+        LAG(p95_ms)            OVER (PARTITION BY dag_name, logical_task_name ORDER BY deployed_at)
                                                                         AS prev_p95_ms,
-        LAG(version_tag)       OVER (PARTITION BY logical_task_name ORDER BY deployed_at)
+        LAG(version_tag)       OVER (PARTITION BY dag_name, logical_task_name ORDER BY deployed_at)
                                                                         AS prev_version_tag
     FROM rolled_up
 )
 SELECT
+    dag_name,
     logical_task_name                                                   AS task_name,
     is_chunk,
     chunk_count,
@@ -406,7 +410,7 @@ SELECT
         ELSE                                                                 '✅ Estável'
     END                                                                 AS impact_signal
 FROM compared
-ORDER BY logical_task_name, deployed_at DESC;
+ORDER BY dag_name, logical_task_name, deployed_at DESC;
 
 -- ============================================================
 -- SEMANTIC PROC: Emite relatório oncall via pg_notify
@@ -458,7 +462,8 @@ DROP VIEW IF EXISTS dag_semantic.vw_health_calendar;
 CREATE OR REPLACE VIEW dag_semantic.vw_health_calendar AS
 WITH expanded AS (
     SELECT
-        regexp_replace(task_name, '_chunk_\d+$', '')                   AS logical_task_name,
+        v.dag_name,
+        regexp_replace(h.task_name, '_chunk_\d+$', '')                 AS logical_task_name,
         data_snapshot,
         TO_CHAR(data_snapshot, 'YYYY-MM-DD')                           AS date_label,
         EXTRACT(WEEK FROM data_snapshot)::INT                          AS week_num,
@@ -475,10 +480,12 @@ WITH expanded AS (
         dag_medallion.was_healthy_on_day(health_bitmap_32d, 14)        AS d14_raw,
         dag_medallion.was_healthy_on_day(health_bitmap_32d, 21)        AS d21_raw,
         dag_medallion.was_healthy_on_day(health_bitmap_32d, 30)        AS d30_raw
-    FROM dag_medallion.task_health_cumulative
-    WHERE run_type = 'INCREMENTAL'
+    FROM dag_medallion.task_health_cumulative h
+    JOIN dag_engine.dag_versions v ON v.version_id = h.version_id
+    WHERE h.run_type = 'INCREMENTAL'
 )
 SELECT
+    dag_name,
     logical_task_name,
     data_snapshot,
     date_label,
@@ -497,8 +504,8 @@ SELECT
     BOOL_AND(d21_raw)                                                  AS d21,
     BOOL_AND(d30_raw)                                                  AS d30
 FROM expanded
-GROUP BY logical_task_name, data_snapshot, date_label, week_num, day_of_week
-ORDER BY logical_task_name, data_snapshot DESC;
+GROUP BY dag_name, logical_task_name, data_snapshot, date_label, week_num, day_of_week
+ORDER BY dag_name, logical_task_name, data_snapshot DESC;
 
 -- ============================================================
 -- SEMANTIC 6: vw_audit_trail — Trilha de Auditoria Bronze
@@ -564,13 +571,14 @@ CREATE OR REPLACE VIEW dag_semantic.vw_blast_radius_historical AS
 -- os descendentes (diretos e indiretos) que viraram UPSTREAM_FAILED por sua falha.
 WITH historical_victims AS (
     SELECT
+        f.dag_name,
         substring(f.error_text FROM '^Propagado de: (.+)$')            AS task_name,
         COUNT(*)                                                       AS historical_victim_count,
         MAX(f.run_date)                                                AS latest_victim_date
     FROM dag_medallion.fato_task_exec f
     WHERE f.is_upstream_victim = TRUE
       AND f.error_text LIKE 'Propagado de: %'
-    GROUP BY 1
+    GROUP BY 1, 2
 )
 SELECT
     gbr.source_task,
@@ -584,9 +592,10 @@ SELECT
     ROUND(
         COALESCE(hv.historical_victim_count, 0)::NUMERIC
         / NULLIF(gbr.historical_failures, 0), 2
-    )                                                                  AS avg_victims_per_failure
+    )                                                                  AS avg_victims_per_failure,
+    gbr.dag_name
 FROM dag_medallion.gold_blast_radius gbr
-LEFT JOIN historical_victims hv ON hv.task_name = gbr.source_task;
+LEFT JOIN historical_victims hv ON hv.dag_name IS NOT DISTINCT FROM gbr.dag_name AND hv.task_name = gbr.source_task;
 
 -- ============================================================
 -- SEMANTIC 9: vw_rows_throughput — Volume e Throughput por Task
@@ -612,12 +621,12 @@ WITH base AS (
 with_stats AS (
     SELECT *,
         ROUND(AVG(rows_per_ms) OVER (
-            PARTITION BY task_name
+            PARTITION BY dag_name, task_name
             ORDER BY run_date
             RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW
         ), 4)                                                          AS rows_7d_avg,
-        AVG(rows_processed)  OVER (PARTITION BY task_name)            AS vol_avg,
-        STDDEV(rows_processed) OVER (PARTITION BY task_name)          AS vol_stddev
+        AVG(rows_processed)  OVER (PARTITION BY dag_name, task_name)  AS vol_avg,
+        STDDEV(rows_processed) OVER (PARTITION BY dag_name, task_name) AS vol_stddev
     FROM base
 )
 SELECT
@@ -706,8 +715,10 @@ JOIN  dag_engine.dag_runs              dr  ON dr.run_id         = f.run_id
 JOIN  dag_engine.dag_versions          dv  ON dv.version_id     = dr.version_id
 LEFT JOIN dag_medallion.dim_task        dt  ON dt.task_sk        = f.task_sk
 LEFT JOIN dag_medallion.dim_error_class ec  ON ec.error_class_sk = f.error_class_sk
-LEFT JOIN dag_medallion.mgold_pipeline_health gph ON gph.task_name = f.task_name
-LEFT JOIN dag_medallion.mgold_sla_breach      msb ON msb.task_name = f.task_name
+LEFT JOIN dag_medallion.mgold_pipeline_health gph ON gph.dag_name IS NOT DISTINCT FROM f.dag_name
+                                                  AND gph.task_name = f.task_name
+LEFT JOIN dag_medallion.mgold_sla_breach      msb ON msb.dag_name IS NOT DISTINCT FROM f.dag_name
+                                                  AND msb.task_name = f.task_name
                                                   AND msb.run_date  = f.run_date
 LEFT JOIN latest_run_per_dag lrd ON lrd.dag_name = dr.dag_name;
 

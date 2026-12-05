@@ -1,26 +1,20 @@
 -- ==============================================================================
 -- Domínio varejo — tour/01_observability
 -- ==============================================================================
--- Percentis por task e views Gold: pipeline health, critical path, timelapse.
+-- Diagnóstico do orquestrador pela API pública (pgflow.*): cada função filtra por
+-- DAG e inclui os DAGs que ele dispara. O mesmo vale para qualquer DAG com
+--   psql -v dag=<nome> -f examples/diagnostico.sql
 --
 -- Pré-requisito: executar.sql (os passos são cumulativos)
 -- ==============================================================================
 
-DO $$ BEGIN RAISE NOTICE '========================================================='; END $$;
-DO $$ BEGIN RAISE NOTICE '📊 Observabilidade dos DAGs do varejo'; END $$;
-DO $$ BEGIN RAISE NOTICE '========================================================='; END $$;
+\echo '► Resumo de plantão da última run de varejo_diario e dos DAGs filhos'
+SELECT dag_name, run_date, run_status, total_tasks, failed_tasks, wall_clock_ms, sla_breaches
+FROM pgflow.report('varejo_diario');
 
-SELECT * FROM dag_engine.v_task_percentiles ORDER BY p99_ms DESC;
+\echo '► Perfil da última run: início relativo, fila, duração e volume de cada task'
+SELECT dag_name, task_name, start_offset_ms, queue_wait_ms, duration_ms, rows_processed, sla_status
+FROM pgflow.run_profile('varejo_diario');
 
--- Use the Medallion Output Analytics Dashboards here:
-SELECT * 
-FROM dag_medallion.gold_pipeline_health;
-
-SELECT * 
-FROM dag_medallion.gold_critical_path 
-WHERE dag_name LIKE 'varejo%'
-ORDER BY dag_name, topological_layer ASC, pct_pipeline_time DESC;
-
-SELECT * 
-FROM dag_medallion.gold_performance_timelapse 
-WHERE task_name = 'acumular_vendas_mes' ORDER BY run_date DESC;
+\echo '► Saúde por task (histórico de runs)'
+SELECT * FROM pgflow.health('varejo_diario') ORDER BY health_score, dag_name, task_name;

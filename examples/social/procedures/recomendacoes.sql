@@ -1,5 +1,5 @@
 -- ==============================================================================
--- Domínio social — procedures_recomendacoes.sql (DAG social_recomendacoes)
+-- Domínio social — procedures/recomendacoes.sql (DAG social_recomendacoes)
 -- ==============================================================================
 -- Produtos derivados do GRAFO (não do OLTP): materializa os traversals mais usados
 -- para todos os leitores de uma vez.
@@ -11,8 +11,12 @@
 --
 -- Refresh completo e idempotente (o grafo é um snapshot). p_data é aceito por
 -- uniformidade com o motor.
--- Requer: procedures.sql (grafo_vertices, grafo_arestas).
+-- Requer: procedures/grafo.sql (grafo_vertices, grafo_arestas).
 -- ==============================================================================
+
+-- As procedures LANGUAGE sql chamam pgflow.report_rows, e o Docker carrega este arquivo
+-- antes do motor: o corpo é validado na primeira execução, não no CREATE.
+SET check_function_bodies = off;
 
 CREATE TABLE IF NOT EXISTS social.influenciadores (
     leitor_id  INTEGER PRIMARY KEY,
@@ -42,56 +46,68 @@ CREATE TABLE IF NOT EXISTS social.sugestoes_conexao (
 CREATE OR REPLACE PROCEDURE social.proc_influenciadores(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
     TRUNCATE social.influenciadores;
-    INSERT INTO social.influenciadores (leitor_id, nome, seguidores, posicao)
-    SELECT v.vertice_id, v.propriedades ->> 'nome', COUNT(a.aresta_id),
-           RANK() OVER (ORDER BY COUNT(a.aresta_id) DESC)
-    FROM social.grafo_vertices v
-    LEFT JOIN social.grafo_arestas a ON a.destino_id = v.vertice_id AND a.tipo_relacao = 'SEGUE'
-    WHERE v.tipo = 'Leitor'
-    GROUP BY v.vertice_id, v.propriedades;
+    WITH ins AS (
+        INSERT INTO social.influenciadores (leitor_id, nome, seguidores, posicao)
+        SELECT v.vertice_id, v.propriedades ->> 'nome', COUNT(a.aresta_id),
+               RANK() OVER (ORDER BY COUNT(a.aresta_id) DESC)
+        FROM social.grafo_vertices v
+        LEFT JOIN social.grafo_arestas a ON a.destino_id = v.vertice_id AND a.tipo_relacao = 'SEGUE'
+        WHERE v.tipo = 'Leitor'
+        GROUP BY v.vertice_id, v.propriedades
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- Recomendações de 1º grau: SEGUE → RECOMENDOU, sem livros que o leitor já leu
 CREATE OR REPLACE PROCEDURE social.proc_recomendacoes_amigos(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
     TRUNCATE social.recomendacoes_amigos;
-    INSERT INTO social.recomendacoes_amigos (leitor_id, livro_id, titulo, recomendado_por, forca)
-    SELECT s.origem_id,
-           r.destino_id,
-           l.propriedades ->> 'titulo',
-           ARRAY_AGG(DISTINCT p.propriedades ->> 'nome' ORDER BY p.propriedades ->> 'nome'),
-           SUM(s.peso * r.peso)
-    FROM social.grafo_arestas s
-    JOIN social.grafo_arestas r   ON r.origem_id = s.destino_id AND r.tipo_relacao = 'RECOMENDOU'
-    JOIN social.grafo_vertices l  ON l.vertice_id = r.destino_id
-    JOIN social.grafo_vertices p  ON p.vertice_id = s.destino_id
-    WHERE s.tipo_relacao = 'SEGUE'
-      AND NOT EXISTS (SELECT 1 FROM social.grafo_arestas lido
-                      WHERE lido.tipo_relacao = 'LEU'
-                        AND lido.origem_id = s.origem_id AND lido.destino_id = r.destino_id)
-    GROUP BY s.origem_id, r.destino_id, l.propriedades;
+    WITH ins AS (
+        INSERT INTO social.recomendacoes_amigos (leitor_id, livro_id, titulo, recomendado_por, forca)
+        SELECT s.origem_id,
+               r.destino_id,
+               l.propriedades ->> 'titulo',
+               ARRAY_AGG(DISTINCT p.propriedades ->> 'nome' ORDER BY p.propriedades ->> 'nome'),
+               SUM(s.peso * r.peso)
+        FROM social.grafo_arestas s
+        JOIN social.grafo_arestas r   ON r.origem_id = s.destino_id AND r.tipo_relacao = 'RECOMENDOU'
+        JOIN social.grafo_vertices l  ON l.vertice_id = r.destino_id
+        JOIN social.grafo_vertices p  ON p.vertice_id = s.destino_id
+        WHERE s.tipo_relacao = 'SEGUE'
+          AND NOT EXISTS (SELECT 1 FROM social.grafo_arestas lido
+                          WHERE lido.tipo_relacao = 'LEU'
+                            AND lido.origem_id = s.origem_id AND lido.destino_id = r.destino_id)
+        GROUP BY s.origem_id, r.destino_id, l.propriedades
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- Sugestões de conexão: o gênero como ponte entre dois leitores (INTERESSE_EM ← → INTERESSE_EM)
 CREATE OR REPLACE PROCEDURE social.proc_sugestoes_conexao(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
     TRUNCATE social.sugestoes_conexao;
-    INSERT INTO social.sugestoes_conexao (leitor_id, sugerido_id, nome_sugerido, generos_em_comum)
-    SELECT eu.origem_id,
-           outro.origem_id,
-           vo.propriedades ->> 'nome',
-           ARRAY_AGG(vg.propriedades ->> 'nome' ORDER BY vg.propriedades ->> 'nome')
-    FROM social.grafo_arestas eu
-    JOIN social.grafo_arestas outro ON outro.destino_id = eu.destino_id
-                                   AND outro.tipo_relacao = 'INTERESSE_EM'
-                                   AND outro.origem_id <> eu.origem_id
-    JOIN social.grafo_vertices vg ON vg.vertice_id = eu.destino_id
-    JOIN social.grafo_vertices vo ON vo.vertice_id = outro.origem_id
-    WHERE eu.tipo_relacao = 'INTERESSE_EM'
-      AND NOT EXISTS (SELECT 1 FROM social.grafo_arestas segue
-                      WHERE segue.tipo_relacao = 'SEGUE'
-                        AND segue.origem_id = eu.origem_id AND segue.destino_id = outro.origem_id)
-    GROUP BY eu.origem_id, outro.origem_id, vo.propriedades;
+    WITH ins AS (
+        INSERT INTO social.sugestoes_conexao (leitor_id, sugerido_id, nome_sugerido, generos_em_comum)
+        SELECT eu.origem_id,
+               outro.origem_id,
+               vo.propriedades ->> 'nome',
+               ARRAY_AGG(vg.propriedades ->> 'nome' ORDER BY vg.propriedades ->> 'nome')
+        FROM social.grafo_arestas eu
+        JOIN social.grafo_arestas outro ON outro.destino_id = eu.destino_id
+                                       AND outro.tipo_relacao = 'INTERESSE_EM'
+                                       AND outro.origem_id <> eu.origem_id
+        JOIN social.grafo_vertices vg ON vg.vertice_id = eu.destino_id
+        JOIN social.grafo_vertices vo ON vo.vertice_id = outro.origem_id
+        WHERE eu.tipo_relacao = 'INTERESSE_EM'
+          AND NOT EXISTS (SELECT 1 FROM social.grafo_arestas segue
+                          WHERE segue.tipo_relacao = 'SEGUE'
+                            AND segue.origem_id = eu.origem_id AND segue.destino_id = outro.origem_id)
+        GROUP BY eu.origem_id, outro.origem_id, vo.propriedades
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- Qualidade: invariantes das três tabelas, conferidas contra o grafo

@@ -109,7 +109,7 @@ $$;
 -- ============================================================
 CREATE TABLE IF NOT EXISTS dag_medallion.dim_task (
     task_sk              SERIAL PRIMARY KEY,
-    task_name            VARCHAR(100) UNIQUE NOT NULL,
+    task_name            VARCHAR(100) NOT NULL,
     procedure_call       TEXT,
     dependencies         VARCHAR(100)[],
     dependency_count     INT,
@@ -121,14 +121,36 @@ CREATE TABLE IF NOT EXISTS dag_medallion.dim_task (
     updated_at           TIMESTAMP DEFAULT clock_timestamp()
 );
 
+-- task_name tem escopo de DAG (#28): a dimensão é por (dag_name, task_name). Em bancos
+-- antigos (UNIQUE(task_name), nomes únicos no motor) o DAG vem da task viva ou das runs.
+ALTER TABLE dag_medallion.dim_task ADD COLUMN IF NOT EXISTS dag_name VARCHAR(100);
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'dim_task_task_name_key') THEN
+        UPDATE dag_medallion.dim_task dt SET dag_name = t.dag_name
+        FROM dag_engine.tasks t WHERE t.task_name = dt.task_name AND dt.dag_name IS NULL;
+        IF to_regclass('dag_medallion.fato_task_exec') IS NOT NULL THEN
+            UPDATE dag_medallion.dim_task dt SET dag_name = x.dag_name
+            FROM (SELECT DISTINCT ON (f.task_sk) f.task_sk, dr.dag_name
+                  FROM dag_medallion.fato_task_exec f JOIN dag_engine.dag_runs dr ON dr.run_id = f.run_id
+                  ORDER BY f.task_sk, f.run_id DESC) x
+            WHERE x.task_sk = dt.task_sk AND dt.dag_name IS NULL;
+        END IF;
+        ALTER TABLE dag_medallion.dim_task DROP CONSTRAINT dim_task_task_name_key;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'dim_task_dag_name_task_name_key') THEN
+        ALTER TABLE dag_medallion.dim_task ADD CONSTRAINT dim_task_dag_name_task_name_key UNIQUE (dag_name, task_name);
+    END IF;
+END $$;
+
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_dim_task()
 LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO dag_medallion.dim_task (
-        task_name, procedure_call, dependencies, dependency_count,
+        dag_name, task_name, procedure_call, dependencies, dependency_count,
         topological_layer, max_retries, retry_delay_seconds, is_root, is_leaf
     )
     SELECT
+        t.dag_name,
         t.task_name,
         t.procedure_call,
         t.dependencies,
@@ -139,11 +161,13 @@ BEGIN
         COALESCE(array_length(t.dependencies, 1), 0) = 0  AS is_root,
         NOT EXISTS (
             SELECT 1 FROM dag_engine.tasks t2
-            WHERE t.task_name = ANY(t2.dependencies)
+            WHERE t2.dag_name IS NOT DISTINCT FROM t.dag_name
+              AND t.task_name = ANY(t2.dependencies)
         ) AS is_leaf
     FROM dag_engine.tasks t
-    LEFT JOIN dag_engine.vw_topological_sort ts ON ts.task_name = t.task_name
-    ON CONFLICT (task_name) DO UPDATE SET
+    LEFT JOIN dag_engine.vw_topological_sort ts
+           ON ts.dag_name IS NOT DISTINCT FROM t.dag_name AND ts.task_name = t.task_name
+    ON CONFLICT (dag_name, task_name) DO UPDATE SET
         procedure_call      = EXCLUDED.procedure_call,
         dependencies        = EXCLUDED.dependencies,
         dependency_count    = EXCLUDED.dependency_count,
@@ -201,6 +225,12 @@ CREATE TABLE IF NOT EXISTS dag_medallion.fato_task_exec (
     UNIQUE (run_id, task_name)
 );
 
+-- DAG da execução (#28: task_name só é único dentro do DAG). Vem da run.
+ALTER TABLE dag_medallion.fato_task_exec ADD COLUMN IF NOT EXISTS dag_name VARCHAR(100);
+UPDATE dag_medallion.fato_task_exec f SET dag_name = dr.dag_name
+FROM dag_engine.dag_runs dr WHERE dr.run_id = f.run_id AND f.dag_name IS NULL;
+CREATE INDEX IF NOT EXISTS idx_fato_task_exec_dag_task ON dag_medallion.fato_task_exec (dag_name, task_name);
+
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_fato_task_exec(p_run_id INT)
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -208,7 +238,7 @@ BEGIN
         run_id, run_date, task_name, task_sk, error_class_sk,
         attempt, final_status, duration_ms, queue_wait_ms,
         had_retry, is_upstream_victim, run_type, rows_processed,
-        error_text, start_ts, end_ts
+        error_text, start_ts, end_ts, dag_name
     )
     SELECT
         ti.run_id,
@@ -230,10 +260,11 @@ BEGIN
         ti.rows_processed,
         ti.error_text,
         ti.start_ts,
-        ti.end_ts
+        ti.end_ts,
+        dr.dag_name
     FROM dag_engine.task_instances ti
     JOIN dag_engine.dag_runs        dr ON dr.run_id   = ti.run_id
-    LEFT JOIN dag_medallion.dim_task dt ON dt.task_name = ti.task_name
+    LEFT JOIN dag_medallion.dim_task dt ON dt.dag_name = dr.dag_name AND dt.task_name = ti.task_name
     WHERE ti.run_id = p_run_id
     ON CONFLICT (run_id, task_name) DO UPDATE SET
         attempt            = EXCLUDED.attempt,
@@ -350,11 +381,12 @@ $$;
 CREATE OR REPLACE VIEW dag_medallion.silver_retry_waste AS
 WITH task_baseline AS (
     SELECT
+        dag_name,
         task_name,
         ROUND(AVG(duration_ms) FILTER (WHERE NOT had_retry), 2) AS clean_avg_ms
     FROM dag_medallion.fato_task_exec
     WHERE final_status = 'SUCCESS'
-    GROUP BY task_name
+    GROUP BY dag_name, task_name
 )
 SELECT
     f.run_date,
@@ -365,9 +397,10 @@ SELECT
     tb.clean_avg_ms                                                       AS baseline_ms,
     ROUND((f.attempt - 1) * COALESCE(tb.clean_avg_ms, f.duration_ms), 2) AS estimated_wasted_ms,
     ROUND(f.duration_ms - COALESCE(tb.clean_avg_ms, f.duration_ms), 2)   AS final_overhead_ms,
-    f.error_text
+    f.error_text,
+    f.dag_name
 FROM dag_medallion.fato_task_exec f
-LEFT JOIN task_baseline tb ON tb.task_name = f.task_name
+LEFT JOIN task_baseline tb ON tb.dag_name IS NOT DISTINCT FROM f.dag_name AND tb.task_name = f.task_name
 WHERE f.had_retry = TRUE;
 
 -- ============================================================
@@ -390,12 +423,13 @@ SELECT
     ROUND(SUM(f.duration_ms), 2)                                           AS sum_task_ms,
     ROUND(
         MAX(f.duration_ms) / NULLIF(SUM(f.duration_ms), 0) * 100
-    , 2)                                                                   AS parallelism_pct
+    , 2)                                                                   AS parallelism_pct,
+    f.dag_name
 FROM dag_medallion.fato_task_exec f
 JOIN dag_medallion.dim_task dt ON dt.task_sk = f.task_sk
 WHERE f.final_status = 'SUCCESS'
   AND f.start_ts IS NOT NULL
-GROUP BY f.run_id, f.run_date, dt.topological_layer
+GROUP BY f.run_id, f.run_date, dt.topological_layer, f.dag_name
 HAVING COUNT(*) > 1;
 
 -- ============================================================
@@ -409,24 +443,25 @@ SELECT
     f.task_name,
     ec.error_class_name,
     COUNT(*) OVER (
-        PARTITION BY f.task_name, f.error_class_sk
+        PARTITION BY f.dag_name, f.task_name, f.error_class_sk
         ORDER BY f.run_date
         ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
     )                                                                       AS recurrence_last_7_runs,
     COUNT(*) OVER (
-        PARTITION BY f.task_name, f.error_class_sk
+        PARTITION BY f.dag_name, f.task_name, f.error_class_sk
     )                                                                       AS total_occurrences,
     CASE
         WHEN COUNT(*) OVER (
-                 PARTITION BY f.task_name, f.error_class_sk
+                 PARTITION BY f.dag_name, f.task_name, f.error_class_sk
                  ORDER BY f.run_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
              ) >= 5 THEN '🔴 SISTEMÁTICO'
         WHEN COUNT(*) OVER (
-                 PARTITION BY f.task_name, f.error_class_sk
+                 PARTITION BY f.dag_name, f.task_name, f.error_class_sk
                  ORDER BY f.run_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
              ) >= 3 THEN '🟡 RECORRENTE'
         ELSE              '🟢 ESPORÁDICO'
-    END                                                                     AS recurrence_label
+    END                                                                     AS recurrence_label,
+    f.dag_name
 FROM dag_medallion.fato_task_exec f
 JOIN dag_medallion.dim_error_class ec ON ec.error_class_sk = f.error_class_sk
 WHERE f.final_status IN ('FAILED', 'UPSTREAM_FAILED')
@@ -442,6 +477,7 @@ WITH blamed AS (
     SELECT
         v.run_id,
         v.run_date,
+        v.dag_name,
         v.task_name   AS victim_task,
         dep           AS blamed_task
     FROM dag_medallion.fato_task_exec v
@@ -461,9 +497,10 @@ SELECT
     COUNT(*)                                                                AS total_downstream_victims,
     COUNT(DISTINCT victim_task)                                             AS distinct_victims,
     MAX(run_date)                                                           AS last_incident,
-    STRING_AGG(DISTINCT victim_task, ', ' ORDER BY victim_task)            AS victim_tasks
+    STRING_AGG(DISTINCT victim_task, ', ' ORDER BY victim_task)            AS victim_tasks,
+    dag_name
 FROM blamed
-GROUP BY blamed_task
+GROUP BY dag_name, blamed_task
 ORDER BY total_downstream_victims DESC;
 
 -- ============================================================
@@ -474,13 +511,14 @@ ORDER BY total_downstream_victims DESC;
 CREATE OR REPLACE VIEW dag_medallion.silver_throughput AS
 WITH stats AS (
     SELECT
+        dag_name,
         task_name,
         AVG(rows_processed)    AS avg_rows,
         STDDEV(rows_processed) AS stddev_rows
     FROM dag_medallion.fato_task_exec
     WHERE rows_processed IS NOT NULL
       AND final_status = 'SUCCESS'
-    GROUP BY task_name
+    GROUP BY dag_name, task_name
 )
 SELECT
     f.run_date,
@@ -497,8 +535,9 @@ SELECT
         WHEN ABS((f.rows_processed - s.avg_rows) / NULLIF(s.stddev_rows, 0)) > 2
             THEN '🟡 VOLUME ALTO (>2σ)'
         ELSE '🟢 NORMAL'
-    END                                                                    AS volume_status
+    END                                                                    AS volume_status,
+    f.dag_name
 FROM dag_medallion.fato_task_exec f
-JOIN stats s ON s.task_name = f.task_name
+JOIN stats s ON s.dag_name IS NOT DISTINCT FROM f.dag_name AND s.task_name = f.task_name
 WHERE f.rows_processed IS NOT NULL
   AND f.final_status = 'SUCCESS';

@@ -1,5 +1,5 @@
 -- ==============================================================================
--- Domínio social — procedures.sql (DAG social_grafo)
+-- Domínio social — procedures/grafo.sql (DAG social_grafo)
 -- ==============================================================================
 -- ETL OLTP → Grafo (vértices + arestas), uma task por tipo de entidade/relação.
 -- Refresh completo e idempotente: vértices via UPSERT; arestas via
@@ -17,6 +17,10 @@
 --
 -- p_data é aceito por uniformidade com o motor; o grafo é um snapshot completo.
 -- ==============================================================================
+
+-- As procedures LANGUAGE sql chamam pgflow.report_rows, e o Docker carrega este arquivo
+-- antes do motor: o corpo é validado na primeira execução, não no CREATE.
+SET check_function_bodies = off;
 
 CREATE TABLE IF NOT EXISTS social.grafo_vertices (
     vertice_id SERIAL PRIMARY KEY,
@@ -44,32 +48,44 @@ CREATE INDEX IF NOT EXISTS idx_grafo_tipo    ON social.grafo_arestas (tipo_relac
 -- PESSOAS → vértices 'Leitor' (id = pessoa_id)
 CREATE OR REPLACE PROCEDURE social.proc_vertices_leitores(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
-    INSERT INTO social.grafo_vertices (vertice_id, tipo, propriedades)
-    SELECT pessoa_id, 'Leitor', JSONB_BUILD_OBJECT('nome', nome, 'idade', idade)
-    FROM social.pessoa
-    ON CONFLICT (vertice_id) DO UPDATE
-        SET tipo = EXCLUDED.tipo, propriedades = EXCLUDED.propriedades;
+    WITH ins AS (
+        INSERT INTO social.grafo_vertices (vertice_id, tipo, propriedades)
+        SELECT pessoa_id, 'Leitor', JSONB_BUILD_OBJECT('nome', nome, 'idade', idade)
+        FROM social.pessoa
+        ON CONFLICT (vertice_id) DO UPDATE
+            SET tipo = EXCLUDED.tipo, propriedades = EXCLUDED.propriedades
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- LIVROS → vértices 'Livro' (offset +1000 para evitar conflito de IDs)
 CREATE OR REPLACE PROCEDURE social.proc_vertices_livros(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
-    INSERT INTO social.grafo_vertices (vertice_id, tipo, propriedades)
-    SELECT 1000 + livro_id, 'Livro',
-           JSONB_BUILD_OBJECT('titulo', titulo, 'autor', autor, 'ano', ano_publicacao)
-    FROM social.livro
-    ON CONFLICT (vertice_id) DO UPDATE
-        SET tipo = EXCLUDED.tipo, propriedades = EXCLUDED.propriedades;
+    WITH ins AS (
+        INSERT INTO social.grafo_vertices (vertice_id, tipo, propriedades)
+        SELECT 1000 + livro_id, 'Livro',
+               JSONB_BUILD_OBJECT('titulo', titulo, 'autor', autor, 'ano', ano_publicacao)
+        FROM social.livro
+        ON CONFLICT (vertice_id) DO UPDATE
+            SET tipo = EXCLUDED.tipo, propriedades = EXCLUDED.propriedades
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- GÊNEROS → vértices 'Genero' (offset +2000)
 CREATE OR REPLACE PROCEDURE social.proc_vertices_generos(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
-    INSERT INTO social.grafo_vertices (vertice_id, tipo, propriedades)
-    SELECT 2000 + genero_id, 'Genero', JSONB_BUILD_OBJECT('nome', nome)
-    FROM social.genero
-    ON CONFLICT (vertice_id) DO UPDATE
-        SET tipo = EXCLUDED.tipo, propriedades = EXCLUDED.propriedades;
+    WITH ins AS (
+        INSERT INTO social.grafo_vertices (vertice_id, tipo, propriedades)
+        SELECT 2000 + genero_id, 'Genero', JSONB_BUILD_OBJECT('nome', nome)
+        FROM social.genero
+        ON CONFLICT (vertice_id) DO UPDATE
+            SET tipo = EXCLUDED.tipo, propriedades = EXCLUDED.propriedades
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- ── Arestas ─────────────────────────────────────────────────────────────────
@@ -78,50 +94,70 @@ $$;
 CREATE OR REPLACE PROCEDURE social.proc_arestas_segue(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
     DELETE FROM social.grafo_arestas WHERE tipo_relacao = 'SEGUE';
-    INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso, propriedades)
-    SELECT seguidor_id, seguido_id, 'SEGUE', forca_conexao,
-           JSONB_BUILD_OBJECT('data_conexao', data_conexao)
-    FROM social.conexao_social;
+    WITH ins AS (
+        INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso, propriedades)
+        SELECT seguidor_id, seguido_id, 'SEGUE', forca_conexao,
+               JSONB_BUILD_OBJECT('data_conexao', data_conexao)
+        FROM social.conexao_social
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- RECOMENDOU: relação que NÃO existe no OLTP — derivada de leituras com nota >= 4.0
 CREATE OR REPLACE PROCEDURE social.proc_arestas_recomendou(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
     DELETE FROM social.grafo_arestas WHERE tipo_relacao = 'RECOMENDOU';
-    INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso, propriedades)
-    SELECT pessoa_id, 1000 + livro_id, 'RECOMENDOU',
-           nota / 5.0,  -- Normaliza nota para peso 0-1
-           JSONB_BUILD_OBJECT('nota', nota, 'data_leitura', data_leitura)
-    FROM social.leitura
-    WHERE nota >= 4.0;  -- Critério: só recomenda se gostou
+    WITH ins AS (
+        INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso, propriedades)
+        SELECT pessoa_id, 1000 + livro_id, 'RECOMENDOU',
+               nota / 5.0,  -- Normaliza nota para peso 0-1
+               JSONB_BUILD_OBJECT('nota', nota, 'data_leitura', data_leitura)
+        FROM social.leitura
+        WHERE nota >= 4.0  -- Critério: só recomenda se gostou
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- LEITURA → LEU (todas, inclusive as não recomendadas)
 CREATE OR REPLACE PROCEDURE social.proc_arestas_leu(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
     DELETE FROM social.grafo_arestas WHERE tipo_relacao = 'LEU';
-    INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso, propriedades)
-    SELECT pessoa_id, 1000 + livro_id, 'LEU', nota / 5.0,
-           JSONB_BUILD_OBJECT('nota', nota, 'data_leitura', data_leitura)
-    FROM social.leitura;
+    WITH ins AS (
+        INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso, propriedades)
+        SELECT pessoa_id, 1000 + livro_id, 'LEU', nota / 5.0,
+               JSONB_BUILD_OBJECT('nota', nota, 'data_leitura', data_leitura)
+        FROM social.leitura
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- LIVRO_GENERO → PERTENCE_AO_GENERO (livro → gênero)
 CREATE OR REPLACE PROCEDURE social.proc_arestas_pertence_genero(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
     DELETE FROM social.grafo_arestas WHERE tipo_relacao = 'PERTENCE_AO_GENERO';
-    INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso)
-    SELECT 1000 + livro_id, 2000 + genero_id, 'PERTENCE_AO_GENERO', 1.0
-    FROM social.livro_genero;
+    WITH ins AS (
+        INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso)
+        SELECT 1000 + livro_id, 2000 + genero_id, 'PERTENCE_AO_GENERO', 1.0
+        FROM social.livro_genero
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- PESSOA_PREFERENCIA → INTERESSE_EM (pessoa → gênero)
 CREATE OR REPLACE PROCEDURE social.proc_arestas_interesse(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
     DELETE FROM social.grafo_arestas WHERE tipo_relacao = 'INTERESSE_EM';
-    INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso)
-    SELECT pessoa_id, 2000 + genero_id, 'INTERESSE_EM', 1.0
-    FROM social.pessoa_preferencia;
+    WITH ins AS (
+        INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso)
+        SELECT pessoa_id, 2000 + genero_id, 'INTERESSE_EM', 1.0
+        FROM social.pessoa_preferencia
+        RETURNING 1
+    )
+    SELECT pgflow.report_rows(count(*)) FROM ins;
 $$;
 
 -- ── Qualidade ───────────────────────────────────────────────────────────────

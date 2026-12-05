@@ -64,25 +64,28 @@ $$;
 -- NOVO: 4.2. VIEW DE ANOMALIAS E CRITICAL PATH (Health & Performance Z-Score)
 -- ==============================================================================
 CREATE OR REPLACE VIEW dag_engine.v_task_health AS
+-- Estatística por (DAG, task): task_name só é único dentro do DAG (#28)
 WITH stats AS (
     SELECT
-        task_name, run_id, duration_ms,
-        ROUND(AVG(duration_ms)    OVER (PARTITION BY task_name), 2) AS media_ms,
-        ROUND(STDDEV(duration_ms) OVER (PARTITION BY task_name), 2) AS stddev_ms
-    FROM dag_engine.task_instances
-    WHERE status = 'SUCCESS'
+        ti.task_name, ti.run_id, ti.duration_ms, dr.dag_name,
+        ROUND(AVG(ti.duration_ms)    OVER (PARTITION BY dr.dag_name, ti.task_name), 2) AS media_ms,
+        ROUND(STDDEV(ti.duration_ms) OVER (PARTITION BY dr.dag_name, ti.task_name), 2) AS stddev_ms
+    FROM dag_engine.task_instances ti
+    JOIN dag_engine.dag_runs dr ON dr.run_id = ti.run_id
+    WHERE ti.status = 'SUCCESS'
 ),
 scored AS (
     SELECT *,
         ROUND((duration_ms - media_ms) / NULLIF(stddev_ms, 0), 2) AS z_score
     FROM stats
 )
-SELECT *,
+SELECT task_name, run_id, duration_ms, media_ms, stddev_ms, z_score,
     CASE
         WHEN z_score > 2.0 THEN '🔴 ANOMALIA ESTATISTICA (Lento)'
         WHEN z_score > 1.0 THEN '🟡 DEGRADACAO LENTA'
         ELSE                    '🟢 OK / DENTRO DO NORMAL'
-    END AS health_flag
+    END AS health_flag,
+    dag_name
 FROM scored;
 
 -- ==============================================================================
@@ -114,20 +117,59 @@ ORDER BY pipeline_name, step_name;
 -- ==============================================================================
 -- Permite carregar a topologia do DAG via um payload JSON (estilo dbt/Airflow configs).
 
+-- fn_default_call_args: call_args de uma task que não os declara, pela aridade de call_fn.
+--   - a rotina aceita a chamada com 1 argumento → ["$1"] (a data da run). Tem precedência:
+--     "p DATE DEFAULT NULL" e as sobrecargas f() + f(date) recebem $1;
+--   - aceita só a chamada sem argumentos → [];
+--   - não aceita nenhuma das duas, ou não existe → ["$1"] (fn_validate_spec recusa).
+CREATE OR REPLACE FUNCTION dag_engine.fn_default_call_args(p_call_fn TEXT)
+RETURNS JSONB LANGUAGE sql STABLE AS $$
+    SELECT CASE
+        WHEN NOT bool_or(p.pronargs >= 1 AND p.pronargs - p.pronargdefaults <= 1)
+         AND bool_or(p.pronargs - p.pronargdefaults = 0) THEN '[]'::JSONB
+        ELSE '["$1"]'::JSONB
+    END
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = split_part(p_call_fn, '.', 1)
+      AND p.proname = split_part(p_call_fn, '.', 2)
+      AND p_call_fn ~ '^[^.]+\.[^.]+$';
+$$;
+
+-- fn_normalize_layer: valor canônico da chave "layer". O vocabulário do
+-- table_layer_registry (Bronze, Silver, Gold, Semantic) é normalizado sem diferenciar
+-- maiúsculas ("SILVER" → "Silver"); outros valores ficam como escritos.
+CREATE OR REPLACE FUNCTION dag_engine.fn_normalize_layer(p_layer JSONB)
+RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE
+        WHEN jsonb_typeof(p_layer) = 'string' AND lower(p_layer #>> '{}') IN ('bronze', 'silver', 'gold', 'semantic')
+        THEN to_jsonb(initcap(p_layer #>> '{}'))
+        ELSE p_layer
+    END;
+$$;
+
 -- fn_normalize_spec: forma canônica de um spec, lida por todo o motor (validação, load,
 -- semver, diff de versões, Mermaid de versão histórica). dag_versions.spec guarda o que o
 -- usuário escreveu; comparações entre versões usam esta forma, então escrever o mesmo
 -- spec de outro jeito (atalho, defaults explícitos) não cria versão.
 --   - atalho "trigger": "<dag>" → "call_fn": "pgflow.trigger_dag",
 --     "call_args": [{"literal": "<dag>"}, "$1"]; exclusivo com call_fn/call_args/chunk_config
---   - defaults da task: call_args ["$1"], dependencies [], max_retries 0, retry_delay_seconds 5
+--   - "medallion_layer" (obsoleta) vira "layer"; as duas com valores diferentes: erro.
+--     layer com caixa normalizada (fn_normalize_layer)
+--   - call_args ausente: resolvido pela aridade de call_fn (fn_default_call_args): ["$1"]
+--     se a rotina aceita 1 argumento, [] se aceita só 0
+--   - defaults da task: dependencies [], max_retries 0, retry_delay_seconds 5
 --   - defaults de chunk_config: buckets 4, method "range"
---   - default do manifest: allow_disconnected false
+--   - defaults do manifest: allow_disconnected false, lineage_check "warn"
+--   - contracts: severity "error", name "<dag>__contract_<tabela>", tasks = escritores
+--     da tabela pela linhagem (fn_contract_writers)
 -- Chaves opcionais sem default (layer, medallion_layer, sla_ms_override, chunk_config,
 -- schedule, description) não são criadas. Idempotente e tolerante a specs malformados:
 -- não converte tipos (isso é de fn_validate_spec, que valida o resultado desta função).
+-- STABLE: a resolução de call_args lê o catálogo.
+
 CREATE OR REPLACE FUNCTION dag_engine.fn_normalize_spec(p_spec JSONB)
-RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
 DECLARE
     v_tasks    JSONB := COALESCE(p_spec->'tasks', p_spec);
     v_out      JSONB := '[]';
@@ -161,7 +203,27 @@ BEGIN
                     'call_args', jsonb_build_array(jsonb_build_object('literal', v_task->'trigger'), '$1'));
             END IF;
 
-            v_task := jsonb_build_object('call_args', '["$1"]'::JSONB, 'dependencies', '[]'::JSONB,
+            IF v_task ? 'medallion_layer' THEN
+                IF v_task ? 'layer' AND dag_engine.fn_normalize_layer(v_task->'layer')
+                        IS DISTINCT FROM dag_engine.fn_normalize_layer(v_task->'medallion_layer') THEN
+                    RAISE EXCEPTION 'DAG Spec Error: a task "%" declara "layer" (%) e "medallion_layer" (%) com valores diferentes.',
+                        v_tname, v_task->'layer', v_task->'medallion_layer'
+                        USING HINT = '"medallion_layer" é o nome antigo de "layer": use só "layer".';
+                END IF;
+                v_task := (v_task - 'medallion_layer')
+                          || jsonb_build_object('layer', COALESCE(v_task->'layer', v_task->'medallion_layer'));
+            END IF;
+            IF v_task ? 'layer' THEN
+                v_task := jsonb_set(v_task, '{layer}', dag_engine.fn_normalize_layer(v_task->'layer'));
+            END IF;
+
+            IF NOT v_task ? 'call_args' THEN
+                v_task := v_task || jsonb_build_object('call_args', COALESCE(
+                    CASE WHEN jsonb_typeof(v_task->'call_fn') = 'string'
+                         THEN dag_engine.fn_default_call_args(v_task->>'call_fn') END,
+                    '["$1"]'::JSONB));
+            END IF;
+            v_task := jsonb_build_object('dependencies', '[]'::JSONB,
                                          'max_retries', 0, 'retry_delay_seconds', 5) || v_task;
 
             IF jsonb_typeof(v_task->'chunk_config') = 'object' THEN
@@ -173,9 +235,72 @@ BEGIN
     END LOOP;
 
     IF jsonb_typeof(p_spec) = 'object' THEN
-        RETURN '{"allow_disconnected": false}'::JSONB || jsonb_set(p_spec, '{tasks}', v_out);
+        -- contracts: severity "error", name "<dag>__contract_<tabela>" e tasks (escritores,
+        -- pela linhagem: fn_contract_writers) quando ausentes
+        IF jsonb_typeof(p_spec->'contracts') = 'array' THEN
+            p_spec := jsonb_set(p_spec, '{contracts}', COALESCE((
+                SELECT jsonb_agg(CASE
+                    WHEN jsonb_typeof(c) = 'object' AND jsonb_typeof(c->'table') = 'string' THEN
+                        jsonb_build_object(
+                            'severity', 'error',
+                            'name', format('%s__contract_%s', COALESCE(p_spec->>'name', 'default'),
+                                           regexp_replace(c->>'table', '^.*\.', '')),
+                            'tasks', dag_engine.fn_contract_writers(v_out, c->>'table')) || c
+                    ELSE c END ORDER BY o)
+                FROM jsonb_array_elements(p_spec->'contracts') WITH ORDINALITY AS x(c, o)), '[]'));
+        END IF;
+        RETURN '{"allow_disconnected": false, "lineage_check": "warn"}'::JSONB || jsonb_set(p_spec, '{tasks}', v_out);
     END IF;
     RETURN v_out;
+END;
+$$;
+
+-- fn_tasks_with_contracts: as tasks de um spec normalizado com uma task-portão por
+-- contrato (data contracts, engine/14). A portão chama dag_engine.proc_contract_gate,
+-- depende dos escritores da tabela e passa a ser dependência dos consumidores diretos
+-- deles (tasks que dependem de um escritor), exceto dos que são ancestrais de um
+-- escritor (criaria ciclo). Sem contracts: as tasks do spec.
+CREATE OR REPLACE FUNCTION dag_engine.fn_tasks_with_contracts(p_spec JSONB)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_tasks   JSONB := COALESCE(p_spec->'tasks', p_spec);
+    v_c       JSONB;
+    v_writers TEXT[];
+    v_anc     TEXT[];
+BEGIN
+    IF jsonb_typeof(p_spec) <> 'object' OR jsonb_typeof(p_spec->'contracts') IS DISTINCT FROM 'array' THEN
+        RETURN v_tasks;
+    END IF;
+    FOR v_c IN SELECT * FROM jsonb_array_elements(p_spec->'contracts') LOOP
+        v_writers := ARRAY(SELECT jsonb_array_elements_text(v_c->'tasks'));
+        -- ancestrais dos escritores: não podem esperar pela portão
+        WITH RECURSIVE anc(n) AS (
+            SELECT d FROM jsonb_array_elements(v_tasks) t, jsonb_array_elements_text(t->'dependencies') d
+            WHERE t->>'task_name' = ANY (v_writers)
+            UNION
+            SELECT d FROM anc JOIN jsonb_array_elements(v_tasks) t ON t->>'task_name' = anc.n,
+                 jsonb_array_elements_text(t->'dependencies') d
+        )
+        SELECT array_agg(n) INTO v_anc FROM anc;
+
+        SELECT jsonb_agg(CASE
+                   WHEN NOT (t->>'task_name' = ANY (v_writers))
+                    AND NOT (t->>'task_name' = ANY (COALESCE(v_anc, '{}')))
+                    AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(t->'dependencies') d WHERE d = ANY (v_writers))
+                   THEN jsonb_set(t, '{dependencies}', (t->'dependencies') || to_jsonb(v_c->>'name'))
+                   ELSE t END ORDER BY o)
+        INTO v_tasks
+        FROM jsonb_array_elements(v_tasks) WITH ORDINALITY AS x(t, o);
+
+        v_tasks := v_tasks || jsonb_build_array(jsonb_build_object(
+            'task_name', v_c->>'name',
+            'call_fn', 'dag_engine.proc_contract_gate',
+            'call_args', jsonb_build_array(jsonb_build_object('literal', v_c->>'table'), '$1'),
+            'dependencies', v_c->'tasks',
+            'max_retries', 0,
+            'retry_delay_seconds', 5));
+    END LOOP;
+    RETURN v_tasks;
 END;
 $$;
 
@@ -262,22 +387,33 @@ $$;
 --     identificadores inexistentes falham no deploy e não na execução
 --   - schedule que não é uma expressão cron
 --   - dependência que não é uma task do próprio spec (typo, outro DAG)
---   - chunk_config inválido (chaves, column, buckets, method) ou call_args sem o
---     token do método (senão cada chunk processaria TODOS os dados)
---   - task_name (inclusive sub-tasks _chunk_N) que já pertence a OUTRO DAG
+--   - chunk_config inválido (chaves, column, buckets, method), ou task particionada que
+--     não recebe o chunk: nem o token do método em call_args, nem uma chamada direta a
+--     pgflow.in_chunk (hash) / pgflow.chunk_window (range) no corpo da rotina
+--     (senão cada chunk processaria TODOS os dados)
+--   - contracts inválidos (fn_validate_contracts: tabela, colunas, tipos, regras, escritores)
+--   - task_name (inclusive sub-tasks _chunk_N e tasks-portão de contrato) que já pertence a OUTRO DAG
 -- Por fim valida que o grafo é único e conexo (fn_validate_single_graph), a menos
--- que o manifest declare "allow_disconnected": true.
-CREATE OR REPLACE FUNCTION dag_engine.fn_validate_spec(p_spec JSONB)
+-- que o manifest declare "allow_disconnected": true, e confere as dependencies com a
+-- linhagem de tabelas (fn_lineage_findings), conforme "lineage_check":
+--   "warn" (padrão): WARNING para dependência faltando, NOTICE para dependência sem
+--   tabela em comum; "strict": dependência faltando é erro; "off": não confere.
+-- p_warn: emite os WARNINGs (FALSE em proc_load_dag_spec, que revalida um spec que o
+-- deploy acabou de validar). Avisa, sem recusar:
+--   - task sem call_args cuja rotina recebe $1 num parâmetro que não é DATE/TIMESTAMP
+--   - chave "medallion_layer" (obsoleta: sinônimo de "layer")
+DROP FUNCTION IF EXISTS dag_engine.fn_validate_spec(JSONB);
+CREATE OR REPLACE FUNCTION dag_engine.fn_validate_spec(p_spec JSONB, p_warn BOOLEAN DEFAULT TRUE)
 RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
-    c_spec_keys CONSTANT TEXT[] := ARRAY['name', 'description', 'schedule', 'tasks', 'allow_disconnected'];
+    c_spec_keys CONSTANT TEXT[] := ARRAY['name', 'description', 'schedule', 'tasks', 'allow_disconnected',
+                                         'lineage_check', 'contracts'];
     c_task_keys CONSTANT TEXT[] := ARRAY['task_name', 'call_fn', 'call_args', 'trigger', 'dependencies',
                                          'medallion_layer', 'layer', 'max_retries',
                                          'retry_delay_seconds', 'sla_ms_override', 'chunk_config'];
     v_tasks    JSONB;
     v_dag_name TEXT  := COALESCE(p_spec->>'name', 'default');
     v_names    TEXT[];
-    v_all      TEXT[];
     v_task     JSONB;
     v_tname    TEXT;
     v_cfg      JSONB;
@@ -291,8 +427,24 @@ DECLARE
     v_key      TEXT;
     v_bad      TEXT;
     v_child    TEXT;
+    v_implicit TEXT[];
+    v_legacy   TEXT;
 BEGIN
+    -- Tasks sem call_args no spec escrito: a normalização os resolve pela aridade
+    SELECT array_agg(t->>'task_name') INTO v_implicit
+    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(COALESCE(p_spec->'tasks', p_spec)) = 'array'
+                                   THEN COALESCE(p_spec->'tasks', p_spec) ELSE '[]' END) t
+    WHERE jsonb_typeof(t) = 'object' AND NOT t ? 'call_args' AND NOT t ? 'trigger';
+    SELECT string_agg(t->>'task_name', ', ') INTO v_legacy
+    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(COALESCE(p_spec->'tasks', p_spec)) = 'array'
+                                   THEN COALESCE(p_spec->'tasks', p_spec) ELSE '[]' END) t
+    WHERE jsonb_typeof(t) = 'object' AND t ? 'medallion_layer';
+
     p_spec  := dag_engine.fn_normalize_spec(p_spec);
+    IF p_warn AND v_legacy IS NOT NULL THEN
+        RAISE WARNING 'DAG Spec: "medallion_layer" está obsoleta (tasks: %); use "layer".', v_legacy
+            USING HINT = 'Trocar "medallion_layer" por "layer" com o mesmo valor não cria versão.';
+    END IF;
     v_tasks := COALESCE(p_spec->'tasks', p_spec);
 
     IF jsonb_typeof(p_spec) = 'object' THEN
@@ -304,6 +456,11 @@ BEGIN
         END IF;
         IF p_spec ? 'allow_disconnected' AND jsonb_typeof(p_spec->'allow_disconnected') <> 'boolean' THEN
             RAISE EXCEPTION 'DAG Spec Error: "allow_disconnected" deve ser true ou false.';
+        END IF;
+        IF p_spec ? 'lineage_check' AND (jsonb_typeof(p_spec->'lineage_check') <> 'string'
+                                         OR p_spec->>'lineage_check' NOT IN ('warn', 'strict', 'off')) THEN
+            RAISE EXCEPTION 'DAG Spec Error: "lineage_check" inválido: %.', p_spec->'lineage_check'
+                USING HINT = 'Use "warn" (padrão), "strict" ou "off".';
         END IF;
         IF p_spec ? 'schedule' AND jsonb_typeof(p_spec->'schedule') <> 'null' THEN
             IF jsonb_typeof(p_spec->'schedule') <> 'string'
@@ -361,13 +518,8 @@ BEGIN
             END IF;
         END LOOP;
 
-        FOREACH v_key IN ARRAY ARRAY['medallion_layer', 'layer'] LOOP
-            IF v_task ? v_key AND jsonb_typeof(v_task->v_key) NOT IN ('string', 'null') THEN
-                RAISE EXCEPTION 'DAG Spec Error: "%" da task "%" deve ser texto.', v_key, v_tname;
-            END IF;
-        END LOOP;
-        IF length(v_task->>'medallion_layer') > 25 THEN
-            RAISE EXCEPTION 'DAG Spec Error: medallion_layer da task "%" excede 25 caracteres.', v_tname;
+        IF v_task ? 'layer' AND jsonb_typeof(v_task->'layer') NOT IN ('string', 'null') THEN
+            RAISE EXCEPTION 'DAG Spec Error: "layer" da task "%" deve ser texto.', v_tname;
         END IF;
     END LOOP;
 
@@ -418,7 +570,26 @@ BEGIN
             END IF;
             RAISE EXCEPTION 'DAG Spec Error: call_fn "%" (task "%") não aceita % argumento(s).',
                 v_task->>'call_fn', v_tname, v_nargs
-                USING HINT = format('Assinatura(s) existente(s): %s. Sem "call_args", a rotina recebe 1 argumento ($1 = data da run).', v_bad);
+                USING HINT = format('Assinatura(s) existente(s): %s. Sem "call_args", a rotina recebe $1 (a data '
+                                 || 'da run) se aceita 1 argumento, ou nenhum se aceita só 0.', v_bad);
+        END IF;
+
+        -- call_args resolvido para ["$1"]: a data da run vai para o 1º parâmetro. Se nenhuma
+        -- sobrecarga que aceita 1 argumento o declara como data, o texto da data seria
+        -- convertido em silêncio para outro tipo: avisa.
+        IF p_warn AND v_tname = ANY (v_implicit) AND v_task->'call_args' = '["$1"]'::JSONB THEN
+            SELECT string_agg(DISTINCT format_type(p.proargtypes[0], NULL), ', ') INTO v_bad
+            FROM pg_catalog.pg_proc p
+            WHERE p.proname = split_part(v_task->>'call_fn', '.', 2)
+              AND p.pronamespace = (SELECT oid FROM pg_namespace
+                                    WHERE nspname = split_part(v_task->>'call_fn', '.', 1))
+              AND p.pronargs >= 1 AND p.pronargs - p.pronargdefaults <= 1
+            HAVING NOT bool_or(p.proargtypes[0] IN ('date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype));
+            IF v_bad IS NOT NULL THEN
+                RAISE WARNING 'DAG Spec: a task "%" não declara call_args e recebe a data da run ($1) num parâmetro % de "%".',
+                    v_tname, v_bad, v_task->>'call_fn'
+                    USING HINT = 'Se o parâmetro não é a data da run, declare "call_args".';
+            END IF;
         END IF;
 
         -- call_args: forma de cada argumento + análise sintática/semântica sem executar
@@ -477,7 +648,6 @@ BEGIN
     END LOOP;
 
     -- chunk_config
-    v_all := v_names;
     FOR v_task IN SELECT * FROM jsonb_array_elements(v_tasks) WHERE value ? 'chunk_config' LOOP
         v_cfg := v_task->'chunk_config';
         IF jsonb_typeof(v_cfg) <> 'object' THEN
@@ -491,8 +661,8 @@ BEGIN
                 v_task->>'task_name', v_bad USING HINT = 'Chaves aceitas: column, buckets, method.';
         END IF;
 
-        IF jsonb_typeof(v_cfg->'column') IS DISTINCT FROM 'string' OR btrim(v_cfg->>'column') = '' THEN
-            RAISE EXCEPTION 'DAG Spec Error: chunk_config da task "%" exige "column" (texto).', v_task->>'task_name';
+        IF v_cfg ? 'column' AND (jsonb_typeof(v_cfg->'column') IS DISTINCT FROM 'string' OR btrim(v_cfg->>'column') = '') THEN
+            RAISE EXCEPTION 'DAG Spec Error: chunk_config.column da task "%" deve ser texto.', v_task->>'task_name';
         END IF;
 
         IF v_cfg ? 'buckets' AND (jsonb_typeof(v_cfg->'buckets') <> 'number'
@@ -512,30 +682,40 @@ BEGIN
                 v_task->>'task_name', v_method USING HINT = 'Métodos aceitos: hash, range (padrão).';
         END IF;
 
-        -- Sem o token, todos os chunks recebem os mesmos argumentos e processam tudo.
+        -- A task precisa receber o chunk, senão todos os chunks processam tudo: pelos
+        -- tokens em call_args (forma antiga) ou chamando pgflow.in_chunk (hash) /
+        -- pgflow.chunk_window (range) diretamente no corpo da rotina. Só chamadas
+        -- diretas são vistas (leitura do texto da rotina, como fn_table_lineage).
         v_args := (v_task->'call_args')::TEXT;
-        IF v_method = 'hash' AND strpos(v_args, '$chunk_filter') = 0 THEN
-            RAISE EXCEPTION 'DAG Spec Error: task "%" usa chunking hash mas call_args não contém "$chunk_filter".',
-                v_task->>'task_name';
+        IF NOT (CASE v_method
+                    WHEN 'hash'  THEN strpos(v_args, '$chunk_filter') > 0
+                    ELSE strpos(v_args, '$range_start') > 0 AND strpos(v_args, '$range_end') > 0
+                END)
+           AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_proc p
+                WHERE p.proname = split_part(v_task->>'call_fn', '.', 2)
+                  AND p.pronamespace = (SELECT oid FROM pg_namespace
+                                        WHERE nspname = split_part(v_task->>'call_fn', '.', 1))
+                  AND p.prosrc ~* ('pgflow\s*\.\s*' || CASE v_method WHEN 'hash' THEN 'in_chunk' ELSE 'chunk_window' END || '\s*\('))
+        THEN
+            RAISE EXCEPTION 'DAG Spec Error: task "%" usa chunking % mas não recebe o chunk: o corpo de "%" não chama %, e call_args não contém %.',
+                v_task->>'task_name', v_method, v_task->>'call_fn',
+                CASE v_method WHEN 'hash' THEN 'pgflow.in_chunk(<coluna>)' ELSE 'pgflow.chunk_window()' END,
+                CASE v_method WHEN 'hash' THEN '"$chunk_filter"' ELSE '"$range_start" e "$range_end"' END
+                USING HINT = CASE v_method
+                    WHEN 'hash' THEN 'Filtre as linhas com WHERE pgflow.in_chunk(<coluna>) na própria rotina.'
+                    ELSE 'Filtre as linhas com WHERE <timestamp> <@ pgflow.chunk_window() na própria rotina.' END;
         END IF;
-        IF v_method = 'range' AND (strpos(v_args, '$range_start') = 0 OR strpos(v_args, '$range_end') = 0) THEN
-            RAISE EXCEPTION 'DAG Spec Error: task "%" usa chunking range mas call_args não contém "$range_start" e "$range_end".',
+        IF v_method = 'hash' AND strpos(v_args, '$chunk_filter') > 0 AND NOT v_cfg ? 'column' THEN
+            RAISE EXCEPTION 'DAG Spec Error: chunk_config da task "%" exige "column" (texto) com o token "$chunk_filter".',
                 v_task->>'task_name';
         END IF;
 
-        v_all := v_all || ARRAY(SELECT (v_task->>'task_name') || '_chunk_' || i
-                                FROM generate_series(0, v_buckets - 1) i);
     END LOOP;
 
-    -- Nomes já usados por outro DAG (task_name é único no motor)
-    SELECT string_agg(format('%s (DAG "%s")', t.task_name, t.dag_name), ', ') INTO v_bad
-    FROM dag_engine.tasks t
-    WHERE t.task_name = ANY (v_all)
-      AND t.dag_name IS DISTINCT FROM v_dag_name;
-    IF v_bad IS NOT NULL THEN
-        RAISE EXCEPTION 'DAG Spec Error: task_name já pertence a outro DAG: %.', v_bad
-            USING HINT = 'task_name é único em todo o motor. Renomeie a task (ex.: prefixe com o nome do DAG).';
-    END IF;
+    -- Data contracts (engine/14): catálogo, escritores e nomes das tasks-portão.
+    -- task_name só precisa ser único dentro do DAG (#28): outro DAG pode usar os mesmos nomes.
+    PERFORM dag_engine.fn_validate_contracts(p_spec);
 
     -- DAG de DAGs: pgflow.trigger_dag recebe o DAG filho como literal; ele precisa
     -- existir e não pode (direta ou indiretamente) disparar este DAG.
@@ -569,6 +749,32 @@ BEGIN
 
     IF COALESCE((p_spec->>'allow_disconnected')::BOOLEAN, FALSE) IS FALSE THEN
         PERFORM dag_engine.fn_validate_single_graph(p_spec);
+    END IF;
+
+    -- dependencies × linhagem de tabelas (fn_lineage_findings): "warn" avisa, "strict"
+    -- recusa as dependências faltando (no DAG e, num orquestrador, entre os DAGs filhos)
+    IF COALESCE(p_spec->>'lineage_check', 'warn') <> 'off' THEN
+        SELECT string_agg(format('%s lê %s, escrita por %s%s', f.task_name, f.table_name, f.dependency,
+                                 CASE WHEN f.finding = 'MISSING_DAG_ORDER' THEN ' (' || f.detail || ')' ELSE '' END),
+                          '; ')
+        INTO v_bad
+        FROM dag_engine.fn_lineage_findings(p_spec) f
+        WHERE f.finding IN ('MISSING_DEPENDENCY', 'MISSING_DAG_ORDER');
+        IF v_bad IS NOT NULL AND p_spec->>'lineage_check' = 'strict' THEN
+            RAISE EXCEPTION 'DAG Spec Error: dependência(s) faltando pela linhagem de tabelas: %.', v_bad
+                USING HINT = 'Declare a dependência ou, se a ordem não importa (fatias disjuntas), '
+                          || 'use "lineage_check": "warn". Detalhes: pgflow.lineage_check(dag).';
+        ELSIF v_bad IS NOT NULL AND p_warn THEN
+            RAISE WARNING 'DAG Spec: dependência(s) faltando pela linhagem de tabelas: %.', v_bad
+                USING HINT = 'Declare a dependência, ou "lineage_check": "off" se a ordem não importa.';
+        END IF;
+        IF p_warn THEN
+            SELECT string_agg(format('%s → %s', f.task_name, f.dependency), ', ') INTO v_bad
+            FROM dag_engine.fn_lineage_findings(p_spec) f WHERE f.finding = 'NO_SHARED_TABLE';
+            IF v_bad IS NOT NULL THEN
+                RAISE NOTICE 'DAG Spec: dependência(s) sem tabela em comum (só de ordem): %.', v_bad;
+            END IF;
+        END IF;
     END IF;
 END;
 $$;

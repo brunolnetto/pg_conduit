@@ -5,8 +5,9 @@
 #   1. Reseta o banco (scripts/setup_database.sql + remove schemas do motor)
 #   2. Aplica pgflow_engine.sql (duas vezes: valida idempotência)
 #   3. Executa cada exemplo a partir do raw (examples/*/run_all.sql)
-#   4. Checa invariantes (runs, tasks, workers, versões, camadas derivadas)
-#   5. Suíte de testes do motor com cobertura (tests/run.sh, banco próprio)
+#   4. Diagnóstico genérico (examples/diagnostico.sql) no orquestrador de cada domínio
+#   5. Checa invariantes (runs, tasks, workers, versões, camadas derivadas)
+#   6. Suíte de testes do motor com cobertura (tests/run.sh, banco próprio)
 #
 # Por padrão fala com o container do docker-compose. Para outro servidor:
 #   PSQL="psql -h localhost -p 5432 -U pgflow -d pgflow" ./scripts/validate_all.sh
@@ -52,6 +53,10 @@ reset_database() {
 
 load_engine()  { expand_sql "$PROJECT_ROOT/pgflow_engine.sql" | run_sql; }
 run_example()  { expand_sql "$EXAMPLES_DIR/$1/run_all.sql" | run_sql; }
+# Diagnóstico genérico (examples/diagnostico.sql) sobre o orquestrador do domínio
+run_diagnostico() {
+    expand_sql "$EXAMPLES_DIR/diagnostico.sql" | $PSQL -X -q -v ON_ERROR_STOP=1 -v dag="$1" >> "$LOG_FILE" 2>&1
+}
 
 # Falha cedo, com orientação, se o banco não responde. Caso comum: ambiente criado
 # antes da troca de nomes (container curso_modelagem_postgres, banco curso_modelagem,
@@ -176,6 +181,9 @@ step "Engine (1ª aplicação)"                  load_engine
 step "Engine (reaplicação — idempotência)"   load_engine
 for ex in "${EXAMPLES[@]}"; do
     step "Domínio $ex (raw → DAGs → análise)" run_example "$ex"
+done
+for ex in "${EXAMPLES[@]}"; do
+    step "Diagnóstico de ${ex}_diario (examples/diagnostico.sql)" run_diagnostico "${ex}_diario"
 done
 step "Invariantes"                            check_invariants
 step "Testes do motor + cobertura"           run_engine_tests

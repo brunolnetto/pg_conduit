@@ -1,0 +1,542 @@
+-- ==============================================================================
+-- pgflow engine — 14_data_contracts
+-- ==============================================================================
+-- Data contracts: a chave "contracts" do manifest declara, por tabela escrita pelo
+-- DAG, colunas (tipo, not_null, unique, accepted_values, min/max, matches,
+-- references) e regras de tabela (unique composto, rows, expressions,
+-- strict_columns). O deploy confere o contrato contra o catálogo
+-- (fn_validate_contracts); cada run o confere contra os dados numa task-portão
+-- gerada pelo motor (fn_tasks_with_contracts, em 03), que depende dos escritores
+-- e bloqueia os consumidores. Desenho: issue #31.
+-- ==============================================================================
+
+-- Resultado de cada checagem de cada tentativa de uma task-portão
+CREATE TABLE IF NOT EXISTS dag_engine.contract_results (
+    result_id    BIGSERIAL PRIMARY KEY,
+    run_id       INT NOT NULL REFERENCES dag_engine.dag_runs (run_id) ON DELETE CASCADE,
+    task_name    VARCHAR(100) NOT NULL,
+    attempt      INT,
+    table_name   TEXT NOT NULL,
+    check_name   TEXT NOT NULL,
+    column_name  TEXT,
+    severity     TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('PASS', 'WARN', 'FAIL')),
+    failing_rows BIGINT,
+    detail       TEXT,
+    checked_at   TIMESTAMP NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS idx_contract_results_run ON dag_engine.contract_results (run_id, task_name);
+
+-- fn_contract_writers: tasks do spec cuja rotina escreve a tabela (fn_task_lineage).
+-- Usada pela normalização quando o contrato não declara "tasks". Tolerante: tabela
+-- inexistente ou tasks malformadas dão lista vazia (a validação explica o erro).
+CREATE OR REPLACE FUNCTION dag_engine.fn_contract_writers(p_tasks JSONB, p_table TEXT)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_rel REGCLASS;
+BEGIN
+    BEGIN
+        v_rel := to_regclass(p_table);
+    EXCEPTION WHEN OTHERS THEN
+        RETURN '[]';
+    END;
+    IF v_rel IS NULL OR jsonb_typeof(p_tasks) IS DISTINCT FROM 'array' THEN
+        RETURN '[]';
+    END IF;
+    RETURN COALESCE((
+        SELECT jsonb_agg(t->>'task_name' ORDER BY o)
+        FROM jsonb_array_elements(p_tasks) WITH ORDINALITY AS x(t, o)
+        WHERE jsonb_typeof(t) = 'object' AND jsonb_typeof(t->'call_fn') = 'string'
+          AND EXISTS (SELECT 1 FROM dag_engine.fn_task_lineage(t->>'call_fn') l
+                      WHERE l.direction = 'WRITE'
+                        AND to_regclass(format('%I.%I', l.table_schema, l.table_name)) = v_rel)
+    ), '[]');
+END;
+$$;
+
+-- fn_validate_contracts: confere "contracts" de um spec normalizado contra o catálogo,
+-- sem executar nada (expressions passam por EXPLAIN). Chamada por fn_validate_spec.
+CREATE OR REPLACE FUNCTION dag_engine.fn_validate_contracts(p_spec JSONB)
+RETURNS VOID LANGUAGE plpgsql AS $$   -- volátil: EXPLAIN não roda em função STABLE
+DECLARE
+    c_keys     CONSTANT TEXT[] := ARRAY['table', 'name', 'partition', 'columns', 'unique', 'rows',
+                                        'expressions', 'strict_columns', 'severity', 'tasks'];
+    c_col_keys CONSTANT TEXT[] := ARRAY['type', 'not_null', 'unique', 'accepted_values', 'min', 'max',
+                                        'matches', 'references'];
+    v_contracts JSONB := p_spec->'contracts';
+    v_tasks     TEXT[];
+    v_c         JSONB;
+    v_label     TEXT;
+    v_rel       REGCLASS;
+    v_seen      REGCLASS[] := '{}';
+    v_bad       TEXT;
+    v_col       TEXT;
+    v_def       JSONB;
+    v_typ       OID;
+    v_typmod    INT;
+    v_coltype   TEXT;
+    v_decl      TEXT;
+    v_ref       REGCLASS;
+    v_e         JSONB;
+    v_names     TEXT[] := '{}';
+BEGIN
+    IF v_contracts IS NULL THEN
+        RETURN;
+    END IF;
+    IF jsonb_typeof(v_contracts) <> 'array' THEN
+        RAISE EXCEPTION 'DAG Spec Error: "contracts" deve ser uma lista de contratos.';
+    END IF;
+    SELECT array_agg(t->>'task_name') INTO v_tasks FROM jsonb_array_elements(p_spec->'tasks') t;
+
+    FOR v_c IN SELECT * FROM jsonb_array_elements(v_contracts) LOOP
+        IF jsonb_typeof(v_c) <> 'object' OR jsonb_typeof(v_c->'table') IS DISTINCT FROM 'string' THEN
+            RAISE EXCEPTION 'DAG Spec Error: cada contrato deve ser um objeto com "table" (texto): %.', v_c;
+        END IF;
+        v_label := v_c->>'table';
+        SELECT string_agg(k, ', ') INTO v_bad FROM jsonb_object_keys(v_c) k WHERE k <> ALL (c_keys);
+        IF v_bad IS NOT NULL THEN
+            RAISE EXCEPTION 'DAG Spec Error: chave(s) desconhecida(s) no contrato de %: %.', v_label, v_bad
+                USING HINT = 'Chaves aceitas: ' || array_to_string(c_keys, ', ') || '.';
+        END IF;
+        BEGIN
+            v_rel := to_regclass(v_label);
+        EXCEPTION WHEN OTHERS THEN
+            v_rel := NULL;
+        END;
+        IF v_rel IS NULL THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: tabela inexistente.', v_label
+                USING HINT = 'Qualifique com o schema (ex.: "vendas.fato") e crie a tabela antes do deploy.';
+        END IF;
+        IF v_rel = ANY (v_seen) THEN
+            RAISE EXCEPTION 'DAG Spec Error: mais de um contrato para %.', v_label
+                USING HINT = 'Junte as checagens num contrato só.';
+        END IF;
+        v_seen := v_seen || v_rel;
+
+        -- name (já resolvido pela normalização) e severity
+        IF jsonb_typeof(v_c->'name') IS DISTINCT FROM 'string' OR length(v_c->>'name') > 100 THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: "name" deve ser texto de até 100 caracteres.', v_label;
+        END IF;
+        IF v_c->>'name' = ANY (v_tasks) OR v_c->>'name' = ANY (v_names) THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: o nome "%" já é de uma task ou de outro contrato.',
+                v_label, v_c->>'name'
+                USING HINT = 'O contrato vira uma task com esse nome: declare outro "name".';
+        END IF;
+        v_names := v_names || (v_c->>'name');
+        IF v_c->>'severity' NOT IN ('error', 'warn') OR jsonb_typeof(v_c->'severity') <> 'string' THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: "severity" deve ser "error" ou "warn".', v_label;
+        END IF;
+        IF v_c ? 'strict_columns' AND jsonb_typeof(v_c->'strict_columns') <> 'boolean' THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: "strict_columns" deve ser true ou false.', v_label;
+        END IF;
+
+        -- tasks: explícitas e do spec, ou encontradas pela linhagem
+        IF jsonb_typeof(v_c->'tasks') IS DISTINCT FROM 'array'
+           OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_c->'tasks') t WHERE jsonb_typeof(t) <> 'string') THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: "tasks" deve ser uma lista de nomes de task.', v_label;
+        END IF;
+        IF jsonb_array_length(v_c->'tasks') = 0 THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: nenhuma task do DAG escreve a tabela.', v_label
+                USING HINT = 'A linhagem não viu INSERT/UPDATE/DELETE/TRUNCATE na tabela (SQL dinâmico?): '
+                          || 'declare as tasks que a escrevem em "tasks".';
+        END IF;
+        SELECT string_agg(t, ', ') INTO v_bad
+        FROM jsonb_array_elements_text(v_c->'tasks') t WHERE t <> ALL (v_tasks);
+        IF v_bad IS NOT NULL THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: "tasks" cita task(s) fora do spec: %.', v_label, v_bad;
+        END IF;
+
+        -- partition
+        IF v_c ? 'partition' THEN
+            SELECT format_type(a.atttypid, NULL) INTO v_coltype FROM pg_attribute a
+            WHERE a.attrelid = v_rel AND a.attname = v_c->>'partition' AND a.attnum > 0 AND NOT a.attisdropped;
+            IF v_coltype IS NULL THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: coluna de "partition" inexistente: %.',
+                    v_label, v_c->'partition';
+            ELSIF v_coltype NOT IN ('date', 'timestamp without time zone', 'timestamp with time zone') THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: "partition" (%) deve ser DATE ou TIMESTAMP, não %.',
+                    v_label, v_c->>'partition', v_coltype;
+            END IF;
+        END IF;
+
+        -- columns
+        IF v_c ? 'columns' AND jsonb_typeof(v_c->'columns') <> 'object' THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: "columns" deve ser um objeto {coluna: regras}.', v_label;
+        END IF;
+        FOR v_col, v_def IN SELECT * FROM jsonb_each(COALESCE(v_c->'columns', '{}')) LOOP
+            SELECT a.atttypid, a.atttypmod INTO v_typ, v_typmod FROM pg_attribute a
+            WHERE a.attrelid = v_rel AND a.attname = v_col AND a.attnum > 0 AND NOT a.attisdropped;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: coluna inexistente: %.', v_label, v_col;
+            END IF;
+            IF jsonb_typeof(v_def) <> 'object' THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %, coluna %: as regras devem ser um objeto.', v_label, v_col;
+            END IF;
+            SELECT string_agg(k, ', ') INTO v_bad FROM jsonb_object_keys(v_def) k WHERE k <> ALL (c_col_keys);
+            IF v_bad IS NOT NULL THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %, coluna %: regra(s) desconhecida(s): %.', v_label, v_col, v_bad
+                    USING HINT = 'Regras aceitas: ' || array_to_string(c_col_keys, ', ') || '.';
+            END IF;
+            IF v_def ? 'type' THEN
+                v_decl := dag_engine.fn_contract_type_mismatch(v_def->>'type', v_typ, v_typmod);
+                IF v_decl IS NOT NULL THEN
+                    RAISE EXCEPTION 'DAG Spec Error: contrato de %, coluna %: %.', v_label, v_col, v_decl;
+                END IF;
+            END IF;
+            FOR v_decl IN SELECT k FROM unnest(ARRAY['not_null', 'unique']) k WHERE v_def ? k LOOP
+                IF jsonb_typeof(v_def->v_decl) <> 'boolean' THEN
+                    RAISE EXCEPTION 'DAG Spec Error: contrato de %, coluna %: "%" deve ser true ou false.', v_label, v_col, v_decl;
+                END IF;
+            END LOOP;
+            IF v_def ? 'accepted_values' AND (jsonb_typeof(v_def->'accepted_values') <> 'array'
+                                              OR jsonb_array_length(v_def->'accepted_values') = 0) THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %, coluna %: "accepted_values" deve ser uma lista não vazia.', v_label, v_col;
+            END IF;
+            FOR v_decl IN SELECT k FROM unnest(ARRAY['min', 'max']) k WHERE v_def ? k LOOP
+                BEGIN
+                    EXECUTE format('SELECT %L::%s', v_def->>v_decl, format_type(v_typ, v_typmod));
+                EXCEPTION WHEN OTHERS THEN
+                    RAISE EXCEPTION 'DAG Spec Error: contrato de %, coluna %: "%" (%) não converte para %: %',
+                        v_label, v_col, v_decl, v_def->v_decl, format_type(v_typ, v_typmod), SQLERRM;
+                END;
+            END LOOP;
+            IF v_def ? 'matches' THEN
+                BEGIN
+                    PERFORM '' ~ (v_def->>'matches');
+                EXCEPTION WHEN OTHERS THEN
+                    RAISE EXCEPTION 'DAG Spec Error: contrato de %, coluna %: "matches" não é uma regex válida: %',
+                        v_label, v_col, SQLERRM;
+                END;
+            END IF;
+            IF v_def ? 'references' THEN
+                IF jsonb_typeof(v_def->'references') <> 'object'
+                   OR jsonb_typeof(v_def->'references'->'table') IS DISTINCT FROM 'string'
+                   OR jsonb_typeof(v_def->'references'->'column') IS DISTINCT FROM 'string' THEN
+                    RAISE EXCEPTION 'DAG Spec Error: contrato de %, coluna %: "references" deve ser {"table": ..., "column": ...}.', v_label, v_col;
+                END IF;
+                BEGIN
+                    v_ref := to_regclass(v_def->'references'->>'table');
+                EXCEPTION WHEN OTHERS THEN
+                    v_ref := NULL;
+                END;
+                IF v_ref IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM pg_attribute a WHERE a.attrelid = v_ref AND a.attname = v_def->'references'->>'column'
+                      AND a.attnum > 0 AND NOT a.attisdropped) THEN
+                    RAISE EXCEPTION 'DAG Spec Error: contrato de %, coluna %: "references" aponta para %.% inexistente.',
+                        v_label, v_col, v_def->'references'->>'table', v_def->'references'->>'column';
+                END IF;
+            END IF;
+        END LOOP;
+
+        -- unique composto
+        IF v_c ? 'unique' THEN
+            IF jsonb_typeof(v_c->'unique') <> 'array' OR jsonb_array_length(v_c->'unique') = 0 THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: "unique" deve ser uma lista de colunas.', v_label;
+            END IF;
+            SELECT string_agg(u, ', ') INTO v_bad FROM jsonb_array_elements_text(v_c->'unique') u
+            WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = v_rel AND a.attname = u
+                                AND a.attnum > 0 AND NOT a.attisdropped);
+            IF v_bad IS NOT NULL THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: "unique" cita coluna(s) inexistente(s): %.', v_label, v_bad;
+            END IF;
+        END IF;
+
+        -- rows
+        IF v_c ? 'rows' THEN
+            IF jsonb_typeof(v_c->'rows') <> 'object'
+               OR EXISTS (SELECT 1 FROM jsonb_object_keys(v_c->'rows') k WHERE k NOT IN ('min', 'max'))
+               OR EXISTS (SELECT 1 FROM jsonb_each(v_c->'rows') e
+                          WHERE jsonb_typeof(e.value) <> 'number' OR (e.value)::NUMERIC < 0
+                             OR (e.value)::NUMERIC <> trunc((e.value)::NUMERIC))
+               OR (v_c->'rows'->>'min')::BIGINT > (v_c->'rows'->>'max')::BIGINT THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: "rows" deve ser {"min": n, "max": n}, inteiros >= 0 e min <= max.', v_label;
+            END IF;
+        END IF;
+
+        -- expressions: compiladas com EXPLAIN, sem executar
+        IF v_c ? 'expressions' AND jsonb_typeof(v_c->'expressions') <> 'array' THEN
+            RAISE EXCEPTION 'DAG Spec Error: contrato de %: "expressions" deve ser uma lista de {"name", "sql"}.', v_label;
+        END IF;
+        FOR v_e IN SELECT * FROM jsonb_array_elements(COALESCE(v_c->'expressions', '[]')) LOOP
+            IF jsonb_typeof(v_e) <> 'object' OR jsonb_typeof(v_e->'name') IS DISTINCT FROM 'string'
+               OR jsonb_typeof(v_e->'sql') IS DISTINCT FROM 'string'
+               OR EXISTS (SELECT 1 FROM jsonb_object_keys(v_e) k WHERE k NOT IN ('name', 'sql', 'severity'))
+               OR (v_e ? 'severity' AND v_e->>'severity' NOT IN ('error', 'warn')) THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: expressão inválida: % (use {"name", "sql", "severity"?}).', v_label, v_e;
+            END IF;
+            BEGIN
+                EXECUTE format('EXPLAIN SELECT 1 FROM %s WHERE (%s) IS NOT TRUE', v_rel, v_e->>'sql');
+            EXCEPTION WHEN OTHERS THEN
+                RAISE EXCEPTION 'DAG Spec Error: contrato de %: a expressão "%" não compila: %', v_label, v_e->>'name', SQLERRM;
+            END;
+        END LOOP;
+    END LOOP;
+END;
+$$;
+
+-- fn_contract_type_mismatch: NULL se a coluna (oid, typmod) tem o tipo declarado; senão a
+-- mensagem. Sem modificador, compara o tipo base ("numeric" aceita numeric(10,2)); com
+-- modificador, compara o tipo completo ("numeric(10,2)", "varchar(20)").
+CREATE OR REPLACE FUNCTION dag_engine.fn_contract_type_mismatch(p_declared TEXT, p_typ OID, p_typmod INT)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_base REGTYPE;
+    v_mod  TEXT := substring(p_declared FROM '\(.*\)$');
+BEGIN
+    BEGIN
+        v_base := to_regtype(btrim(regexp_replace(p_declared, '\(.*\)$', '')));
+    EXCEPTION WHEN OTHERS THEN
+        v_base := NULL;
+    END;
+    IF v_base IS NULL THEN
+        RETURN format('tipo desconhecido em "type": %s', p_declared);
+    END IF;
+    IF v_base::OID <> p_typ
+       OR (v_mod IS NOT NULL AND replace(format_type(v_base, NULL) || v_mod, ' ', '')
+                                 <> replace(format_type(p_typ, p_typmod), ' ', '')) THEN
+        RETURN format('o contrato declara %s, a coluna é %s', p_declared, format_type(p_typ, p_typmod));
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+-- fn_eval_contract: avalia um contrato (normalizado) contra os dados. Com "partition",
+-- as checagens de conteúdo olham só as linhas da data (p_date); p_date NULL ou sem
+-- "partition": a tabela inteira. Uma linha por checagem.
+CREATE OR REPLACE FUNCTION dag_engine.fn_eval_contract(p_contract JSONB, p_date DATE)
+RETURNS TABLE (check_name TEXT, column_name TEXT, severity TEXT, status TEXT, failing_rows BIGINT, detail TEXT)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_rel    REGCLASS := (p_contract->>'table')::REGCLASS;
+    v_sev    TEXT     := COALESCE(p_contract->>'severity', 'error');
+    v_scope  TEXT     := 'TRUE';
+    v_col    TEXT;
+    v_def    JSONB;
+    v_typ    OID;
+    v_typmod INT;
+    v_type   TEXT;
+    v_n      BIGINT;
+    v_e      JSONB;
+    v_cols   TEXT;
+    v_msg    TEXT;
+BEGIN
+    IF p_contract ? 'partition' AND p_date IS NOT NULL THEN
+        v_scope := format('%1$I >= %2$L::DATE AND %1$I < %2$L::DATE + 1', p_contract->>'partition', p_date);
+    END IF;
+
+    FOR v_col, v_def IN SELECT * FROM jsonb_each(COALESCE(p_contract->'columns', '{}')) ORDER BY 1 LOOP
+        SELECT a.atttypid, a.atttypmod INTO v_typ, v_typmod FROM pg_attribute a
+        WHERE a.attrelid = v_rel AND a.attname = v_col AND a.attnum > 0 AND NOT a.attisdropped;
+        IF NOT FOUND THEN
+            RETURN QUERY SELECT 'column'::TEXT, v_col, v_sev, dag_engine.fn_contract_status(v_sev, 1), NULL::BIGINT,
+                                'coluna removida da tabela'::TEXT;
+            CONTINUE;
+        END IF;
+        v_type := format_type(v_typ, v_typmod);
+        IF v_def ? 'type' THEN
+            v_msg := dag_engine.fn_contract_type_mismatch(v_def->>'type', v_typ, v_typmod);
+            RETURN QUERY SELECT 'type'::TEXT, v_col, v_sev, dag_engine.fn_contract_status(v_sev, (v_msg IS NOT NULL)::INT),
+                                NULL::BIGINT, COALESCE(v_msg, v_type);
+        END IF;
+        IF (v_def->>'not_null')::BOOLEAN THEN
+            EXECUTE format('SELECT count(*) FROM %s WHERE %s AND %I IS NULL', v_rel, v_scope, v_col) INTO v_n;
+            RETURN QUERY SELECT 'not_null'::TEXT, v_col, v_sev, dag_engine.fn_contract_status(v_sev, v_n), v_n,
+                                format('%s linha(s) nula(s)', v_n);
+        END IF;
+        IF (v_def->>'unique')::BOOLEAN THEN
+            EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM %s WHERE %s AND %I IS NOT NULL GROUP BY %I HAVING count(*) > 1) d',
+                           v_rel, v_scope, v_col, v_col) INTO v_n;
+            RETURN QUERY SELECT 'unique'::TEXT, v_col, v_sev, dag_engine.fn_contract_status(v_sev, v_n), v_n,
+                                format('%s valor(es) repetido(s)', v_n);
+        END IF;
+        IF v_def ? 'accepted_values' THEN
+            EXECUTE format('SELECT count(*) FROM %s WHERE %s AND %I IS NOT NULL AND %I::TEXT <> ALL (%L::TEXT[])',
+                           v_rel, v_scope, v_col, v_col,
+                           ARRAY(SELECT jsonb_array_elements_text(v_def->'accepted_values'))) INTO v_n;
+            RETURN QUERY SELECT 'accepted_values'::TEXT, v_col, v_sev, dag_engine.fn_contract_status(v_sev, v_n), v_n,
+                                format('%s linha(s) fora de %s', v_n, v_def->'accepted_values');
+        END IF;
+        IF v_def ? 'min' THEN
+            EXECUTE format('SELECT count(*) FROM %s WHERE %s AND %I < %L::%s', v_rel, v_scope, v_col, v_def->>'min', v_type) INTO v_n;
+            RETURN QUERY SELECT 'min'::TEXT, v_col, v_sev, dag_engine.fn_contract_status(v_sev, v_n), v_n,
+                                format('%s linha(s) abaixo de %s', v_n, v_def->>'min');
+        END IF;
+        IF v_def ? 'max' THEN
+            EXECUTE format('SELECT count(*) FROM %s WHERE %s AND %I > %L::%s', v_rel, v_scope, v_col, v_def->>'max', v_type) INTO v_n;
+            RETURN QUERY SELECT 'max'::TEXT, v_col, v_sev, dag_engine.fn_contract_status(v_sev, v_n), v_n,
+                                format('%s linha(s) acima de %s', v_n, v_def->>'max');
+        END IF;
+        IF v_def ? 'matches' THEN
+            EXECUTE format('SELECT count(*) FROM %s WHERE %s AND %I IS NOT NULL AND %I::TEXT !~ %L',
+                           v_rel, v_scope, v_col, v_col, v_def->>'matches') INTO v_n;
+            RETURN QUERY SELECT 'matches'::TEXT, v_col, v_sev, dag_engine.fn_contract_status(v_sev, v_n), v_n,
+                                format('%s linha(s) sem casar com %s', v_n, v_def->>'matches');
+        END IF;
+        IF v_def ? 'references' THEN
+            EXECUTE format('SELECT count(*) FROM %s t WHERE %s AND t.%I IS NOT NULL AND NOT EXISTS (SELECT 1 FROM %s r WHERE r.%I = t.%I)',
+                           v_rel, v_scope, v_col, (v_def->'references'->>'table')::REGCLASS,
+                           v_def->'references'->>'column', v_col) INTO v_n;
+            RETURN QUERY SELECT 'references'::TEXT, v_col, v_sev, dag_engine.fn_contract_status(v_sev, v_n), v_n,
+                                format('%s linha(s) sem correspondente em %s.%s', v_n,
+                                       v_def->'references'->>'table', v_def->'references'->>'column');
+        END IF;
+    END LOOP;
+
+    IF p_contract ? 'unique' THEN
+        SELECT string_agg(format('%I', u), ', ') INTO v_cols FROM jsonb_array_elements_text(p_contract->'unique') u;
+        EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM %s WHERE %s GROUP BY %s HAVING count(*) > 1) d',
+                       v_rel, v_scope, v_cols) INTO v_n;
+        RETURN QUERY SELECT 'unique'::TEXT, v_cols, v_sev, dag_engine.fn_contract_status(v_sev, v_n), v_n,
+                            format('%s chave(s) repetida(s)', v_n);
+    END IF;
+
+    IF p_contract ? 'rows' THEN
+        EXECUTE format('SELECT count(*) FROM %s WHERE %s', v_rel, v_scope) INTO v_n;
+        RETURN QUERY SELECT 'rows'::TEXT, NULL::TEXT, v_sev,
+            dag_engine.fn_contract_status(v_sev, (v_n < COALESCE((p_contract->'rows'->>'min')::BIGINT, 0)
+                                               OR v_n > COALESCE((p_contract->'rows'->>'max')::BIGINT, v_n))::INT),
+            v_n, format('%s linha(s); esperado %s', v_n, p_contract->'rows');
+    END IF;
+
+    FOR v_e IN SELECT * FROM jsonb_array_elements(COALESCE(p_contract->'expressions', '[]')) LOOP
+        EXECUTE format('SELECT count(*) FROM %s WHERE %s AND (%s) IS NOT TRUE', v_rel, v_scope, v_e->>'sql') INTO v_n;
+        RETURN QUERY SELECT 'expression'::TEXT, v_e->>'name', COALESCE(v_e->>'severity', v_sev),
+                            dag_engine.fn_contract_status(COALESCE(v_e->>'severity', v_sev), v_n), v_n,
+                            format('%s linha(s) em que (%s) não é verdadeira', v_n, v_e->>'sql');
+    END LOOP;
+
+    IF (p_contract->>'strict_columns')::BOOLEAN THEN
+        SELECT string_agg(a.attname, ', ' ORDER BY a.attnum) INTO v_cols FROM pg_attribute a
+        WHERE a.attrelid = v_rel AND a.attnum > 0 AND NOT a.attisdropped
+          AND NOT COALESCE(p_contract->'columns', '{}') ? a.attname;
+        RETURN QUERY SELECT 'strict_columns'::TEXT, NULL::TEXT, v_sev,
+                            dag_engine.fn_contract_status(v_sev, (v_cols IS NOT NULL)::INT), NULL::BIGINT,
+                            COALESCE('colunas não declaradas: ' || v_cols, 'só colunas declaradas');
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION dag_engine.fn_contract_status(p_severity TEXT, p_failing BIGINT)
+RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN COALESCE(p_failing, 0) = 0 THEN 'PASS'
+                WHEN p_severity = 'warn' THEN 'WARN' ELSE 'FAIL' END;
+$$;
+
+-- fn_run_contract: o contrato de uma tabela na versão de uma run (o spec que a run fixou)
+CREATE OR REPLACE FUNCTION dag_engine.fn_run_contract(p_run_id INT, p_table TEXT)
+RETURNS JSONB LANGUAGE sql STABLE AS $$
+    SELECT c
+    FROM dag_engine.dag_runs r
+    JOIN dag_engine.dag_versions v ON v.version_id = r.version_id
+    CROSS JOIN LATERAL jsonb_array_elements(COALESCE(dag_engine.fn_normalize_spec(v.spec)->'contracts', '[]')) c
+    WHERE r.run_id = p_run_id AND to_regclass(c->>'table') = to_regclass(p_table)
+    LIMIT 1;
+$$;
+
+-- proc_contract_gate: a task-portão de um contrato (gerada por fn_tasks_with_contracts).
+-- Avalia o contrato da versão da run na data da run. Sem violação "error": grava os
+-- resultados. Com violação: falha com SQLSTATE PFC01 e {table, results} no DETAIL, que
+-- fn_bgw_task grava depois de desfazer a tentativa.
+CREATE OR REPLACE PROCEDURE dag_engine.proc_contract_gate(p_table TEXT, p_date DATE)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_run      INT  := pgflow.run_id();
+    v_task     TEXT := NULLIF(current_setting('pgflow.current_task', true), '');
+    v_contract JSONB;
+    v_results  JSONB;
+    v_failed   TEXT;
+    v_warned   TEXT;
+BEGIN
+    IF v_run IS NULL THEN
+        RAISE EXCEPTION 'proc_contract_gate roda dentro de uma run'
+            USING HINT = 'Para avaliar um contrato à mão: SELECT * FROM pgflow.check_contract(dag, tabela, data).';
+    END IF;
+    v_contract := dag_engine.fn_run_contract(v_run, p_table);
+    IF v_contract IS NULL THEN
+        RAISE EXCEPTION 'Contrato de % não encontrado na versão da run %', p_table, v_run;
+    END IF;
+
+    SELECT jsonb_agg(to_jsonb(e)), string_agg(e.check_name || COALESCE('(' || e.column_name || ')', '') || ': ' || e.detail, '; ')
+                                   FILTER (WHERE e.status = 'FAIL'),
+           string_agg(e.check_name || COALESCE('(' || e.column_name || ')', '') || ': ' || e.detail, '; ')
+                                   FILTER (WHERE e.status = 'WARN')
+    INTO v_results, v_failed, v_warned
+    FROM dag_engine.fn_eval_contract(v_contract, p_date) e;
+
+    IF v_failed IS NOT NULL THEN
+        RAISE EXCEPTION 'Contrato de % violado em %: %', v_contract->>'table', p_date, v_failed
+            USING ERRCODE = 'PFC01',
+                  DETAIL = jsonb_build_object('table', v_contract->>'table', 'results', COALESCE(v_results, '[]'))::TEXT;
+    END IF;
+    PERFORM dag_engine.fn_record_contract_results(v_run, v_task, v_contract->>'table', v_results);
+    IF v_warned IS NOT NULL THEN
+        RAISE WARNING 'Contrato de % com avisos em %: %', v_contract->>'table', p_date, v_warned;
+    END IF;
+END;
+$$;
+
+-- fn_record_contract_results: grava os resultados (JSON de fn_eval_contract) de uma tentativa
+CREATE OR REPLACE FUNCTION dag_engine.fn_record_contract_results(
+    p_run_id INT, p_task_name TEXT, p_table TEXT, p_results JSONB
+) RETURNS VOID LANGUAGE sql AS $$
+    INSERT INTO dag_engine.contract_results
+        (run_id, task_name, attempt, table_name, check_name, column_name, severity, status, failing_rows, detail)
+    SELECT p_run_id, COALESCE(p_task_name, '?'),
+           (SELECT ti.attempt FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id AND ti.task_name = p_task_name),
+           p_table, r.check_name, r.column_name, r.severity, r.status, r.failing_rows, r.detail
+    FROM jsonb_to_recordset(COALESCE(p_results, '[]')) AS r(check_name TEXT, column_name TEXT, severity TEXT,
+                                                         status TEXT, failing_rows BIGINT, detail TEXT);
+$$;
+
+-- ------------------------------------------------------------------------------
+-- API pública
+-- ------------------------------------------------------------------------------
+-- Contratos da versão ativa de cada DAG
+CREATE OR REPLACE VIEW pgflow.contracts AS
+SELECT v.dag_name,
+       c->>'table'                                       AS table_name,
+       c->>'name'                                        AS gate_task,
+       ARRAY(SELECT jsonb_array_elements_text(c->'tasks')) AS writer_tasks,
+       c->>'partition'                                   AS partition_column,
+       c->>'severity'                                    AS severity,
+       c                                                 AS contract
+FROM dag_engine.dag_versions v
+CROSS JOIN LATERAL jsonb_array_elements(COALESCE(dag_engine.fn_normalize_spec(v.spec)->'contracts', '[]')) c
+WHERE v.is_active;
+
+-- Resultado de cada checagem de cada run
+CREATE OR REPLACE VIEW pgflow.contract_results AS
+SELECT r.dag_name, r.run_date, c.run_id, c.task_name AS gate_task, c.attempt, c.table_name,
+       c.check_name, c.column_name, c.severity, c.status, c.failing_rows, c.detail, c.checked_at
+FROM dag_engine.contract_results c
+JOIN dag_engine.dag_runs r ON r.run_id = c.run_id;
+
+-- Avalia agora o contrato da versão ativa, sem registrar (diagnóstico)
+CREATE OR REPLACE FUNCTION pgflow.check_contract(dag_name TEXT, table_name TEXT, run_date DATE DEFAULT NULL)
+RETURNS TABLE (check_name TEXT, column_name TEXT, severity TEXT, status TEXT, failing_rows BIGINT, detail TEXT)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_contract JSONB;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions v WHERE v.dag_name = check_contract.dag_name AND v.is_active) THEN
+        RAISE EXCEPTION 'DAG "%" não encontrado', check_contract.dag_name USING HINT = 'Consulte pgflow.dags.';
+    END IF;
+    SELECT c.contract INTO v_contract FROM pgflow.contracts c
+    WHERE c.dag_name = check_contract.dag_name AND to_regclass(c.table_name) = to_regclass(check_contract.table_name);
+    IF v_contract IS NULL THEN
+        RAISE EXCEPTION 'O DAG "%" não tem contrato para %', check_contract.dag_name, check_contract.table_name
+            USING HINT = 'Consulte pgflow.contracts.';
+    END IF;
+    RETURN QUERY SELECT * FROM dag_engine.fn_eval_contract(v_contract, check_contract.run_date);
+END;
+$$;
+
+COMMENT ON VIEW pgflow.contracts IS
+    'Data contracts da versão ativa de cada DAG: tabela, task-portão, tasks que escrevem a tabela, '
+    'coluna de partição, severidade e o contrato normalizado.';
+COMMENT ON VIEW pgflow.contract_results IS
+    'Resultado de cada checagem de contrato em cada run (PASS, WARN, FAIL), com as linhas violadoras. '
+    'Inclui as violações que falharam a task-portão.';
+COMMENT ON FUNCTION pgflow.check_contract(TEXT, TEXT, DATE) IS
+    'Avalia agora o contrato de uma tabela (versão ativa do DAG) para uma data (NULL: a tabela inteira), '
+    'sem registrar nada.';

@@ -289,8 +289,12 @@ BEGIN
     END IF;
 
     BEGIN
-        INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id)
-        VALUES (p_dag_name, p_data, p_run_type, v_version_id)
+        -- pgflow.parent_run_id: definido por pgflow.trigger_dag na sessão que roda o
+        -- filho, para a run já nascer ligada ao orquestrador (pgflow.prev_run_date de
+        -- um filho sem schedule usa o do orquestrador)
+        INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id, parent_run_id)
+        VALUES (p_dag_name, p_data, p_run_type, v_version_id,
+                NULLIF(current_setting('pgflow.parent_run_id', true), '')::INT)
         RETURNING run_id INTO v_run_id;
     EXCEPTION WHEN unique_violation THEN
         RAISE EXCEPTION 'Run já existe para "%" em %.', p_dag_name, p_data
@@ -548,8 +552,9 @@ BEGIN
     DELETE FROM dag_medallion.dim_dependency_edge         WHERE dag_name = p_dag_name;
     DELETE FROM dag_medallion.task_health_cumulative      WHERE version_id = ANY(v_versions);
     DELETE FROM dag_medallion.task_health_array_mensal    WHERE version_id = ANY(v_versions);
-    DELETE FROM dag_medallion.dim_task                    WHERE task_name = ANY(v_tasks);
-    DELETE FROM dag_engine.alert_log                      WHERE task_name = ANY(v_tasks);
+    -- task_name só é único dentro do DAG (#28): linhas sem DAG são de bancos antigos
+    DELETE FROM dag_medallion.dim_task  WHERE dag_name = p_dag_name OR (dag_name IS NULL AND task_name = ANY(v_tasks));
+    DELETE FROM dag_engine.alert_log    WHERE dag_name = p_dag_name OR (dag_name IS NULL AND task_name = ANY(v_tasks));
 
     -- Estado operacional
     DELETE FROM dag_engine.async_workers     WHERE run_id = ANY(v_runs);

@@ -132,7 +132,8 @@ WITH RECURSIVE topo_sort AS (
     SELECT t.task_name, t.dag_name, t.call_fn, t.call_args, t.procedure_call,
            t.dependencies, t.layer, ts.execution_level + 1
     FROM dag_engine.tasks t
-    JOIN topo_sort ts ON ts.task_name = ANY(t.dependencies)
+    JOIN topo_sort ts ON ts.dag_name IS NOT DISTINCT FROM t.dag_name   -- dependências são do mesmo DAG
+                     AND ts.task_name = ANY(t.dependencies)
     WHERE ts.execution_level < 100
 )
 SELECT
@@ -309,7 +310,7 @@ BEGIN
             SELECT elem->>'task_name'      AS task_name,
                    elem->>'call_fn'        AS call_fn,
                    elem->>'procedure_call' AS proc_call,
-                   elem->>'medallion_layer' AS medallion_layer,
+                   elem->>'layer'          AS spec_layer,
                    ARRAY(SELECT jsonb_array_elements_text(elem->'dependencies')) AS deps
             FROM dag_engine.dag_versions v,
                  dag_engine.fn_normalize_spec(v.spec) AS n(spec),
@@ -317,18 +318,22 @@ BEGIN
             WHERE v.version_id = p_version_id
         ),
         topo AS (
-            SELECT task_name, medallion_layer, call_fn, proc_call, deps, 0 AS lvl
+            SELECT task_name, spec_layer, call_fn, proc_call, deps, 0 AS lvl
             FROM spec_tasks
             WHERE array_length(deps, 1) IS NULL OR array_length(deps, 1) = 0
             UNION ALL
-            SELECT t.task_name, t.medallion_layer, t.call_fn, t.proc_call, t.deps, ts.lvl + 1
+            SELECT t.task_name, t.spec_layer, t.call_fn, t.proc_call, t.deps, ts.lvl + 1
             FROM spec_tasks t
             JOIN topo ts ON ts.task_name = ANY(t.deps)
             WHERE ts.lvl < 100
         )
-        SELECT task_name, MAX(lvl) AS layer, COALESCE(medallion_layer, 'ORCHESTRATION'), call_fn, proc_call, deps
+        -- Mesma precedência da versão ativa (vw_topological_sort): layer do spec →
+        -- camada inferida pelo table_layer_registry → ORCHESTRATION
+        SELECT task_name, MAX(lvl) AS layer,
+               COALESCE(spec_layer, dag_engine.fn_resolve_task_layer(call_fn), 'ORCHESTRATION'),
+               call_fn, proc_call, deps
         FROM topo
-        GROUP BY task_name, medallion_layer, call_fn, proc_call, deps;
+        GROUP BY task_name, spec_layer, call_fn, proc_call, deps;
     END IF;
 
     SELECT MAX(layer) INTO v_max_layer FROM _dag_mermaid_topo;
@@ -496,7 +501,7 @@ BEGIN
         v_lines := array_append(v_lines, '    classDef health_ok fill:#2ecc71,stroke:#27ae60,color:#000');
         v_lines := array_append(v_lines, '    classDef health_warn fill:#f39c12,stroke:#d68910,color:#000');
         v_lines := array_append(v_lines, '    classDef health_critical fill:#e74c3c,stroke:#cb4335,color:#fff');
-        FOR v_rec IN SELECT t.task_name, g.health_label FROM _dag_mermaid_topo t JOIN dag_medallion.gold_pipeline_health g ON g.task_name = t.task_name LOOP
+        FOR v_rec IN SELECT t.task_name, g.health_label FROM _dag_mermaid_topo t JOIN dag_medallion.gold_pipeline_health g ON g.dag_name = p_dag_name AND g.task_name = t.task_name LOOP
             v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
             v_lines := array_append(v_lines, '    class ' || v_node_id || ' ' || CASE WHEN v_rec.health_label LIKE '%ANOMALIA%' THEN 'health_critical' WHEN v_rec.health_label LIKE '%MODERADO%' THEN 'health_warn' ELSE 'health_ok' END);
         END LOOP;
@@ -504,4 +509,135 @@ BEGIN
 
     RETURN array_to_string(v_lines, E'\n');
 END;
+$$;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Checagem de dependencies contra a linhagem de tabelas (como o ref() do dbt)
+-- ─────────────────────────────────────────────────────────────────────────────
+-- fn_task_lineage: linhagem de uma task para a checagem. Vazia para rotinas do motor
+-- (pgflow.trigger_dag, dag_engine.proc_noop), inexistentes ou sobrecarregadas
+-- (to_regproc NULL), sem o NOTICE de fn_table_lineage. A leitura de uma view inclui,
+-- recursivamente, as tabelas que ela lê. A escrita numa tabela com chave estrangeira
+-- gera FK_READ da tabela referenciada: a constraint a lê, mas só a linha referenciada,
+-- então FK_READ conta como tabela em comum (NO_SHARED_TABLE) e não como consumo
+-- (MISSING_DEPENDENCY), já que tasks podem escrever fatias disjuntas da tabela referenciada.
+CREATE OR REPLACE FUNCTION dag_engine.fn_task_lineage(p_call_fn TEXT)
+RETURNS TABLE (direction TEXT, table_schema TEXT, table_name TEXT)
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF p_call_fn IS NULL OR split_part(p_call_fn, '.', 1) IN ('pgflow', 'dag_engine')
+       OR to_regproc(p_call_fn) IS NULL THEN
+        RETURN;
+    END IF;
+    -- Leitura de uma view (ou materialized view) é leitura das tabelas sob ela
+    RETURN QUERY
+    WITH RECURSIVE base AS (
+        SELECT tl.direction, c.oid, tl.table_schema, tl.table_name
+        FROM dag_engine.fn_table_lineage(p_call_fn) tl
+        JOIN pg_namespace n ON n.nspname = tl.table_schema
+        JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = tl.table_name
+        UNION
+        SELECT 'READ', dc.oid, dn.nspname::TEXT COLLATE "default", dc.relname::TEXT COLLATE "default"
+        FROM base b
+        JOIN pg_rewrite rw ON rw.ev_class = b.oid
+        JOIN pg_depend d   ON d.classid = 'pg_rewrite'::regclass AND d.objid = rw.oid
+                          AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> b.oid
+        JOIN pg_class dc   ON dc.oid = d.refobjid AND dc.relkind IN ('r', 'p', 'v', 'm')
+        JOIN pg_namespace dn ON dn.oid = dc.relnamespace
+        WHERE b.direction = 'READ'
+    )
+    SELECT DISTINCT b.direction, b.table_schema, b.table_name FROM base b
+    UNION
+    -- Escrever numa tabela com chave estrangeira lê a tabela referenciada (FK_READ)
+    SELECT 'FK_READ', rn.nspname::TEXT, rc.relname::TEXT
+    FROM base b
+    JOIN pg_constraint fk ON fk.conrelid = b.oid AND fk.contype = 'f' AND fk.confrelid <> b.oid
+    JOIN pg_class rc      ON rc.oid = fk.confrelid
+    JOIN pg_namespace rn  ON rn.oid = rc.relnamespace
+    WHERE b.direction = 'WRITE';
+END;
+$$;
+
+-- fn_lineage_findings: confere as dependencies de um spec com o que as rotinas leem e
+-- escrevem (fn_table_lineage). Trabalha no spec normalizado, antes da expansão de chunks
+-- (chunks da mesma task são a mesma rotina). Uma task que dispara um DAG filho
+-- (pgflow.trigger_dag) lê e escreve o que as tasks dos DAGs que ele alcança leem e
+-- escrevem (versões ativas). Achados:
+--   MISSING_DEPENDENCY  (A) a task lê uma tabela que outra task do mesmo DAG escreve, e
+--                           não depende dela (direta ou indiretamente)
+--   MISSING_DAG_ORDER   (B) idem num orquestrador: o DAG disparado por uma task lê o que
+--                           o DAG disparado por outra escreve, fora de ordem
+--   NO_SHARED_TABLE     (C) dependência declarada entre tasks com linhagem e sem tabela
+--                           em comum (FK, portão de validação, só de ordem): informativo
+-- Ler uma tabela que a própria task (ou o próprio DAG filho) escreve não conta como
+-- consumo: cobre DELETE FROM (que o parser também vê como leitura), o padrão
+-- Yesterday + Today e tasks que escrevem fatias disjuntas da mesma tabela.
+CREATE OR REPLACE FUNCTION dag_engine.fn_lineage_findings(p_spec JSONB)
+RETURNS TABLE (finding TEXT, task_name TEXT, dependency TEXT, table_name TEXT, detail TEXT)
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE
+    spec AS (SELECT dag_engine.fn_normalize_spec(p_spec) AS s),
+    t AS (
+        SELECT x->>'task_name' AS tn,
+               x->>'call_fn'   AS fn,
+               CASE WHEN x->>'call_fn' = 'pgflow.trigger_dag' THEN x->'call_args'->0->>'literal' END AS child,
+               ARRAY(SELECT jsonb_array_elements_text(x->'dependencies')) AS deps
+        FROM spec, jsonb_array_elements(COALESCE(spec.s->'tasks', spec.s)) x
+    ),
+    -- DAGs alcançados por cada task de disparo (o filho e, recursivamente, os netos)
+    sub(tn, dag, path) AS (
+        SELECT tn, child, ARRAY[child] FROM t WHERE child IS NOT NULL
+        UNION ALL
+        SELECT s.tn, dt.call_args->0->>'literal', s.path || (dt.call_args->0->>'literal')
+        FROM sub s JOIN dag_engine.tasks dt ON dt.dag_name = s.dag
+        WHERE dt.call_fn = 'pgflow.trigger_dag'
+          AND NOT (dt.call_args->0->>'literal') = ANY (s.path)
+    ),
+    fns AS (
+        SELECT tn, fn, NULL::TEXT AS via FROM t WHERE child IS NULL
+        UNION
+        SELECT s.tn, dt.call_fn, s.dag
+        FROM sub s JOIN dag_engine.tasks dt ON dt.dag_name = s.dag
+        WHERE dt.call_fn <> 'pgflow.trigger_dag'
+    ),
+    lin AS (
+        SELECT DISTINCT f.tn, l.direction, l.table_schema || '.' || l.table_name AS tbl, f.via
+        FROM (SELECT DISTINCT tn, fn, via FROM fns) f
+        CROSS JOIN LATERAL dag_engine.fn_task_lineage(f.fn) l
+    ),
+    anc(tn, a) AS (
+        SELECT tn, unnest(deps) FROM t
+        UNION
+        SELECT anc.tn, unnest(t.deps) FROM anc JOIN t ON t.tn = anc.a
+    ),
+    reads AS (
+        SELECT DISTINCT r.tn, r.tbl, r.via FROM lin r
+        WHERE r.direction = 'READ'
+          AND NOT EXISTS (SELECT 1 FROM lin w
+                          WHERE w.tn = r.tn AND w.direction = 'WRITE' AND w.tbl = r.tbl)
+    ),
+    writes AS (SELECT DISTINCT tn, tbl, via FROM lin WHERE direction = 'WRITE'),
+    missing AS (
+        SELECT CASE WHEN r.via IS NULL AND w.via IS NULL THEN 'MISSING_DEPENDENCY'
+                    ELSE 'MISSING_DAG_ORDER' END AS finding,
+               r.tn, w.tn AS dep, r.tbl,
+               string_agg(DISTINCT format('%s lê, %s escreve',
+                   COALESCE('o DAG ' || r.via, 'a task'), COALESCE('o DAG ' || w.via, 'a task')), '; ') AS detail
+        FROM reads r JOIN writes w ON w.tbl = r.tbl AND w.tn <> r.tn
+        WHERE NOT EXISTS (SELECT 1 FROM anc WHERE anc.tn = r.tn AND anc.a = w.tn)
+        GROUP BY 1, 2, 3, 4
+    ),
+    unused AS (
+        SELECT 'NO_SHARED_TABLE'::TEXT, t.tn, d.dep, NULL::TEXT,
+               'dependência de controle: nenhuma tabela lida ou escrita pelas duas'::TEXT
+        FROM t CROSS JOIN LATERAL unnest(t.deps) d(dep)
+        WHERE EXISTS (SELECT 1 FROM lin WHERE lin.tn = t.tn)
+          AND EXISTS (SELECT 1 FROM lin WHERE lin.tn = d.dep)
+          AND NOT EXISTS (SELECT 1 FROM lin a JOIN lin b ON a.tbl = b.tbl
+                          WHERE a.tn = t.tn AND b.tn = d.dep)
+    )
+    SELECT * FROM missing
+    UNION ALL
+    SELECT * FROM unused
+    ORDER BY 1, 2, 3, 4;
 $$;

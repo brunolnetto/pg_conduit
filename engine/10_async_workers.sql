@@ -63,10 +63,22 @@ DECLARE
     v_ret_type    TEXT;
     v_ret         TEXT;
     v_rows        BIGINT;
+    v_chunk_index INT;
+    v_chunk_cfg   JSONB;
+    v_state       TEXT;
+    v_detail      TEXT;
 BEGIN
     -- Run corrente visível para a task (pgflow.trigger_dag liga a run filha a ela)
     PERFORM set_config('pgflow.current_run_id', p_run_id::TEXT, true);
+    PERFORM set_config('pgflow.current_task', p_task_name, true);
     PERFORM set_config('pgflow.rows_processed', '', true);   -- acumulado por pgflow.report_rows
+    -- Chunk corrente (pgflow.in_chunk, pgflow.chunk_window), da topologia fixada na run
+    SELECT ti.chunk_index, ti.chunk_config INTO v_chunk_index, v_chunk_cfg
+    FROM dag_engine.task_instances ti
+    WHERE ti.run_id = p_run_id AND ti.task_name = p_task_name;
+    PERFORM set_config('pgflow.chunk_index',   COALESCE(v_chunk_index::TEXT, ''), true);
+    PERFORM set_config('pgflow.chunk_buckets', COALESCE(v_chunk_cfg->>'buckets', ''), true);
+    PERFORM set_config('pgflow.chunk_method',  COALESCE(v_chunk_cfg->>'method', ''), true);
     IF p_sql LIKE 'SELECT %' THEN
         -- Função: o tipo do retorno decide se ele é uma contagem de linhas
         EXECUTE format('SELECT pg_typeof(r)::TEXT, r::TEXT FROM (%s) AS q(r)', p_sql)
@@ -90,6 +102,13 @@ BEGIN
 
 EXCEPTION WHEN OTHERS THEN
     v_err := SQLERRM;
+    -- Task-portão de contrato violado (engine/14): os resultados vêm no DETAIL e são
+    -- gravados aqui, depois que o EXCEPTION desfez a tentativa
+    GET STACKED DIAGNOSTICS v_state = RETURNED_SQLSTATE, v_detail = PG_EXCEPTION_DETAIL;
+    IF v_state = 'PFC01' THEN
+        PERFORM dag_engine.fn_record_contract_results(p_run_id, p_task_name,
+            v_detail::JSONB->>'table', v_detail::JSONB->'results');
+    END IF;
 
     -- Retries e cascata vêm da topologia fixada na run (task_instances), não de
     -- dag_engine.tasks: um deploy no meio da run não muda o que ela executa.
@@ -139,12 +158,16 @@ DROP FUNCTION IF EXISTS dag_engine.fn_exec_task(TEXT);
 
 -- 9.5 fn_spec_task_rows: topologia executável de um spec — as linhas de task que o
 -- deploy grava em dag_engine.tasks e que cada run fixa em task_instances. Lê o spec
--- normalizado (fn_normalize_spec) e expande chunk_config em N sub-tasks "<task>_chunk_<i>"
+-- normalizado (fn_normalize_spec), com as tasks-portão de contracts (fn_tasks_with_contracts),
+-- e expande chunk_config em N sub-tasks "<task>_chunk_<i>"
 -- (mesmos call_fn/call_args/chunk_config; o índice sai do sufixo em fn_build_call_sql);
 -- uma dependência de uma task particionada vira dependência de todos os seus chunks.
 -- Única expansão do motor: deploy e run produzem a mesma topologia para o mesmo spec.
 DROP FUNCTION IF EXISTS dag_engine.fn_expand_chunk_tasks(VARCHAR, TEXT, VARCHAR[], JSONB, DATE);
 DROP FUNCTION IF EXISTS dag_engine.fn_build_chunk_ranges(TEXT, TEXT, TEXT, DATE, INT);
+-- Sem a coluna medallion_layer (sinônimo de layer no spec normalizado): o tipo de
+-- retorno mudou, então a função é recriada.
+DROP FUNCTION IF EXISTS dag_engine.fn_spec_task_rows(JSONB);
 CREATE OR REPLACE FUNCTION dag_engine.fn_spec_task_rows(p_spec JSONB)
 RETURNS TABLE (
     task_order          INT,
@@ -155,18 +178,17 @@ RETURNS TABLE (
     chunk_config        JSONB,
     max_retries         INT,
     retry_delay_seconds INT,
-    medallion_layer     VARCHAR(25),
     layer               TEXT,
     sla_ms_override     BIGINT,
     parent_task         VARCHAR(100),
     chunk_index         INT
-) LANGUAGE sql IMMUTABLE AS $$
+) LANGUAGE sql STABLE AS $$
     WITH normalized AS (
         SELECT dag_engine.fn_normalize_spec(p_spec) AS s
     ),
     spec_tasks AS (
         SELECT x.o, x.e
-        FROM normalized n, jsonb_array_elements(COALESCE(n.s->'tasks', n.s)) WITH ORDINALITY AS x(e, o)
+        FROM normalized n, jsonb_array_elements(dag_engine.fn_tasks_with_contracts(n.s)) WITH ORDINALITY AS x(e, o)
     ),
     expanded AS (
         SELECT st.o, st.e,
@@ -198,7 +220,6 @@ RETURNS TABLE (
         n.e->'chunk_config',
         (n.e->>'max_retries')::INT,
         (n.e->>'retry_delay_seconds')::INT,
-        (n.e->>'medallion_layer')::VARCHAR(25),
         n.e->>'layer',
         (n.e->>'sla_ms_override')::BIGINT,
         CASE WHEN n.chunk_index IS NOT NULL THEN (n.e->>'task_name')::VARCHAR(100) END,
@@ -228,7 +249,7 @@ BEGIN
     END IF;
 
     -- ── GUARDA L0: spec válido (dependências, chunking, nomes, grafo único) ──
-    PERFORM dag_engine.fn_validate_spec(p_spec);
+    PERFORM dag_engine.fn_validate_spec(p_spec, FALSE);
 
     DELETE FROM dag_engine.tasks
     WHERE dag_name = v_dag_name
@@ -242,12 +263,11 @@ BEGIN
         dependencies, max_retries, retry_delay_seconds,
         chunk_config, sla_ms_override
     )
-    SELECT r.task_name, v_dag_name, r.call_fn, r.call_args, r.medallion_layer, r.layer,
+    SELECT r.task_name, v_dag_name, r.call_fn, r.call_args, r.layer, r.layer,
            '{}', r.max_retries, r.retry_delay_seconds, r.chunk_config, r.sla_ms_override
     FROM dag_engine.fn_spec_task_rows(p_spec) r
     ORDER BY r.task_order
-    ON CONFLICT (task_name) DO UPDATE SET
-        dag_name            = EXCLUDED.dag_name,
+    ON CONFLICT (dag_name, task_name) DO UPDATE SET
         call_fn             = EXCLUDED.call_fn,
         call_args           = EXCLUDED.call_args,
         medallion_layer     = EXCLUDED.medallion_layer,
@@ -261,7 +281,7 @@ BEGIN
     -- PASSO 2: dependências (o trigger de ciclo protege a integridade)
     UPDATE dag_engine.tasks t SET dependencies = r.dependencies
     FROM dag_engine.fn_spec_task_rows(p_spec) r
-    WHERE t.task_name = r.task_name AND cardinality(r.dependencies) > 0;
+    WHERE t.dag_name = v_dag_name AND t.task_name = r.task_name AND cardinality(r.dependencies) > 0;
 
     RAISE NOTICE '✅ DAG Spec carregada! % tasks interpretadas.', jsonb_array_length(v_tasks);
 

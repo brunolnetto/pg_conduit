@@ -178,6 +178,28 @@ BEGIN
             p_new_spec->>'allow_disconnected'));
     END IF;
 
+    -- Data contracts: um contrato adicionado, removido ou alterado é MINOR (uma linha por tabela)
+    FOR v_rec IN
+        WITH a AS (SELECT c->>'table' AS tbl, c FROM jsonb_array_elements(COALESCE(v_active_spec->'contracts', '[]')) c),
+             b AS (SELECT c->>'table' AS tbl, c FROM jsonb_array_elements(COALESCE(p_new_spec->'contracts', '[]')) c)
+        SELECT COALESCE(a.tbl, b.tbl) AS tbl,
+               CASE WHEN a.tbl IS NULL THEN 'adicionado' WHEN b.tbl IS NULL THEN 'removido' ELSE 'alterado' END AS what
+        FROM a FULL JOIN b ON a.tbl = b.tbl
+        WHERE a.c IS DISTINCT FROM b.c
+        ORDER BY 1
+    LOOP
+        v_bump       := dag_engine.fn_higher_bump(v_bump, 'MINOR');
+        v_diff_lines := array_append(v_diff_lines, format('  [MINOR] contrato de %s: %s', v_rec.tbl, v_rec.what));
+    END LOOP;
+
+    IF (v_active_spec->>'lineage_check') IS DISTINCT FROM (p_new_spec->>'lineage_check') THEN
+        v_bump       := dag_engine.fn_higher_bump(v_bump, 'PATCH');
+        v_diff_lines := array_append(v_diff_lines, format(
+            '  [PATCH] lineage_check: %s → %s',
+            v_active_spec->>'lineage_check',
+            p_new_spec->>'lineage_check'));
+    END IF;
+
     -- ── Diff de tasks ──────────────────────────────────────────────────────
     FOR v_rec IN
         WITH
@@ -189,7 +211,6 @@ BEGIN
                 (SELECT COALESCE(jsonb_agg(d ORDER BY d), '[]'::jsonb)
                  FROM jsonb_array_elements_text(elem->'dependencies') d) AS deps,
                 elem->'call_args'                                 AS call_args,
-                elem->>'medallion_layer'                          AS medallion_layer,
                 (elem->>'max_retries')::INT                       AS max_retries,
                 (elem->>'retry_delay_seconds')::INT               AS retry_delay,
                 (elem->>'sla_ms_override')::BIGINT               AS sla_ms,
@@ -207,7 +228,6 @@ BEGIN
                 (SELECT COALESCE(jsonb_agg(d ORDER BY d), '[]'::jsonb)
                  FROM jsonb_array_elements_text(elem->'dependencies') d) AS deps,
                 elem->'call_args'                                 AS call_args,
-                elem->>'medallion_layer'                          AS medallion_layer,
                 (elem->>'max_retries')::INT                       AS max_retries,
                 (elem->>'retry_delay_seconds')::INT               AS retry_delay,
                 (elem->>'sla_ms_override')::BIGINT               AS sla_ms,
@@ -235,10 +255,6 @@ BEGIN
         SELECT 'MINOR', 'CALL_ARGS_CHANGED', v1.task_name,
                'call_args: ' || v1.call_args::TEXT || ' → ' || v2.call_args::TEXT
         FROM v1 JOIN v2 USING (task_name) WHERE v1.call_args IS DISTINCT FROM v2.call_args
-        UNION ALL
-        SELECT 'PATCH', 'MEDALLION_LAYER_CHANGED', v1.task_name,
-               'medallion_layer: ' || COALESCE(v1.medallion_layer,'null') || ' → ' || COALESCE(v2.medallion_layer,'null')
-        FROM v1 JOIN v2 USING (task_name) WHERE v1.medallion_layer IS DISTINCT FROM v2.medallion_layer
         UNION ALL
         SELECT 'MINOR', 'CHUNK_CHANGED', v1.task_name,
                'chunk_config: ' || COALESCE(v1.chunk_cfg::TEXT,'null')
@@ -405,6 +421,7 @@ BEGIN
             END
         FROM dag_medallion.gold_pipeline_health g
         WHERE thc.task_name     = g.task_name
+          AND g.dag_name        = (SELECT v.dag_name FROM dag_engine.dag_versions v WHERE v.version_id = v_version_id)
           AND thc.version_id    = v_version_id
           AND thc.data_snapshot = v_run_date;
         RETURN;
@@ -429,7 +446,8 @@ BEGIN
                health_score >= 95
                AND health_label != '🔵 CALIBRANDO' AS is_healthy
         FROM dag_medallion.gold_pipeline_health
-        WHERE task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
+        WHERE dag_name = (SELECT r.dag_name FROM dag_engine.dag_runs r WHERE r.run_id = p_run_id)
+          AND task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
     ),
     merged AS (
         SELECT
@@ -498,7 +516,8 @@ BEGIN
         -- gold_pipeline_health cobre todos os DAGs: só as tasks desta run entram
         SELECT task_name, health_score
         FROM dag_medallion.gold_pipeline_health
-        WHERE task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
+        WHERE dag_name = (SELECT r.dag_name FROM dag_engine.dag_runs r WHERE r.run_id = p_run_id)
+          AND task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
     ),
     merged AS (
         SELECT

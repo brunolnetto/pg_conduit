@@ -2,7 +2,7 @@
 -- Domínio social — executar.sql
 -- ==============================================================================
 -- O grafo é um snapshot completo do OLTP: uma run do orquestrador por dia basta.
--- Pré-requisito: dags.sql. Execute fora de transação.
+-- Pré-requisito: dags/_all.sql. Execute fora de transação.
 -- ==============================================================================
 
 CALL pgflow.run('social_diario', CURRENT_DATE);

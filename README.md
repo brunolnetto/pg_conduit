@@ -68,18 +68,20 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 10_async_workers.sql    # Worker wrapper, spec → task rows (chunking), proc_load_dag_spec
 │   ├── 11_scheduler_runner.sql # pg_cron registration, dblink dispatch, proc_run_dag, clear run
 │   ├── 12_proactive_observability.sql  # Queue depth, throughput, alerts
-│   └── 13_public_api.sql       # pgflow schema: the public, documented API
+│   ├── 13_public_api.sql       # pgflow schema: the public, documented API
+│   └── 14_data_contracts.sql   # Data contracts: deploy checks, gate tasks, results
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
 │   ├── <domain>/
 │   │   ├── setup.sql           # Raw data: the source system's schema + seed (the only input)
-│   │   ├── procedures*.sql     # Derived layers (one procedure per task)
-│   │   ├── dags.sql            # pgflow.deploy of the child DAGs, then the orchestrator
+│   │   ├── procedures/         # One file per DAG (one procedure per task) + _all.sql
+│   │   ├── dags/               # One manifest per DAG; _all.sql: children, then the orchestrator
 │   │   ├── executar.sql        # Runs and backfill through the orchestrator
-│   │   ├── analise.sql         # Queries/assertions on the derived data
+│   │   ├── analise/            # Read-only queries per DAG + verificacoes.sql (assertions)
 │   │   └── run_all.sql         # setup → procedures → dags → executar → analise
 │   ├── varejo/                 # Retail DW (+ tour/ of engine features)
 │   ├── saude/                  # Multi-valued fact allocation (bridge vs arrays)
 │   ├── social/                 # Social network as a graph + recommendations
+│   ├── diagnostico.sql         # Diagnosis of any DAG: psql -v dag=<name> -f examples/diagnostico.sql
 │   └── run_all.sql             # All three domains
 ├── scripts/
 │   ├── setup_database.sql      # Resets the public schema; loads every domain's raw + procedures
@@ -88,7 +90,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 ├── tests/
 │   ├── run.sh                  # Test runner: throwaway database, all test files, coverage gate
 │   ├── lib.sh, fixtures.sql    # Assertion helpers and fixture routines
-│   └── test_*.sh               # Tests per area (spec, execution, orchestration, operations, API, versioning, telemetry)
+│   └── test_*.sh               # Tests per area (spec, execution, orchestration, run context, operations, API, versioning, telemetry)
 ├── docker/initdb/              # First-boot init scripts for the container
 ├── Dockerfile                  # postgres:15 + pg_cron (preloaded) + dblink
 └── docker-compose.yaml
@@ -183,8 +185,14 @@ docker exec -i pgflow_postgres \
 ```
 
 `run_all.sql` rebuilds each domain from its raw seed; `examples/<domain>/run_all.sql` runs
-one. Each `dags.sql` starts with `pgflow.reset_dag` for its own DAGs, so domains can be
+one. Each `dags/_all.sql` starts with `pgflow.reset_dag` for its own DAGs, so domains can be
 re-run independently without touching other DAGs. Details: [`examples/README.md`](examples/README.md).
+
+To diagnose any DAG (an example or your own) through the public API:
+
+```bash
+psql -v dag=varejo_diario -f examples/diagnostico.sql
+```
 
 ### 3) Validate
 
@@ -226,6 +234,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 
 | Action | Call |
 |---|---|
+| Write a task routine (signature, idempotency, volume, chunking) | see [Writing a task](#writing-a-task) |
 | Validate and publish a manifest (automatic semver) | `CALL pgflow.deploy(spec jsonb, summary text DEFAULT NULL)` |
 | Dry-run validation, writes nothing | `SELECT pgflow.validate_spec(spec jsonb)` |
 | Run one date (default: yesterday) | `CALL pgflow.run(dag_name, run_date, show_progress => false, raise_on_failure => true)` |
@@ -234,6 +243,10 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Remove all state of one DAG | `CALL pgflow.reset_dag(dag_name)` |
 | Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
 | Report rows processed, from inside a task | `PERFORM pgflow.report_rows(n)` |
+| Run date, from inside a task (error outside a run) | `pgflow.run_date()` |
+| Previous scheduled date, from inside a task | `pgflow.prev_run_date(d DEFAULT pgflow.run_date())` |
+| Current run / DAG, from inside a task (NULL outside a run) | `pgflow.run_id()`, `pgflow.dag_name()` |
+| Filter the current chunk, from inside a chunked task | `pgflow.in_chunk(value)`, `pgflow.chunk_window()` |
 
 | Query | Returns |
 |---|---|
@@ -243,6 +256,19 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `pgflow.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `pgflow.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
 | `pgflow.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
+| `pgflow.report(dag_name)` | on-call summary of the latest run: status, failures, retries, SLA breaches, anomalies |
+| `pgflow.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly |
+| `pgflow.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score and label |
+| `pgflow.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
+| `pgflow.diff_versions(dag_name)` | the diff between the two latest versions |
+| `pgflow.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
+| `pgflow.contract_results` | every contract check of every run: status, failing rows, detail |
+| `pgflow.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
+| `pgflow.lineage_check(dag_name)` | `dependencies` that disagree with the tables the routines read and write ([details](#dependencies-and-table-lineage)) |
+
+The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
+`diff_versions(dag_name)`) filter by DAG; for an orchestrator they include the DAGs it
+triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
 ### Manifest
 
@@ -257,9 +283,8 @@ CALL pgflow.deploy('{
      "call_args": ["$1", {"literal": "full"}],
      "dependencies": ["sales_extract"], "max_retries": 2, "retry_delay_seconds": 10},
     {"task_name": "sales_by_customer", "call_fn": "sales.aggregate",
-     "call_args": ["$1", "$chunk_filter"],
      "dependencies": ["sales_load"],
-     "chunk_config": {"column": "customer_id", "method": "hash", "buckets": 4}}
+     "chunk_config": {"method": "hash", "buckets": 4}}
   ]
 }', 'initial deploy');
 
@@ -272,13 +297,15 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 |---|---|
 | `name` *(required)*, `description`, `schedule` | `schedule`: 5-field cron, `@daily`-style macro or `N seconds` |
 | `allow_disconnected` | `true` accepts independent chains in one DAG (default: a single connected graph) |
-| `tasks[].task_name`, `tasks[].call_fn` *(required; `call_fn` unless `trigger`)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique across the engine: prefix it with the DAG name |
+| `contracts` | data contracts on the tables the DAG writes, checked at deploy and on every run, see [Data contracts](#data-contracts) |
+| `lineage_check` | `"warn"` (default), `"strict"` or `"off"`: how the deploy treats `dependencies` that disagree with the tables the routines read and write, see [Dependencies and table lineage](#dependencies-and-table-lineage) |
+| `tasks[].task_name`, `tasks[].call_fn` *(required; `call_fn` unless `trigger`)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique within the DAG; other DAGs may reuse it (see [Versions and runs](#versions-and-runs)) |
 | `tasks[].trigger` | name of a DAG to run for the same date (DAG of DAGs), instead of `call_fn`/`call_args`. Shorthand for `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1"]`; cannot be combined with `call_fn`, `call_args` or `chunk_config` |
-| `tasks[].call_args` | default `["$1"]` (the run date). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
+| `tasks[].call_args` | when omitted, resolved from the routine's arity: `["$1"]` (the run date) if it accepts one argument, `[]` if it accepts only zero (a `WARNING` flags a single non-date parameter). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
 | `tasks[].dependencies` | names of tasks of the same DAG |
 | `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
-| `tasks[].medallion_layer`, `layer` | free-text labels used by the telemetry and diagrams |
-| `tasks[].chunk_config` | `{"column", "buckets" (2–64, default 4), "method": "hash" \| "range"}`. `hash` passes `$chunk_filter` (a predicate); `range` (default) passes `$range_start`/`$range_end`, contiguous inclusive windows covering the whole day |
+| `tasks[].layer` | layer shown in the diagrams (`pgflow.mermaid`, `vw_topological_sort`). Precedence, the same for the active version and historical ones: `layer` → the layer of the table the task writes (`dag_engine.table_layer_registry`) → `ORCHESTRATION`. `Bronze`/`Silver`/`Gold`/`Semantic` are matched case-insensitively; other values are kept as written. Set it only to override the registry. `medallion_layer` is a deprecated synonym (accepted with a `WARNING`; both with different values is an error) |
+| `tasks[].chunk_config` | `{"buckets" (2–64, default 4), "method": "hash" \| "range" (default)}`: the task runs as N parallel chunks. The routine filters its own rows with `pgflow.in_chunk(<column>)` (`hash`) or `<timestamp> <@ pgflow.chunk_window()` (`range`), see [Chunking](#chunking). The older form still works: `$chunk_filter` (needs `"column"`) or `$range_start`/`$range_end` in `call_args` |
 
 ### Validation happens at deploy time
 
@@ -294,12 +321,111 @@ anything, and reject with a message naming the task and the fix:
   owned by another DAG, cycles, disconnected graphs;
 - DAG of DAGs tasks whose child DAG does not exist, that trigger their own DAG or close
   a cycle across DAGs, and `pgflow.trigger_dag` calls without a literal child DAG;
-- invalid `chunk_config`, or `call_args` without the method's token;
-- an invalid `schedule` (checked even without pg_cron).
+- invalid `chunk_config`, or a chunked task whose routine does not receive the chunk (no
+  direct call to `pgflow.in_chunk` / `pgflow.chunk_window` in its body, and no token in `call_args`);
+- an invalid `schedule` (checked even without pg_cron);
+- `contracts` that disagree with the catalog (missing table or column, a `type` that is not
+  the column's, `min`/`max` that do not cast, invalid regex, `expressions` that do not
+  compile) or whose table no task of the DAG writes ([Data contracts](#data-contracts));
+- with `"lineage_check": "strict"`, a task that reads a table another task writes without
+  depending on it ([Dependencies and table lineage](#dependencies-and-table-lineage)).
 
 A redeploy that changes nothing (or only task order, explicit defaults or `trigger` written
 in the long form) creates no version: versions are compared on the normalized spec, while
 `pgflow.versions` keeps the manifest as written.
+
+### Dependencies and table lineage
+
+`dependencies` are declared, not inferred. The deploy checks them against the tables each
+routine reads and writes (the same lineage `pgflow.mermaid` draws, parsed from the
+routine body):
+
+- **Missing dependency** (`MISSING_DEPENDENCY`): a task reads a table that another task of
+  the DAG writes, and does not depend on it, directly or transitively.
+- **DAGs out of order** (`MISSING_DAG_ORDER`), on the orchestrator's deploy: a `trigger`
+  task counts as reading and writing what the tasks of the DAGs it reaches do, so a child
+  DAG that reads what a sibling writes must be triggered after it.
+- **Dependency without a shared table** (`NO_SHARED_TABLE`): informative only, as a
+  `NOTICE`. Ordering-only dependencies are normal (a validation gate, a fixed order).
+
+With `"lineage_check": "warn"` (the default) the first two are a `WARNING`; with
+`"strict"` they reject the deploy; `"off"` skips the check. Changing it is a PATCH
+version. `SELECT * FROM pgflow.lineage_check('daily_sales')` lists the findings of the
+active version without deploying.
+
+To keep false positives out:
+
+- reading a table the task itself writes is not consumption (`DELETE FROM` is parsed as a
+  read; Yesterday + Today; tasks that own disjoint slices of a table);
+- the check works on the manifest, before chunk expansion: the chunks of one task are
+  the same routine and never depend on each other;
+- reading a view counts as reading the tables under it; writing a table with a foreign
+  key counts as sharing the referenced table, but not as consuming it (tasks often
+  write disjoint slices of the referenced table).
+
+The parser is regex based. It does not see table names built in dynamic SQL
+(`format('%I', ...)`), resolves unqualified names to `public` regardless of
+`search_path`, follows nothing through other routines a task calls, and gives no
+lineage for overloaded routines or the engine's own (`pgflow.*`, `dag_engine.*`). Child
+DAGs deployed after their orchestrator are checked on the orchestrator's next deploy.
+
+### Data contracts
+
+A contract declares what a table written by the DAG must look like after each run. The
+deploy checks it against the catalog; every run checks it against the data, before the
+tasks that read the table.
+
+```sql
+CALL pgflow.deploy('{
+  "name": "daily_sales",
+  "tasks": [
+    {"task_name": "sales_load", "call_fn": "sales.load"},
+    {"task_name": "sales_by_customer", "call_fn": "sales.aggregate", "dependencies": ["sales_load"]}
+  ],
+  "contracts": [
+    {"table": "sales.fact", "partition": "sale_date",
+     "columns": {
+       "sale_id":     {"type": "integer", "not_null": true, "unique": true},
+       "customer_id": {"references": {"table": "sales.customer", "column": "customer_id"}},
+       "amount":      {"type": "numeric", "min": 0},
+       "status":      {"accepted_values": ["paid", "refunded"]}},
+     "unique": ["sale_date", "sale_id"],
+     "rows": {"min": 1},
+     "expressions": [{"name": "positive_qty", "sql": "quantity > 0", "severity": "warn"}]}
+  ]
+}');
+```
+
+| Key | Fails when |
+|---|---|
+| `columns.<c>.type` | the column has another type. Without a modifier only the base type is compared (`numeric` accepts `numeric(10,2)`); with one, the full type (`varchar(20)`) |
+| `columns.<c>.not_null`, `unique` | there are nulls / repeated values |
+| `columns.<c>.accepted_values`, `min`, `max`, `matches` | values outside the list, the range or the regex |
+| `columns.<c>.references` (`table`, `column`) | values without a match in the other table |
+| `unique` (list of columns) | the composite key repeats |
+| `rows` (`min`, `max`) | the row count is outside the range |
+| `expressions` (`name`, `sql`, `severity`?) | rows where the expression is not true |
+| `strict_columns` | the table has columns the contract does not declare |
+| `partition` | *(scope)* a `DATE`/`TIMESTAMP` column: content checks look only at the run date's rows. Without it, the whole table |
+| `severity` | `"error"` (default) fails the run; `"warn"` records and goes on |
+| `tasks`, `name` | the tasks that write the table (default: from [table lineage](#dependencies-and-table-lineage); declare them for dynamic SQL) and the gate task's name (default `<dag>__contract_<table>`) |
+
+How it runs:
+
+- Each contract becomes a **gate task** in the run's topology: it depends on the tasks
+  that write the table (all chunks of a chunked one), and the tasks that depended
+  directly on a writer now also depend on it. Unless that would close a cycle: a task that
+  is an ancestor of a writer does not wait for the gate. A violation with
+  severity `error` fails the gate, and the readers end `UPSTREAM_FAILED`, as in
+  `dbt build`. The rows the writer wrote stay committed, for investigation; `clear_run`
+  and a new run redo them.
+- The gate checks the contract of the run's own version, and appears in
+  `pgflow.run_profile`, `pgflow.report`, telemetry and Mermaid like any task.
+- Every check of every attempt lands in `pgflow.contract_results` (`PASS`, `WARN`, `FAIL`,
+  failing rows), including the attempts that failed. `pgflow.contracts` lists the active
+  contracts; `SELECT * FROM pgflow.check_contract('daily_sales', 'sales.fact', '2024-05-04')`
+  evaluates one now, without recording.
+- Adding, removing or changing a contract is a MINOR version.
 
 ### Failures are errors
 
@@ -371,6 +497,61 @@ that version's topology (functions, arguments, dependencies, chunks, retries) in
   leaves nothing to restore.
 - `dag_engine.tasks` mirrors the active version only (deploy, Mermaid, reports); it is not
   read during execution.
+- A task is identified by `(dag_name, task_name)`: two DAGs can both have a `load` task.
+  Dependencies always refer to tasks of the same DAG, and the telemetry keeps them apart:
+  `dim_task`, `fato_task_exec`, `alert_log` and the gold/semantic views carry `dag_name`, and
+  their baselines (p95 SLA, z-scores, health score, version regression) are per DAG and task.
+  Group or join those views by `dag_name, task_name`, not by `task_name` alone.
+
+### Run context
+
+A task receives the run date as `$1`, and that explicit parameter stays the recommended
+form: it keeps the procedure callable by hand. From inside a task, the run context is
+also available:
+
+```sql
+CREATE PROCEDURE sales.accumulate(p_today DATE) LANGUAGE plpgsql AS $$
+DECLARE
+    v_yesterday DATE := pgflow.prev_run_date(p_today);   -- Yesterday + Today pattern
+BEGIN
+    ...
+END $$;
+```
+
+- `pgflow.run_date()` is the date of the current run (in a backfill, the day being
+  reprocessed); outside a run it raises an error.
+- `pgflow.prev_run_date(d)` is the scheduled date before `d`, by the schedule of the run's
+  version: the previous day for a daily schedule, the previous Friday for a Monday on a
+  weekdays schedule. A child DAG without a schedule uses the schedule of the orchestrator
+  that triggered it. With no schedule, or outside a run, it is `d - 1`.
+- `pgflow.run_id()` and `pgflow.dag_name()` identify the current run (NULL outside one).
+
+### Chunking
+
+With `chunk_config`, a task runs as N parallel sub-tasks (`<task>_chunk_<i>`), and each
+one sees its chunk in the session. The routine keeps its signature and filters with
+static SQL:
+
+```sql
+CREATE PROCEDURE sales.aggregate(p_date DATE) LANGUAGE sql AS $$
+    INSERT INTO sales.by_customer
+    SELECT customer_id, sum(amount) FROM sales.fact
+    WHERE sale_date = p_date AND pgflow.in_chunk(customer_id)   -- "method": "hash"
+    GROUP BY customer_id
+$$;
+--  ... WHERE sold_at <@ pgflow.chunk_window()                  -- "method": "range"
+```
+
+- `pgflow.in_chunk(value)`: true when `value` belongs to the current hash chunk
+  (`(hashtext(value::text) & 2147483647) % buckets = index`; NULL goes to chunk 0). Outside
+  a hash chunk it is true, so the same routine works unchunked.
+- `pgflow.chunk_window()`: the chunk's half-open window `[start, end)` within the run date
+  (the day split into `buckets` contiguous slices). Outside a range chunk, the whole run date.
+- The deploy requires a direct call to the method's function in the routine body (or the
+  tokens in `call_args`): a routine that delegates to another function is refused, since
+  accepting it unfiltered would make every chunk process everything.
+- `in_chunk` is inlined by the planner; it costs about 0.2 µs per row more than the literal
+  predicate (it reads the chunk from the session on each row).
 
 ### Volume telemetry
 
@@ -398,6 +579,64 @@ Throughput (`dag_engine.v_throughput_metrics`) and cross-task correlation
 `(dag_name, run_date)`, and pairs only between tasks of the same DAG, so DAGs that run
 on the same day do not mix.
 
+### Writing a task
+
+A task is a procedure or function that the engine calls once per run date. The contract,
+in one place:
+
+```sql
+CREATE PROCEDURE sales.load_day(p_date DATE)          -- 1. one DATE parameter (or none)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_prev DATE := pgflow.prev_run_date(p_date);       -- 5. context, if needed
+    v_n    BIGINT;
+BEGIN
+    DELETE FROM sales.daily WHERE sale_date = p_date;  -- 2. idempotent: owns its date
+    INSERT INTO sales.daily
+    SELECT p_date, customer_id, sum(amount)
+    FROM sales.fact
+    WHERE sale_date = p_date AND pgflow.in_chunk(customer_id)   -- 6. only if chunked
+    GROUP BY customer_id;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    PERFORM pgflow.report_rows(v_n);                   -- 4. volume
+END $$;                                                -- 3. no COMMIT / ROLLBACK
+```
+
+1. **Signature.** A procedure or function, schema-qualified, taking the run date as its
+   only parameter, or nothing. With one parameter `call_args` can be omitted (it defaults
+   to `["$1"]`; with none, to `[]`). Keeping the date as a parameter keeps the routine
+   callable by hand.
+2. **Idempotent.** Running the same date twice gives the same result: delete-then-insert
+   of the date, `ON CONFLICT ... DO UPDATE`, or `TRUNCATE` + insert for a full snapshot.
+   Retries, `clear_run` and `catchup` all rely on it.
+3. **No transaction control.** The task runs inside a function call: no `COMMIT` or
+   `ROLLBACK`. An error rolls back the whole attempt and triggers the retries; raise an
+   exception to fail the task (a validation task is just a routine that raises).
+4. **Volume.** Report the rows written with `pgflow.report_rows(n)` (it sums across calls),
+   or make the task a function returning the count. In `LANGUAGE sql`:
+   `WITH ins AS (INSERT ... RETURNING 1) SELECT pgflow.report_rows(count(*)) FROM ins;`.
+   See [Volume telemetry](#volume-telemetry).
+5. **Context.** `pgflow.run_date()`, `pgflow.prev_run_date()`, `pgflow.run_id()`,
+   `pgflow.dag_name()` ([Run context](#run-context)). Use `prev_run_date` instead of
+   `p_date - 1` for cumulative tables, so weekday schedules and backfills stay right.
+6. **Chunking.** A chunked task filters with `pgflow.in_chunk()` or `pgflow.chunk_window()`
+   ([Chunking](#chunking)). Chunks run in parallel with no order between them: each one
+   writes only its own slice, and nothing in a chunk may depend on another chunk's rows.
+7. **Shared tables.** Two tasks that write the same table must write disjoint slices
+   (e.g. one `tipo_relacao` each, as in `examples/social`), or depend on each other.
+   Otherwise their delete-then-insert steps race.
+
+To have the engine check what a task writes, declare a [data contract](#data-contracts) for the table.
+
+**What the deploy checks** ([Validation happens at deploy time](#validation-happens-at-deploy-time)):
+the routine exists and accepts the arguments, the argument types match, a chunked routine
+calls the chunk functions, `trigger_dag` targets exist. It warns when the single parameter
+is not a date, and when a task reads a table that another task writes without depending
+on it ([Dependencies and table lineage](#dependencies-and-table-lineage)). **What it cannot check:** idempotency, transaction control inside the body,
+whether the volume is reported, and whether two tasks write overlapping slices. Those are
+the author's part of the contract; `examples/*/analise/verificacoes.sql` shows how to
+assert some of them after a run (e.g. that every writing task reported its volume).
+
 ---
 
 ## Validation / Testing
@@ -411,7 +650,7 @@ tests/run.sh                # engine test suite only
 every domain from its raw seed and asserts the expected run count per DAG, that every
 child run was triggered by its domain's orchestrator, all runs/tasks `SUCCESS`, no orphan
 dblink workers, at most one active version per DAG and every derived layer populated.
-Each domain's `analise.sql` also runs its own assertions. Finally it runs the engine test suite. Logs go to `validation_log.txt`.
+Each domain's `analise/verificacoes.sql` also runs its own assertions. Finally it runs the engine test suite. Logs go to `validation_log.txt`.
 
 `tests/run.sh` creates a throwaway database (`TEST_DB`, default `pgflow_test`), loads the
 engine and `tests/fixtures.sql`, runs every `tests/test_*.sh`, and enforces coverage:

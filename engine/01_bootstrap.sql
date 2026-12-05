@@ -19,7 +19,7 @@ CREATE SCHEMA IF NOT EXISTS dag_engine;
 -- 2. TABELA DE TAREFAS (A definição do nosso DAG Topológico)
 CREATE TABLE IF NOT EXISTS dag_engine.tasks (
     task_id SERIAL PRIMARY KEY,
-    task_name VARCHAR(100) UNIQUE NOT NULL,
+    task_name VARCHAR(100) NOT NULL,  -- único dentro do DAG: (dag_name, task_name)
     dag_name  VARCHAR(100),           -- nome do DAG/manifest ao qual esta task pertence
     procedure_call TEXT NOT NULL, 
     dependencies VARCHAR(100)[] DEFAULT '{}', -- Array de dependências topológicas (Quais tarefas precisam rodar antes?)
@@ -35,7 +35,22 @@ ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS medallion_layer VARCHAR(25
 ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS call_fn   TEXT;
 ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS call_args JSONB NOT NULL DEFAULT '["$1"]';
 ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS layer     TEXT;
+-- medallion_layer: obsoleta, só para leitura compatível; espelha layer (a chave
+-- "medallion_layer" do manifest é sinônimo de "layer", ver fn_normalize_spec)
+ALTER TABLE dag_engine.tasks ALTER COLUMN medallion_layer TYPE TEXT;
 CREATE INDEX IF NOT EXISTS idx_tasks_dag_name ON dag_engine.tasks(dag_name);
+
+-- task_name tem escopo de DAG (#28): a chave é (dag_name, task_name). Bancos antigos
+-- tinham UNIQUE(task_name) — e a FK legada de task_instances, que dependia dele.
+DO $$ BEGIN
+    IF to_regclass('dag_engine.task_instances') IS NOT NULL THEN
+        ALTER TABLE dag_engine.task_instances DROP CONSTRAINT IF EXISTS task_instances_task_name_fkey;
+    END IF;
+    ALTER TABLE dag_engine.tasks DROP CONSTRAINT IF EXISTS tasks_task_name_key;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'tasks_dag_name_task_name_key') THEN
+        ALTER TABLE dag_engine.tasks ADD CONSTRAINT tasks_dag_name_task_name_key UNIQUE (dag_name, task_name);
+    END IF;
+END $$;
 
 -- Migração 3: UNLOGGED para tabelas de estado transitório
 -- Reduz WAL em 60-80% para dados efêmeros por run (descartáveis em crash/catchup)
@@ -121,10 +136,12 @@ BEGIN
         WHERE oid = p_call_fn::regproc;
     END IF;
 
-    -- Constrói predicado de hash modular se method=hash
+    -- Constrói predicado de hash modular se method=hash (token $chunk_filter, que exige
+    -- "column"; sem ela a rotina filtra sozinha com pgflow.in_chunk)
     IF p_chunk_index IS NOT NULL
        AND p_chunk_config IS NOT NULL
        AND (p_chunk_config->>'method') = 'hash'
+       AND p_chunk_config ? 'column'
     THEN
         v_column  := p_chunk_config->>'column';
         v_buckets := (p_chunk_config->>'buckets')::INT;
@@ -191,7 +208,8 @@ BEGIN
         UNION ALL
         SELECT parent_dep as ancestor, dt.depth + 1
         FROM dag_engine.tasks t
-        JOIN dep_tree dt ON dt.ancestor = t.task_name,
+        JOIN dep_tree dt ON dt.ancestor = t.task_name
+                        AND t.dag_name IS NOT DISTINCT FROM NEW.dag_name,
         unnest(t.dependencies) as parent_dep
         WHERE dt.depth < 100 -- Segurança adicional caso a view seja adulterada
     )
