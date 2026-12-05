@@ -63,12 +63,12 @@ SELECT * FROM pgflow.diff_versions('varejo_vendas');
 
 -- Refaz o último dia com as novas versões: limpar a run do orquestrador limpa
 -- também as runs filhas que ele disparou, e a nova run dispara todas de novo.
-CALL pgflow.clear_run('varejo_diario', '2024-07-04');
-CALL pgflow.run('varejo_diario', '2024-07-04');
+CALL pgflow.clear_run('varejo_diario', '2024-06-04');
+CALL pgflow.run('varejo_diario', '2024-06-04');
 
 -- Os chunks rodam em paralelo: início relativo e duração de cada um na nova run
 SELECT dag_name, task_name, start_offset_ms, duration_ms, rows_processed
-FROM pgflow.run_profile('varejo_diario', '2024-07-04')
+FROM pgflow.run_profile('varejo_diario', '2024-06-04')
 WHERE task_name LIKE '%\_chunk\_%'
 ORDER BY start_offset_ms;
 
