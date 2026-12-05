@@ -1,5 +1,5 @@
 -- ==============================================================================
--- Domínio varejo: executa tudo a partir do raw (~1–2 min)
+-- Domínio varejo: executa tudo a partir do raw (~1 min)
 -- ==============================================================================
 -- Pré-requisito: pgflow_engine.sql. Execute fora de transação.
 --   psql -v ON_ERROR_STOP=1 -f examples/varejo/run_all.sql

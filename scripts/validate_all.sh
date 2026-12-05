@@ -99,10 +99,10 @@ BEGIN
     FOR r IN
         SELECT e.dag_name, e.min_runs, e.orquestrador, COUNT(dr.run_id) AS runs,
                COUNT(*) FILTER (WHERE p.dag_name = e.orquestrador) AS disparadas
-        FROM (VALUES ('varejo_diario',         62, NULL),
-                     ('varejo_dimensoes',      62, 'varejo_diario'),
-                     ('varejo_vendas',         62, 'varejo_diario'),
-                     ('varejo_engajamento',    62, 'varejo_diario'),
+        FROM (VALUES ('varejo_diario',          7, NULL),
+                     ('varejo_dimensoes',       7, 'varejo_diario'),
+                     ('varejo_vendas',          7, 'varejo_diario'),
+                     ('varejo_engajamento',     7, 'varejo_diario'),
                      ('saude_diario',           1, NULL),
                      ('saude_alocacao_bridge',  1, 'saude_diario'),
                      ('saude_alocacao_array',   1, 'saude_diario'),
