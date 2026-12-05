@@ -277,7 +277,7 @@ SELECT * FROM pgflow.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 | `allow_disconnected` | `true` accepts independent chains in one DAG (default: a single connected graph) |
 | `tasks[].task_name`, `tasks[].call_fn` *(required; `call_fn` unless `trigger`)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique across the engine: prefix it with the DAG name |
 | `tasks[].trigger` | name of a DAG to run for the same date (DAG of DAGs), instead of `call_fn`/`call_args`. Shorthand for `"call_fn": "pgflow.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1"]`; cannot be combined with `call_fn`, `call_args` or `chunk_config` |
-| `tasks[].call_args` | default `["$1"]` (the run date). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
+| `tasks[].call_args` | when omitted, resolved from the routine's arity: `["$1"]` (the run date) if it accepts one argument, `[]` if it accepts only zero (a `WARNING` flags a single non-date parameter). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
 | `tasks[].dependencies` | names of tasks of the same DAG |
 | `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
 | `tasks[].medallion_layer`, `layer` | free-text labels used by the telemetry and diagrams |

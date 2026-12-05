@@ -22,7 +22,7 @@ CALL pgflow.deploy('{
      "call_args": ["$1", "$chunk_filter"], "medallion_layer": "BRONZE",
      "chunk_config": {"column": "cliente_id", "buckets": 4, "method": "hash"}},
     {"task_name": "upsert_clientes_scd1", "call_fn": "varejo.proc_upsert_clientes_scd1",
-     "call_args": [], "medallion_layer": "BRONZE"},
+     "medallion_layer": "BRONZE"},
     {"task_name": "upsert_clientes_scd2", "call_fn": "varejo.proc_upsert_clientes_scd2",
      "medallion_layer": "SILVER"},
     {"task_name": "reconciliar_scd2", "call_fn": "varejo.proc_reconciliar_scd2",

@@ -1,11 +1,12 @@
 #!/bin/bash
 # ==============================================================================
 # Validação de manifest (fn_validate_spec, fn_validate_single_graph, ciclos,
-# call_args, schedule) e renderização de chamadas (fn_render_call_arg, fn_build_call_sql)
+# call_args, schedule), call_args pela aridade (fn_default_call_args) e renderização de
+# chamadas (fn_render_call_arg, fn_build_call_sql)
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DAGS=(sv_ok sv_bad sv_args sv_sched sv_disc sv_cycle sv_fn sv_noop)
+DAGS=(sv_ok sv_bad sv_args sv_sched sv_disc sv_cycle sv_fn sv_noop sv_arity)
 reset_dags "${DAGS[@]}"
 
 bad() {  # bad <nome> <regex> <manifest>
@@ -189,6 +190,57 @@ deploy "$(spec sv_noop '[{"task_name":"sv_noop_a","call_fn":"dag_engine.proc_noo
 expect_ok "dag_engine.proc_noop serve como task de orquestração" "CALL pgflow.run('sv_noop', '2024-03-02')"
 expect_value "procedure_call é derivado de call_fn (trigger)" "CALL dag_engine.proc_noop(\$1)" \
     "SELECT procedure_call FROM dag_engine.tasks WHERE task_name = 'sv_noop_a'"
+
+
+section "call_args ausente: resolvido pela aridade da rotina"
+sql_script >/dev/null <<'SQL'
+DROP SCHEMA IF EXISTS t_ar CASCADE;
+CREATE SCHEMA t_ar;
+CREATE TABLE t_ar.log (task TEXT, arg TEXT);
+CREATE PROCEDURE t_ar.zero() LANGUAGE sql AS $$ INSERT INTO t_ar.log VALUES ('zero', NULL) $$;
+CREATE FUNCTION t_ar.fzero() RETURNS INT LANGUAGE sql AS $$ INSERT INTO t_ar.log VALUES ('fzero', NULL) RETURNING 1 $$;
+CREATE PROCEDURE t_ar.opt(p DATE DEFAULT NULL) LANGUAGE sql AS $$ INSERT INTO t_ar.log VALUES ('opt', p) $$;
+CREATE PROCEDURE t_ar.ov() LANGUAGE sql AS $$ INSERT INTO t_ar.log VALUES ('ov()', NULL) $$;
+CREATE PROCEDURE t_ar.ov(p DATE) LANGUAGE sql AS $$ INSERT INTO t_ar.log VALUES ('ov(date)', p) $$;
+CREATE PROCEDURE t_ar.txt(x TEXT) LANGUAGE sql AS $$ INSERT INTO t_ar.log VALUES ('txt', x) $$;
+CREATE PROCEDURE t_ar.two(a DATE, b DATE) LANGUAGE sql AS $$ SELECT 1 $$;
+SQL
+expect_value "fn_default_call_args: 0 parâmetros → []; 1 aceito → [\"\$1\"]; inexistente → [\"\$1\"]" \
+    '[]|[]|["$1"]|["$1"]|["$1"]|["$1"]' \
+    "SELECT string_agg(dag_engine.fn_default_call_args(f)::TEXT, '|' ORDER BY o)
+     FROM unnest(ARRAY['t_ar.zero', 't_ar.fzero', 't_ar.opt', 't_ar.ov', 't_ar.txt', 't_ar.nada']) WITH ORDINALITY x(f, o)"
+ARITY='[{"task_name":"sv_arity_zero","call_fn":"t_ar.zero"},
+        {"task_name":"sv_arity_fzero","call_fn":"t_ar.fzero"},
+        {"task_name":"sv_arity_opt","call_fn":"t_ar.opt"},
+        {"task_name":"sv_arity_ov","call_fn":"t_ar.ov"}]'
+expect_ok "procedure e função de 0 parâmetros sem call_args são aceitas" \
+    "$(deploy_sql "$(spec sv_arity "$ARITY" '"allow_disconnected": true')")"
+expect_value "call_args resolvidos gravados em dag_engine.tasks" \
+    'sv_arity_fzero:[]|sv_arity_opt:["$1"]|sv_arity_ov:["$1"]|sv_arity_zero:[]' \
+    "SELECT string_agg(task_name || ':' || call_args::TEXT, '|' ORDER BY task_name) FROM dag_engine.tasks WHERE dag_name = 'sv_arity'"
+expect_ok "run com call_args resolvidos" "CALL pgflow.run('sv_arity', '2024-03-05')"
+expect_value "0 parâmetros: sem argumento; DATE DEFAULT NULL e sobrecarga f() + f(date): recebem \$1" \
+    "fzero:|opt:2024-03-05|ov(date):2024-03-05|zero:" \
+    "SELECT string_agg(task || ':' || COALESCE(arg, ''), '|' ORDER BY task) FROM t_ar.log"
+ARITY_EXPLICIT='[{"task_name":"sv_arity_zero","call_fn":"t_ar.zero","call_args":[]},
+        {"task_name":"sv_arity_fzero","call_fn":"t_ar.fzero","call_args":[]},
+        {"task_name":"sv_arity_opt","call_fn":"t_ar.opt","call_args":["$1"]},
+        {"task_name":"sv_arity_ov","call_fn":"t_ar.ov"}]'
+expect_match "call_args [] explícito × ausente-resolvido: mesmo spec, sem versão nova" 'Spec equivalente ao ativo' \
+    "$(deploy_sql "$(spec sv_arity "$ARITY_EXPLICIT" '"allow_disconnected": true')")"
+expect_value "continua uma versão só" "1" "SELECT COUNT(*) FROM dag_engine.dag_versions WHERE dag_name = 'sv_arity'"
+out=$(sql "SELECT pgflow.validate_spec('$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t_ar.txt"}]')')")
+if grep -qE 'WARNING: .*"sv_bad_a" não declara call_args e recebe a data da run \(\$1\) num parâmetro text de "t_ar.txt"' <<<"$out"; then
+    pass "1 parâmetro não-data sem call_args: aceito com WARNING"
+else fail "1 parâmetro não-data sem call_args: aceito com WARNING" "$out"; fi
+expect_value "call_args explícito não gera WARNING" "" \
+    "SELECT pgflow.validate_spec('$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t_ar.txt","call_args":["$1"]}]')')"
+out=$(sql "$(deploy_sql "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t_ar.txt"}]')")")
+expect_value "o deploy avisa uma vez só (proc_load_dag_spec não repete)" "1" "SELECT $(grep -c 'WARNING: .*não declara call_args' <<<"$out")"
+sql "CALL pgflow.reset_dag('sv_bad')" >/dev/null
+bad "rotina que não aceita 0 nem 1 argumento é recusada" 'não aceita 1 argumento.*|.*recebe \$1 \(a data da run\) se aceita 1 argumento, ou nenhum se aceita só 0' \
+    "$(spec sv_bad '[{"task_name":"sv_bad_a","call_fn":"t_ar.two"}]')"
+sql "DROP SCHEMA t_ar CASCADE" >/dev/null
 
 reset_dags "${DAGS[@]}"
 finish

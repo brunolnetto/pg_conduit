@@ -11,7 +11,7 @@ CALL pgflow.deploy('{
     "description": "Fato de atividade de clientes e tabela cumulativa de engajamento",
     "tasks": [
     {"task_name": "derivar_usuarios_dim", "call_fn": "engajamento.proc_derivar_usuarios_dim",
-     "call_args": [], "medallion_layer": "SILVER"},
+     "medallion_layer": "SILVER"},
     {"task_name": "derivar_atividade_fato", "call_fn": "engajamento.proc_derivar_atividade_fato",
      "medallion_layer": "SILVER"},
     {"task_name": "acumular_atividade_usuario", "call_fn": "engajamento.proc_acumular_atividade",

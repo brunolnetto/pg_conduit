@@ -114,20 +114,43 @@ ORDER BY pipeline_name, step_name;
 -- ==============================================================================
 -- Permite carregar a topologia do DAG via um payload JSON (estilo dbt/Airflow configs).
 
+-- fn_default_call_args: call_args de uma task que não os declara, pela aridade de call_fn.
+--   - a rotina aceita a chamada com 1 argumento → ["$1"] (a data da run). Tem precedência:
+--     "p DATE DEFAULT NULL" e as sobrecargas f() + f(date) recebem $1;
+--   - aceita só a chamada sem argumentos → [];
+--   - não aceita nenhuma das duas, ou não existe → ["$1"] (fn_validate_spec recusa).
+CREATE OR REPLACE FUNCTION dag_engine.fn_default_call_args(p_call_fn TEXT)
+RETURNS JSONB LANGUAGE sql STABLE AS $$
+    SELECT CASE
+        WHEN NOT bool_or(p.pronargs >= 1 AND p.pronargs - p.pronargdefaults <= 1)
+         AND bool_or(p.pronargs - p.pronargdefaults = 0) THEN '[]'::JSONB
+        ELSE '["$1"]'::JSONB
+    END
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = split_part(p_call_fn, '.', 1)
+      AND p.proname = split_part(p_call_fn, '.', 2)
+      AND p_call_fn ~ '^[^.]+\.[^.]+$';
+$$;
+
 -- fn_normalize_spec: forma canônica de um spec, lida por todo o motor (validação, load,
 -- semver, diff de versões, Mermaid de versão histórica). dag_versions.spec guarda o que o
 -- usuário escreveu; comparações entre versões usam esta forma, então escrever o mesmo
 -- spec de outro jeito (atalho, defaults explícitos) não cria versão.
 --   - atalho "trigger": "<dag>" → "call_fn": "pgflow.trigger_dag",
 --     "call_args": [{"literal": "<dag>"}, "$1"]; exclusivo com call_fn/call_args/chunk_config
---   - defaults da task: call_args ["$1"], dependencies [], max_retries 0, retry_delay_seconds 5
+--   - call_args ausente: resolvido pela aridade de call_fn (fn_default_call_args): ["$1"]
+--     se a rotina aceita 1 argumento, [] se aceita só 0
+--   - defaults da task: dependencies [], max_retries 0, retry_delay_seconds 5
 --   - defaults de chunk_config: buckets 4, method "range"
 --   - default do manifest: allow_disconnected false
 -- Chaves opcionais sem default (layer, medallion_layer, sla_ms_override, chunk_config,
 -- schedule, description) não são criadas. Idempotente e tolerante a specs malformados:
 -- não converte tipos (isso é de fn_validate_spec, que valida o resultado desta função).
+-- STABLE: a resolução de call_args lê o catálogo.
+
 CREATE OR REPLACE FUNCTION dag_engine.fn_normalize_spec(p_spec JSONB)
-RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
 DECLARE
     v_tasks    JSONB := COALESCE(p_spec->'tasks', p_spec);
     v_out      JSONB := '[]';
@@ -161,7 +184,13 @@ BEGIN
                     'call_args', jsonb_build_array(jsonb_build_object('literal', v_task->'trigger'), '$1'));
             END IF;
 
-            v_task := jsonb_build_object('call_args', '["$1"]'::JSONB, 'dependencies', '[]'::JSONB,
+            IF NOT v_task ? 'call_args' THEN
+                v_task := v_task || jsonb_build_object('call_args', COALESCE(
+                    CASE WHEN jsonb_typeof(v_task->'call_fn') = 'string'
+                         THEN dag_engine.fn_default_call_args(v_task->>'call_fn') END,
+                    '["$1"]'::JSONB));
+            END IF;
+            v_task := jsonb_build_object('dependencies', '[]'::JSONB,
                                          'max_retries', 0, 'retry_delay_seconds', 5) || v_task;
 
             IF jsonb_typeof(v_task->'chunk_config') = 'object' THEN
@@ -267,7 +296,11 @@ $$;
 --   - task_name (inclusive sub-tasks _chunk_N) que já pertence a OUTRO DAG
 -- Por fim valida que o grafo é único e conexo (fn_validate_single_graph), a menos
 -- que o manifest declare "allow_disconnected": true.
-CREATE OR REPLACE FUNCTION dag_engine.fn_validate_spec(p_spec JSONB)
+-- p_warn: emite os WARNINGs (FALSE em proc_load_dag_spec, que revalida um spec que o
+-- deploy acabou de validar). Avisa, sem recusar:
+--   - task sem call_args cuja rotina recebe $1 num parâmetro que não é DATE/TIMESTAMP
+DROP FUNCTION IF EXISTS dag_engine.fn_validate_spec(JSONB);
+CREATE OR REPLACE FUNCTION dag_engine.fn_validate_spec(p_spec JSONB, p_warn BOOLEAN DEFAULT TRUE)
 RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
     c_spec_keys CONSTANT TEXT[] := ARRAY['name', 'description', 'schedule', 'tasks', 'allow_disconnected'];
@@ -291,7 +324,14 @@ DECLARE
     v_key      TEXT;
     v_bad      TEXT;
     v_child    TEXT;
+    v_implicit TEXT[];
 BEGIN
+    -- Tasks sem call_args no spec escrito: a normalização os resolve pela aridade
+    SELECT array_agg(t->>'task_name') INTO v_implicit
+    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(COALESCE(p_spec->'tasks', p_spec)) = 'array'
+                                   THEN COALESCE(p_spec->'tasks', p_spec) ELSE '[]' END) t
+    WHERE jsonb_typeof(t) = 'object' AND NOT t ? 'call_args' AND NOT t ? 'trigger';
+
     p_spec  := dag_engine.fn_normalize_spec(p_spec);
     v_tasks := COALESCE(p_spec->'tasks', p_spec);
 
@@ -418,7 +458,26 @@ BEGIN
             END IF;
             RAISE EXCEPTION 'DAG Spec Error: call_fn "%" (task "%") não aceita % argumento(s).',
                 v_task->>'call_fn', v_tname, v_nargs
-                USING HINT = format('Assinatura(s) existente(s): %s. Sem "call_args", a rotina recebe 1 argumento ($1 = data da run).', v_bad);
+                USING HINT = format('Assinatura(s) existente(s): %s. Sem "call_args", a rotina recebe $1 (a data '
+                                 || 'da run) se aceita 1 argumento, ou nenhum se aceita só 0.', v_bad);
+        END IF;
+
+        -- call_args resolvido para ["$1"]: a data da run vai para o 1º parâmetro. Se nenhuma
+        -- sobrecarga que aceita 1 argumento o declara como data, o texto da data seria
+        -- convertido em silêncio para outro tipo: avisa.
+        IF p_warn AND v_tname = ANY (v_implicit) AND v_task->'call_args' = '["$1"]'::JSONB THEN
+            SELECT string_agg(DISTINCT format_type(p.proargtypes[0], NULL), ', ') INTO v_bad
+            FROM pg_catalog.pg_proc p
+            WHERE p.proname = split_part(v_task->>'call_fn', '.', 2)
+              AND p.pronamespace = (SELECT oid FROM pg_namespace
+                                    WHERE nspname = split_part(v_task->>'call_fn', '.', 1))
+              AND p.pronargs >= 1 AND p.pronargs - p.pronargdefaults <= 1
+            HAVING NOT bool_or(p.proargtypes[0] IN ('date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype));
+            IF v_bad IS NOT NULL THEN
+                RAISE WARNING 'DAG Spec: a task "%" não declara call_args e recebe a data da run ($1) num parâmetro % de "%".',
+                    v_tname, v_bad, v_task->>'call_fn'
+                    USING HINT = 'Se o parâmetro não é a data da run, declare "call_args".';
+            END IF;
         END IF;
 
         -- call_args: forma de cada argumento + análise sintática/semântica sem executar

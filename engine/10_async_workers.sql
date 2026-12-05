@@ -160,7 +160,7 @@ RETURNS TABLE (
     sla_ms_override     BIGINT,
     parent_task         VARCHAR(100),
     chunk_index         INT
-) LANGUAGE sql IMMUTABLE AS $$
+) LANGUAGE sql STABLE AS $$
     WITH normalized AS (
         SELECT dag_engine.fn_normalize_spec(p_spec) AS s
     ),
@@ -228,7 +228,7 @@ BEGIN
     END IF;
 
     -- ── GUARDA L0: spec válido (dependências, chunking, nomes, grafo único) ──
-    PERFORM dag_engine.fn_validate_spec(p_spec);
+    PERFORM dag_engine.fn_validate_spec(p_spec, FALSE);
 
     DELETE FROM dag_engine.tasks
     WHERE dag_name = v_dag_name
