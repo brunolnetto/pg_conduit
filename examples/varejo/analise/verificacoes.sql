@@ -15,21 +15,21 @@ DO $$
 DECLARE
     v_erro TEXT;
 BEGIN
-    CALL varejo.proc_reconciliar_scd2('2024-05-04');
-    CALL varejo.proc_reconciliar_scd2('2024-05-05');
+    CALL varejo.proc_reconciliar_scd2('2024-05-29');
+    CALL varejo.proc_reconciliar_scd2('2024-05-30');
 
     BEGIN
         UPDATE varejo.dim_cliente_type2 SET properties = properties || '{"estado": "XX"}'
         WHERE cliente_id = 101 AND ativo;
-        CALL varejo.proc_reconciliar_scd2('2024-07-04');
+        CALL varejo.proc_reconciliar_scd2('2024-06-04');
         RAISE EXCEPTION 'reconciliar_scd2 não detectou a dim alterada';
     EXCEPTION WHEN raise_exception THEN
         v_erro := SQLERRM;
     END;
-    IF v_erro NOT LIKE 'SCD2 divergente em 2024-07-04: 1 versão(ões) só na dim, 1 só na reconstrução%' THEN
+    IF v_erro NOT LIKE 'SCD2 divergente em 2024-06-04: 1 versão(ões) só na dim, 1 só na reconstrução%' THEN
         RAISE EXCEPTION 'reconciliar_scd2: erro inesperado: %', v_erro;
     END IF;
-    RAISE NOTICE 'SCD2: dim = reconstrução nos dias 04 e 05/05; divergência detectada ✅ (%)', v_erro;
+    RAISE NOTICE 'SCD2: dim = reconstrução nos dias 29 e 30/05; divergência detectada ✅ (%)', v_erro;
 END $$;
 
 -- Reconciliação: a acumulada precisa bater com a fato para TODOS os usuários
