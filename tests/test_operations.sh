@@ -152,7 +152,7 @@ RUN_PID=$!
 if wait_for "SELECT EXISTS (SELECT 1 FROM dag_engine.task_instances ti JOIN dag_engine.dag_runs r USING (run_id)
               WHERE r.dag_name = 'op_conc' AND r.run_date = '2024-08-10' AND ti.task_name = 'op_conc_a' AND ti.status = 'RUNNING')"; then
     pass "run em andamento (op_conc_a RUNNING)"
-else fail "run em andamento (op_conc_a RUNNING)"; fi
+else fail "run em andamento (op_conc_a RUNNING)" "após ~15 s: $(value "$(ti_of op_conc 2024-08-10)") | run: $(value "SELECT status FROM dag_engine.dag_runs WHERE dag_name = 'op_conc' AND run_date = '2024-08-10'")"; fi
 # Nova versão: op_conc_b renomeada para op_conc_c e op_conc_a particionada em 2 chunks
 expect_ok "deploy aceito com a run RUNNING (renomeia uma task e aplica chunking)" \
     "$(deploy_sql "$(spec op_conc '[{"task_name":"op_conc_a","call_fn":"t.with_filter","call_args":["$1","$chunk_filter"],"chunk_config":{"column":"id","method":"hash","buckets":2}},
