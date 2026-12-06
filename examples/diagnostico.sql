@@ -31,6 +31,9 @@ SELECT * FROM conduit.health(:'dag') ORDER BY health_score, dag_name, task_name;
 \echo '== Desempenho por versão (conduit.version_performance)'
 SELECT * FROM conduit.version_performance(:'dag');
 
+\echo '== Desempenho por task e versão (conduit.task_performance): chunks somados; wall = o que a run espera, work = trabalho total'
+SELECT * FROM conduit.task_performance(:'dag');
+
 \echo '== O que mudou na última versão (conduit.diff_versions)'
 SELECT * FROM conduit.diff_versions(:'dag');
 

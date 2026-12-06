@@ -584,6 +584,7 @@ DECLARE
     v_new_hash       TEXT   := md5(p_spec::text);
     v_suggestion     RECORD;
     v_line           TEXT;
+    v_min_ms         INT    := COALESCE(NULLIF(current_setting('dag_engine.chunk_min_task_ms', true), '')::INT, 1000);
 BEGIN
     IF p_spec->>'name' IS NULL THEN
         RAISE EXCEPTION 'Manifest Error: campo "name" é obrigatório no manifest.';
@@ -655,6 +656,42 @@ BEGIN
         RAISE WARNING 'DAG "%": contrato(s) mais restrito(s): %', v_dag_name, v_line
             USING HINT = 'Dados que passavam podem falhar a portão. Confira antes com conduit.check_contract(dag, tabela, data).';
     END IF;
+
+    -- Chunking ligado numa task rápida (#55): cada chunk paga uma conexão de worker e
+    -- um despacho, que numa task curta superam o ganho do paralelismo. Só avisa.
+    -- Limite: dag_engine.chunk_min_task_ms (padrão 1000 ms); exige 3+ execuções.
+    FOR v_line IN
+        WITH ligados AS (
+            SELECT t->>'task_name' AS task_name
+            FROM jsonb_array_elements(p_spec->'tasks') t
+            WHERE t ? 'chunk_config'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM dag_engine.dag_versions pv, jsonb_array_elements(pv.spec->'tasks') pt
+                  WHERE pv.version_id = v_parent_id
+                    AND pt->>'task_name' = t->>'task_name' AND pt ? 'chunk_config')
+        ), hist AS (
+            SELECT l.task_name, count(*) AS execucoes,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY h.duration_ms) AS p50_ms
+            FROM ligados l
+            JOIN LATERAL (
+                SELECT f.duration_ms FROM dag_medallion.fato_task_exec f
+                WHERE f.dag_name = v_dag_name AND f.task_name = l.task_name
+                  AND f.final_status = 'SUCCESS' AND f.duration_ms IS NOT NULL
+                ORDER BY f.run_date DESC LIMIT 30
+            ) h ON TRUE
+            GROUP BY l.task_name
+        )
+        SELECT format('💡 chunking em "%s": a task dura %s ms (mediana de %s execuções). Cada chunk '
+                      'abre uma conexão de worker; abaixo de %s ms isso costuma custar mais do que o '
+                      'paralelismo ganha. Compare wall e trabalho com conduit.task_performance(%L).',
+                      h.task_name, round(h.p50_ms::NUMERIC), h.execucoes, v_min_ms, v_dag_name)
+        FROM hist h
+        WHERE h.execucoes >= 3 AND h.p50_ms < v_min_ms
+        ORDER BY h.task_name
+    LOOP
+        RAISE NOTICE '%', v_line;
+    END LOOP;
 END;
 $$;
 

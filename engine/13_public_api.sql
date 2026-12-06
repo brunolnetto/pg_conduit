@@ -613,6 +613,37 @@ LANGUAGE sql STABLE AS $$
     ORDER BY v.version_id;
 $$;
 
+-- Desempenho por task e versão, com os chunks de uma task somados na task lógica (#55):
+--   avg_wall_ms = do primeiro início ao último fim dos chunks (o que a run espera);
+--   avg_work_ms = soma das durações (o trabalho que o chunking reparte).
+-- Médias só das execuções em que todos os pedaços terminaram em SUCCESS.
+CREATE OR REPLACE FUNCTION conduit.task_performance(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, task_name TEXT, version TEXT, chunks INT, runs BIGINT,
+               avg_wall_ms NUMERIC, median_wall_ms NUMERIC, avg_work_ms NUMERIC)
+LANGUAGE sql STABLE AS $$
+    WITH per_run AS (
+        SELECT r.dag_name, r.version_id,
+               COALESCE(ti.parent_task, ti.task_name)::TEXT                    AS logical_task,
+               count(*)::INT                                                  AS pieces,
+               bool_and(ti.status = 'SUCCESS')                                AS ok,
+               extract(epoch FROM (max(ti.end_ts) - min(ti.start_ts))) * 1000 AS wall_ms,
+               sum(ti.duration_ms)                                            AS work_ms
+        FROM dag_engine.fn_dag_family(task_performance.dag_name) f
+        JOIN dag_engine.dag_runs r        ON r.dag_name = f.dag_name AND f.depth = 0
+        JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
+        GROUP BY r.run_id, r.dag_name, r.version_id, COALESCE(ti.parent_task, ti.task_name)
+    )
+    SELECT p.dag_name::TEXT, p.logical_task, v.version_tag::TEXT, max(p.pieces),
+           count(*) FILTER (WHERE p.ok),
+           round((avg(p.wall_ms) FILTER (WHERE p.ok))::NUMERIC, 1),
+           round((percentile_cont(0.5) WITHIN GROUP (ORDER BY p.wall_ms) FILTER (WHERE p.ok))::NUMERIC, 1),
+           round((avg(p.work_ms) FILTER (WHERE p.ok))::NUMERIC, 1)
+    FROM per_run p
+    JOIN dag_engine.dag_versions v ON v.version_id = p.version_id
+    GROUP BY p.dag_name, p.logical_task, v.version_id, v.version_tag
+    ORDER BY p.logical_task, v.version_id;
+$$;
+
 -- Diff entre as duas últimas versões do DAG (vazio se só há uma)
 CREATE OR REPLACE FUNCTION conduit.diff_versions(dag_name TEXT)
 RETURNS TABLE (change_type TEXT, task_name TEXT, detail TEXT)
@@ -650,7 +681,7 @@ ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN
 COMMENT ON SCHEMA conduit IS
     'API pública do pg_conduit (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
     'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check(). '
-    'Diagnóstico por DAG: health(), run_profile(), version_performance(), diff_versions(dag), report(). '
+    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(). '
     'Data contracts: contracts, contract_results, check_contract().';
 COMMENT ON SCHEMA dag_engine IS
     'Interno do pg_conduit: metadados, execução e versionamento. Use o schema conduit; '
@@ -725,6 +756,8 @@ COMMENT ON FUNCTION conduit.run_profile(TEXT, DATE) IS
     'ao começo da run, espera na fila, duração, volume, status, SLA e anomalia.';
 COMMENT ON FUNCTION conduit.version_performance(TEXT) IS
     'Por versão do DAG: runs, taxa de sucesso e wall time médio e mediano.';
+COMMENT ON FUNCTION conduit.task_performance(TEXT) IS
+    'Por task e versão, chunks somados na task lógica: wall (primeiro início → último fim) e trabalho (soma das durações).';
 COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
     'Diferenças entre as duas últimas versões do DAG (vazio se há só uma).';
 COMMENT ON FUNCTION conduit.report(TEXT) IS

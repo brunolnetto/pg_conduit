@@ -117,7 +117,8 @@ Nos `dags/` deste diretório os manifests são escritos com as funções SQL
 - **Execução:** 2024-05-29, mudança no OLTP (SCD), 2024-05-30 e backfill até 2024-06-04 — uma semana,
   virando o mês (o array mensal recomeça em junho).
 - `tour/` mostra recursos do motor sobre esses DAGs pela API pública: diagnóstico,
-  redeploy com versionamento, alertas, chunking e camada semântica.
+  redeploy com versionamento, alertas, chunking (o mesmo dia medido antes e depois: wall
+  e trabalho total) e camada semântica.
 
 ### `saude` — alocação de uma fato multi-valorada
 
