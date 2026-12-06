@@ -40,6 +40,59 @@ jobs:
           grep -B1 -A8 "❌" validation_log.txt | head -n 200
           tail -n 60 validation_log.txt
 
+  # Extensão (#50): make install, a suíte inteira contra CREATE EXTENSION (com DROP
+  # EXTENSION no fim), upgrade de versão anterior + pg_dump/restore, e o pacote do PGXN
+  # (pgxn-bundle) instalado com o cliente pgxn num banco limpo.
+  extension:
+    runs-on: ubuntu-latest
+    container: pgxn/pgxn-tools
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "16"]
+    env:
+      PGUSER: postgres
+      PSQL: psql -U postgres -d postgres
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # o teste de upgrade gera a versão anterior de um commit antigo
+      - name: Start PostgreSQL ${{ matrix.postgres }}
+        run: pg-start ${{ matrix.postgres }}
+      - name: Git safe.directory (checkout owned by another user in the container)
+        run: git config --global --add safe.directory "$PWD"
+      - name: Versions agree (control, META.json)
+        run: |
+          control=$(sed -n "s/^default_version = '\(.*\)'/\1/p" pg_conduit.control)
+          meta=$(sed -n -E 's/^   "version": "(.*)",?$/\1/p' META.json)
+          provides=$(sed -n -E 's/^         "version": "(.*)",?$/\1/p' META.json)
+          echo "control=$control META.json=$meta provides=$provides"
+          test -n "$control" && test "$meta" = "$control" && test "$provides" = "$control"
+      - name: dblink available
+        run: psql -Atc "SELECT name FROM pg_available_extensions WHERE name = 'dblink'" | grep -qx dblink
+      - name: make install
+        run: make && make install
+      - name: Engine tests against the extension
+        run: INSTALL=extension tests/run.sh
+      - name: Upgrade and pg_dump/restore
+        # versão anterior simulada a partir do último commit sem a extensão (907e500);
+        # depois da 1ª release, use a tag dela com SIMULATE_OLDER=0
+        run: scripts/test_extension.sh 907e500 0.9.0
+      - name: PGXN bundle installs with the pgxn client
+        run: |
+          make uninstall && make clean
+          pgxn-bundle
+          pgxn install --nosudo "./$(ls pg_conduit-*.zip)"
+          psql -c "DROP DATABASE IF EXISTS bundle_check" -c "CREATE DATABASE bundle_check"
+          psql -d bundle_check -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pg_conduit CASCADE" \
+               -c "SELECT extversion FROM pg_extension WHERE extname = 'pg_conduit'"
+      - name: Upload the PGXN bundle
+        if: matrix.postgres == '16'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgxn-bundle
+          path: pg_conduit-*.zip
+
   # Agendamento com pg_cron: a imagem oficial do job "validate" não traz a extensão.
   # Usa a imagem do Dockerfile, com o pg_cron apontado para o banco de teste
   # (cron.database_name), e roda só tests/test_cron.sh: na suíte completa o job

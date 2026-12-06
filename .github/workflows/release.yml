@@ -1,0 +1,38 @@
+name: release
+
+# Publica no PGXN a cada tag de versão (vX.Y.Z). Requer os secrets PGXN_USERNAME e
+# PGXN_PASSWORD (conta em manager.pgxn.org). A versão vem do META.json: a tag tem de bater.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    container: pgxn/pgxn-tools
+    permissions:
+      contents: write
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches the version
+        run: |
+          meta=$(sed -n -E 's/^   "version": "(.*)",?$/\1/p' META.json)
+          control=$(sed -n "s/^default_version = '\(.*\)'/\1/p" pg_conduit.control)
+          echo "tag=${GITHUB_REF_NAME} META.json=$meta control=$control"
+          test "v$meta" = "$GITHUB_REF_NAME" && test "$meta" = "$control"
+      - name: Bundle
+        id: bundle
+        run: |
+          git config --global --add safe.directory "$PWD"
+          pgxn-bundle
+      - name: Release on PGXN
+        env:
+          PGXN_USERNAME: ${{ secrets.PGXN_USERNAME }}
+          PGXN_PASSWORD: ${{ secrets.PGXN_PASSWORD }}
+        run: pgxn-release
+      - name: GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.bundle.outputs.bundle }}
