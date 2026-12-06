@@ -125,9 +125,16 @@ expect_value "schedule removido → MINOR" "MINOR|v1.1.0|  [MINOR] schedule: \"@
 expect_value "task removida → MAJOR" "MAJOR|v2.0.0|  [MAJOR] [REMOVED] vl_sv_b: task removida" \
     "SELECT recommended_bump, suggested_tag, diff_summary FROM dag_engine.fn_suggest_semver_bump('vl_sv',
        '$(spec vl_sv "[$SV_A]" "$SV_KEYS")')"
-expect_value "task adicionada → MAJOR" "MAJOR|v2.0.0|  [MAJOR] [ADDED] vl_sv_c: task adicionada" \
+expect_value "task adicionada sem dependentes → MINOR" "MINOR|v1.1.0|  [MINOR] [ADDED] vl_sv_c: task adicionada" \
     "SELECT recommended_bump, suggested_tag, diff_summary FROM dag_engine.fn_suggest_semver_bump('vl_sv',
        '$(spec vl_sv "[$SV_A,$SV_B,{\"task_name\":\"vl_sv_c\",\"call_fn\":\"t.ok\",\"dependencies\":[\"vl_sv_a\"]}]" "$SV_KEYS")')"
+expect_value "task inserida no meio do grafo → MAJOR (a seguinte muda de dependências)" \
+    'MAJOR|v2.0.0|[MAJOR] [DEPS_CHANGED] vl_sv_b: deps: ["vl_sv_a"] → ["vl_sv_c"];[MINOR] [ADDED] vl_sv_c: task adicionada' \
+    "SELECT recommended_bump, suggested_tag, string_agg(btrim(l), ';' ORDER BY l)
+     FROM dag_engine.fn_suggest_semver_bump('vl_sv',
+       '$(spec vl_sv "[$SV_A,{\"task_name\":\"vl_sv_c\",\"call_fn\":\"t.ok\",\"dependencies\":[\"vl_sv_a\"]},{\"task_name\":\"vl_sv_b\",\"call_fn\":\"t.ok\",\"dependencies\":[\"vl_sv_c\"],\"max_retries\":1}]" "$SV_KEYS")') s,
+          unnest(string_to_array(s.diff_summary, E'\\n')) l
+     GROUP BY 1, 2"
 expect_value "dependências alteradas → MAJOR" 'MAJOR|  [MAJOR] [DEPS_CHANGED] vl_sv_b: deps: ["vl_sv_a"] → []' \
     "SELECT recommended_bump, diff_summary FROM dag_engine.fn_suggest_semver_bump('vl_sv',
        '$(spec vl_sv "[$SV_A,{\"task_name\":\"vl_sv_b\",\"call_fn\":\"t.ok\",\"dependencies\":[],\"max_retries\":1}]" "$SV_KEYS")')"
@@ -173,16 +180,16 @@ expect_ok "schedule adicionado" "$(deploy_sql "$(spec vl_ver "[$VER_T1]" '"descr
 expect_ok "task adicionada" "$(deploy_sql "$(spec vl_ver "[$VER_T1,$VER_T2]" '"description": "d2", "schedule": "@daily"')")"
 expect_ok "call_fn alterado (com change_summary manual)" \
     "CALL conduit.deploy('$(spec vl_ver "[$VER_T1,$VER_T2B]" '"description": "d2", "schedule": "@daily"')', 'troca de rotina')"
-expect_value "tags seguem INITIAL → PATCH → MINOR → MAJOR → MAJOR" "v1.0.0,v1.0.1,v1.1.0,v2.0.0,v3.0.0" \
+expect_value "tags seguem INITIAL → PATCH → MINOR → MINOR (task nova) → MAJOR" "v1.0.0,v1.0.1,v1.1.0,v1.2.0,v2.0.0" \
     "SELECT string_agg(version, ',' ORDER BY version_id) FROM conduit.versions WHERE dag_name = 'vl_ver'"
-expect_value "só a última versão está ativa" "v3.0.0" \
+expect_value "só a última versão está ativa" "v2.0.0" \
     "SELECT string_agg(version, ',') FROM conduit.versions WHERE dag_name = 'vl_ver' AND is_active"
 expect_true "cada versão aponta para a anterior como pai (a 1ª não tem pai)" \
     "SELECT bool_and(parent_version_id IS NOT DISTINCT FROM prev) AND COUNT(*) = 5
      FROM (SELECT parent_version_id, LAG(version_id) OVER (ORDER BY version_id) prev
            FROM conduit.versions WHERE dag_name = 'vl_ver') s"
 expect_value "change_summary vem do diff (ou do parâmetro summary)" \
-    'Primeiro deploy.|  [PATCH] description: "d1" → "d2"|  [MINOR] schedule: "null" → "@daily"|  [MAJOR] [ADDED] vl_ver_b: task adicionada|troca de rotina' \
+    'Primeiro deploy.|  [PATCH] description: "d1" → "d2"|  [MINOR] schedule: "null" → "@daily"|  [MINOR] [ADDED] vl_ver_b: task adicionada|troca de rotina' \
     "SELECT string_agg(change_summary, '|' ORDER BY version_id) FROM conduit.versions WHERE dag_name = 'vl_ver'"
 expect_value "conduit.versions expõe schedule, deployed_by e o spec publicado" "@daily|t|t.ok" \
     "SELECT schedule, deployed_by = current_user, spec->'tasks'->1->>'call_fn' FROM conduit.versions
@@ -202,7 +209,7 @@ expect_ok "ordem de chaves diferente é o mesmo spec (jsonb)" \
 OUT=$(sql "$(deploy_sql "$(spec vl_ver "[$VER_T2B,{\"task_name\":\"vl_ver_a\",\"call_fn\":\"t.ok\",\"dependencies\":[],\"max_retries\":0,\"call_args\":[\"\$1\"]}]" '"description": "d2", "schedule": "@daily"')")")
 if grep -q 'Spec equivalente ao ativo para "vl_ver"' <<<"$OUT"; then pass "tasks reordenadas + defaults explícitos: WARNING de spec equivalente"
 else fail "tasks reordenadas + defaults explícitos: WARNING de spec equivalente" "$OUT"; fi
-expect_value "nenhuma versão nova e a ativa continua v3.0.0" "5|v3.0.0" \
+expect_value "nenhuma versão nova e a ativa continua v2.0.0" "5|v2.0.0" \
     "SELECT COUNT(*), MAX(version) FILTER (WHERE is_active) FROM conduit.versions WHERE dag_name = 'vl_ver'"
 
 section "proc_deploy_dag: erros"
@@ -210,7 +217,7 @@ expect_error "manifest sem name é recusado (proc_deploy_dag)" 'campo "name" é 
     "CALL dag_engine.proc_deploy_dag('{\"tasks\": [{\"task_name\": \"vl_x\", \"call_fn\": \"t.ok\"}]}')"
 expect_error "spec inválido não cria versão" 'depende de "vl_ver_zz"' \
     "$(deploy_sql "$(spec vl_ver "[$VER_T1,{\"task_name\":\"vl_ver_b\",\"call_fn\":\"t.ok\",\"dependencies\":[\"vl_ver_zz\"]}]")")"
-expect_value "versão ativa intacta após deploy recusado" "5|v3.0.0" \
+expect_value "versão ativa intacta após deploy recusado" "5|v2.0.0" \
     "SELECT COUNT(*), MAX(version) FILTER (WHERE is_active) FROM conduit.versions WHERE dag_name = 'vl_ver'"
 expect_ok "proc_deploy_dag (compatibilidade) também versiona" \
     "CALL dag_engine.proc_deploy_dag('$(spec vl_other '[{"task_name":"vl_other_a","call_fn":"t.ok"}]')')"
@@ -236,7 +243,7 @@ expect_value "change_summary descreve cada mudança" \
 
 # ------------------------------------------------------------------------------
 section "fn_diff_versions / conduit.diff_versions"
-V1=$(vid vl_ver v1.0.0); V3=$(vid vl_ver v1.1.0); V4=$(vid vl_ver v2.0.0); V5=$(vid vl_ver v3.0.0)
+V1=$(vid vl_ver v1.0.0); V3=$(vid vl_ver v1.1.0); V4=$(vid vl_ver v1.2.0); V5=$(vid vl_ver v2.0.0)
 expect_value "task adicionada entre versões (detail = chamada)" "ADDED|vl_ver_b|t.echo(\$1)" \
     "SELECT change_type, task_name, detail FROM conduit.diff_versions($V3, $V4)"
 expect_value "diff inverso reporta remoção" "REMOVED|vl_ver_b|t.echo(\$1)" \
@@ -246,7 +253,7 @@ expect_value "versões com a mesma topologia não têm diferenças" "0" \
 expect_value "mesma versão dos dois lados: vazio" "0" \
     "SELECT COUNT(*) FROM dag_engine.fn_diff_versions($V5, $V5)"
 sql "$(deploy_sql "$(spec vl_ver "[$VER_T1,{\"task_name\":\"vl_ver_c\",\"call_fn\":\"t.ok\",\"dependencies\":[\"vl_ver_a\"]},{\"task_name\":\"vl_ver_b\",\"call_fn\":\"t.ok\",\"dependencies\":[\"vl_ver_a\",\"vl_ver_c\"]}]" '"description": "d2", "schedule": "@daily"')")" >/dev/null
-V6=$(vid vl_ver v4.0.0)
+V6=$(vid vl_ver v3.0.0)
 expect_value "deps alteradas e task adicionada (v3 → v4)" \
     'ADDED|vl_ver_c;DEPS_CHANGED|vl_ver_b|era: ["vl_ver_a"] → agora: ["vl_ver_a", "vl_ver_c"]' \
     "SELECT string_agg(concat_ws('|', change_type, task_name, CASE WHEN change_type = 'DEPS_CHANGED' THEN detail END), ';' ORDER BY change_type, task_name)
@@ -264,16 +271,16 @@ expect_value "outras chaves da task geram CONFIG_CHANGED" \
 # ------------------------------------------------------------------------------
 section "vw_version_lineage"
 expect_value "árvore de vl_ver: gerações 0..5 com indentação" \
-    "0:└─ v1.0.0,1:  └─ v1.0.1,2:    └─ v1.1.0,3:      └─ v2.0.0,4:        └─ v3.0.0,5:          └─ v4.0.0" \
+    "0:└─ v1.0.0,1:  └─ v1.0.1,2:    └─ v1.1.0,3:      └─ v1.2.0,4:        └─ v2.0.0,5:          └─ v3.0.0" \
     "SELECT string_agg(generation || ':' || version_tree, ',' ORDER BY generation) FROM dag_engine.vw_version_lineage WHERE dag_name = 'vl_ver'"
 expect_value "linhagem traz version_id e change_summary da versão" "Primeiro deploy." \
     "SELECT change_summary FROM dag_engine.vw_version_lineage WHERE version_id = $V1"
 expect_ok "run na versão ativa" "CALL conduit.run('vl_ver', '2024-02-01')"
 expect_ok "segunda run na versão ativa" "CALL conduit.run('vl_ver', '2024-02-02')"
-expect_value "total_runs conta runs por versão" "v1.0.0:0,v4.0.0:2" \
+expect_value "total_runs conta runs por versão" "v1.0.0:0,v3.0.0:2" \
     "SELECT string_agg(btrim(replace(version_tree, '└─', '')) || ':' || total_runs, ',' ORDER BY generation)
      FROM dag_engine.vw_version_lineage WHERE dag_name = 'vl_ver' AND generation IN (0, 5)"
-expect_value "runs são carimbadas com a versão ativa" "v4.0.0,v4.0.0" \
+expect_value "runs são carimbadas com a versão ativa" "v3.0.0,v3.0.0" \
     "SELECT string_agg(version, ',') FROM conduit.runs WHERE dag_name = 'vl_ver'"
 expect_value "DAG com uma versão é raiz de geração 0" "0|└─ v1.0.0|0" \
     "SELECT generation, version_tree, total_runs FROM dag_engine.vw_version_lineage WHERE dag_name = 'vl_other'"

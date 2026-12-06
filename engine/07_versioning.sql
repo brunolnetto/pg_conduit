@@ -243,7 +243,9 @@ BEGIN
                v1.task_name, 'task removida'::TEXT AS detail
         FROM v1 WHERE NOT EXISTS (SELECT 1 FROM v2 WHERE v2.task_name = v1.task_name)
         UNION ALL
-        SELECT 'MAJOR', 'ADDED', v2.task_name, 'task adicionada'
+        -- Task nova é MINOR: as existentes seguem iguais. Se uma task existente passa a
+        -- depender dela (inserção no meio do grafo), essa task gera DEPS_CHANGED (MAJOR).
+        SELECT 'MINOR', 'ADDED', v2.task_name, 'task adicionada'
         FROM v2 WHERE NOT EXISTS (SELECT 1 FROM v1 WHERE v1.task_name = v2.task_name)
         UNION ALL
         SELECT 'MAJOR', 'DEPS_CHANGED', v1.task_name,
