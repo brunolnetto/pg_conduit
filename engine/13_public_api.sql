@@ -613,6 +613,37 @@ LANGUAGE sql STABLE AS $$
     ORDER BY v.version_id;
 $$;
 
+-- Desempenho por task e versão, com os chunks de uma task somados na task lógica (#55):
+--   avg_wall_ms = do primeiro início ao último fim dos chunks (o que a run espera);
+--   avg_work_ms = soma das durações (o trabalho que o chunking reparte).
+-- Médias só das execuções em que todos os pedaços terminaram em SUCCESS.
+CREATE OR REPLACE FUNCTION conduit.task_performance(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, task_name TEXT, version TEXT, chunks INT, runs BIGINT,
+               avg_wall_ms NUMERIC, median_wall_ms NUMERIC, avg_work_ms NUMERIC)
+LANGUAGE sql STABLE AS $$
+    WITH per_run AS (
+        SELECT r.dag_name, r.version_id,
+               COALESCE(ti.parent_task, ti.task_name)::TEXT                    AS logical_task,
+               count(*)::INT                                                  AS pieces,
+               bool_and(ti.status = 'SUCCESS')                                AS ok,
+               extract(epoch FROM (max(ti.end_ts) - min(ti.start_ts))) * 1000 AS wall_ms,
+               sum(ti.duration_ms)                                            AS work_ms
+        FROM dag_engine.fn_dag_family(task_performance.dag_name) f
+        JOIN dag_engine.dag_runs r        ON r.dag_name = f.dag_name AND f.depth = 0
+        JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
+        GROUP BY r.run_id, r.dag_name, r.version_id, COALESCE(ti.parent_task, ti.task_name)
+    )
+    SELECT p.dag_name::TEXT, p.logical_task, v.version_tag::TEXT, max(p.pieces),
+           count(*) FILTER (WHERE p.ok),
+           round((avg(p.wall_ms) FILTER (WHERE p.ok))::NUMERIC, 1),
+           round((percentile_cont(0.5) WITHIN GROUP (ORDER BY p.wall_ms) FILTER (WHERE p.ok))::NUMERIC, 1),
+           round((avg(p.work_ms) FILTER (WHERE p.ok))::NUMERIC, 1)
+    FROM per_run p
+    JOIN dag_engine.dag_versions v ON v.version_id = p.version_id
+    GROUP BY p.dag_name, p.logical_task, v.version_id, v.version_tag
+    ORDER BY p.logical_task, v.version_id;
+$$;
+
 -- Diff entre as duas últimas versões do DAG (vazio se só há uma)
 CREATE OR REPLACE FUNCTION conduit.diff_versions(dag_name TEXT)
 RETURNS TABLE (change_type TEXT, task_name TEXT, detail TEXT)
@@ -642,6 +673,129 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- ------------------------------------------------------------------------------
+-- conduit.diagnose (#56): o diagnóstico de um DAG num documento só.
+--   diagnose(dag)            → JSONB, uma chave por seção (contrato para ferramentas)
+--   diagnose(dag, format)    → TEXT: 'json' (indentado) ou 'markdown' (renderização do JSON)
+-- Cada seção traz as linhas da função pública de mesmo nome; num orquestrador, inclui os
+-- DAGs que ele dispara. contracts: os checks da última run de cada DAG da família, falhas
+-- primeiro.
+-- ------------------------------------------------------------------------------
+
+-- Seções do diagnóstico, na ordem do documento, e a rotina/visão de onde vêm as colunas
+CREATE OR REPLACE FUNCTION dag_engine.fn_diagnose_sections()
+RETURNS TABLE (ord INT, section TEXT, title TEXT, columns TEXT[])
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN QUERY
+    SELECT s.ord, s.section, s.title,
+           CASE WHEN s.src IS NULL THEN s.cols
+                ELSE (SELECT array_agg(a.n ORDER BY a.i)
+                      FROM pg_proc p,
+                           unnest(p.proargnames, p.proargmodes::TEXT[]) WITH ORDINALITY a(n, m, i)
+                      WHERE p.oid = s.src::regprocedure AND a.m = 't') END
+    FROM (VALUES
+        (1,  'dag',                 'DAG',                                      NULL,
+             ARRAY['dag_name','version','version_id','schedule','description','deployed_at','task_count','last_run_date','last_run_status']),
+        (2,  'report',              'Resumo de plantão da última run',          'conduit.report(text)', NULL),
+        (3,  'run_profile',         'Perfil da última run',                     'conduit.run_profile(text,date)', NULL),
+        (4,  'health',              'Saúde por task',                           'conduit.health(text)', NULL),
+        (5,  'version_performance', 'Desempenho por versão',                    'conduit.version_performance(text)', NULL),
+        (6,  'task_performance',    'Desempenho por task e versão (chunks somados)', 'conduit.task_performance(text)', NULL),
+        (7,  'diff',                'O que mudou na última versão',             'conduit.diff_versions(text)', NULL),
+        (8,  'contracts',           'Data contracts da última run',             NULL,
+             ARRAY['dag_name','table_name','check_name','column_name','severity','status','failing_rows','detail']),
+        (9,  'lineage',             'dependencies × linhagem de tabelas',       'conduit.lineage_check(text)', NULL),
+        (10, 'mermaid',             'Topologia',                                NULL, NULL)
+    ) s(ord, section, title, src, cols);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION conduit.diagnose(dag_name TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_dag TEXT := diagnose.dag_name;
+    v_doc JSONB;
+BEGIN
+    PERFORM 1 FROM dag_engine.fn_dag_family(v_dag);   -- DAG inexistente: mesmo erro das demais
+    SELECT jsonb_build_object(
+        'dag_name',            v_dag,
+        'generated_at',        now(),
+        'dag',                 (SELECT to_jsonb(d) FROM conduit.dags d WHERE d.dag_name = v_dag),
+        'report',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.report(v_dag) x),
+        'run_profile',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.run_profile(v_dag) x),
+        'health',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.health(v_dag) x),
+        'version_performance', (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.version_performance(v_dag) x),
+        'task_performance',    (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.task_performance(v_dag) x),
+        'diff',                (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.diff_versions(v_dag) x),
+        'contracts',           (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.status = 'PASS', x.dag_name, x.table_name, x.check_name), '[]')
+                                FROM (SELECT c.dag_name, c.table_name, c.check_name, c.column_name, c.severity,
+                                             c.status, c.failing_rows, c.detail
+                                      FROM dag_engine.fn_dag_family(v_dag) f
+                                      JOIN conduit.contract_results c ON c.dag_name = f.dag_name
+                                      WHERE c.run_id = (SELECT max(r.run_id) FROM dag_engine.dag_runs r
+                                                        WHERE r.dag_name = f.dag_name)) x),
+        'lineage',             (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.lineage_check(v_dag) x),
+        'mermaid',             conduit.mermaid(v_dag))
+    INTO v_doc;
+    RETURN v_doc;
+END;
+$$;
+
+-- Célula de tabela Markdown: NULL vazio, | escapado, quebras de linha como <br>
+CREATE OR REPLACE FUNCTION dag_engine.fn_md_cell(v JSONB)
+RETURNS TEXT
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN v IS NULL OR v = 'null'::JSONB THEN ''
+                ELSE replace(replace(CASE jsonb_typeof(v) WHEN 'string' THEN v #>> '{}' ELSE v::TEXT END,
+                                     '|', '\|'), E'\n', '<br>') END;
+$$;
+
+CREATE OR REPLACE FUNCTION conduit.diagnose(dag_name TEXT, format TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_doc  JSONB;
+    v_out  TEXT;
+    v_rows JSONB;
+    s      RECORD;
+BEGIN
+    IF format IS NULL OR format NOT IN ('json', 'markdown') THEN
+        RAISE EXCEPTION 'format "%" inválido', format USING HINT = 'Use ''json'' ou ''markdown''.';
+    END IF;
+    v_doc := conduit.diagnose(diagnose.dag_name);
+    IF format = 'json' THEN
+        RETURN jsonb_pretty(v_doc);
+    END IF;
+
+    v_out := format(E'# Diagnóstico de `%s`\n\nGerado em %s.\n',
+                    diagnose.dag_name, to_char((v_doc->>'generated_at')::TIMESTAMPTZ, 'YYYY-MM-DD HH24:MI:SS TZ'));
+    FOR s IN SELECT * FROM dag_engine.fn_diagnose_sections() ORDER BY ord LOOP
+        v_out := v_out || format(E'\n## %s\n\n', s.title);
+        IF s.section = 'mermaid' THEN
+            v_out := v_out || E'```mermaid\n' || COALESCE(v_doc->>'mermaid', '') || E'\n```\n';
+            CONTINUE;
+        END IF;
+        v_rows := v_doc->s.section;
+        IF jsonb_typeof(v_rows) = 'object' THEN v_rows := jsonb_build_array(v_rows); END IF;
+        IF v_rows IS NULL OR jsonb_typeof(v_rows) <> 'array' OR jsonb_array_length(v_rows) = 0 THEN
+            v_out := v_out || E'_sem linhas_\n';
+            CONTINUE;
+        END IF;
+        v_out := v_out
+            || '| ' || array_to_string(s.columns, ' | ') || E' |\n'
+            || '|' || repeat('---|', cardinality(s.columns)) || E'\n'
+            || (SELECT string_agg('| ' || (SELECT string_agg(dag_engine.fn_md_cell(r.row -> c.col), ' | ' ORDER BY c.i)
+                                           FROM unnest(s.columns) WITH ORDINALITY c(col, i)) || ' |',
+                                  E'\n' ORDER BY r.i)
+                FROM jsonb_array_elements(v_rows) WITH ORDINALITY r(row, i))
+            || E'\n';
+    END LOOP;
+    RETURN v_out;
+END;
+$$;
+
+-- ------------------------------------------------------------------------------
 -- Documentação (\dn+, \df+, \dv+ e ferramentas de catálogo leem estes comentários)
 -- ------------------------------------------------------------------------------
 -- Tabelas temporárias de trabalho (DROP TABLE IF EXISTS) não devem gerar NOTICE para o usuário
@@ -650,7 +804,7 @@ ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN
 COMMENT ON SCHEMA conduit IS
     'API pública do pg_conduit (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
     'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check(). '
-    'Diagnóstico por DAG: health(), run_profile(), version_performance(), diff_versions(dag), report(). '
+    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), diagnose(). '
     'Data contracts: contracts, contract_results, check_contract().';
 COMMENT ON SCHEMA dag_engine IS
     'Interno do pg_conduit: metadados, execução e versionamento. Use o schema conduit; '
@@ -725,6 +879,12 @@ COMMENT ON FUNCTION conduit.run_profile(TEXT, DATE) IS
     'ao começo da run, espera na fila, duração, volume, status, SLA e anomalia.';
 COMMENT ON FUNCTION conduit.version_performance(TEXT) IS
     'Por versão do DAG: runs, taxa de sucesso e wall time médio e mediano.';
+COMMENT ON FUNCTION conduit.task_performance(TEXT) IS
+    'Por task e versão, chunks somados na task lógica: wall (primeiro início → último fim) e trabalho (soma das durações).';
+COMMENT ON FUNCTION conduit.diagnose(TEXT) IS
+    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, mermaid.';
+COMMENT ON FUNCTION conduit.diagnose(TEXT, TEXT) IS
+    'O diagnóstico como texto: format ''json'' (indentado) ou ''markdown'' (uma tabela por seção e o Mermaid num bloco).';
 COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
     'Diferenças entre as duas últimas versões do DAG (vazio se há só uma).';
 COMMENT ON FUNCTION conduit.report(TEXT) IS

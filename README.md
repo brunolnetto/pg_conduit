@@ -81,7 +81,6 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── varejo/                 # Retail DW (+ tour/ of engine features)
 │   ├── saude/                  # Multi-valued fact allocation (bridge vs arrays)
 │   ├── social/                 # Social network as a graph + recommendations
-│   ├── diagnostico.sql         # Diagnosis of any DAG: psql -v dag=<name> -f examples/diagnostico.sql
 │   └── run_all.sql             # All three domains
 ├── scripts/
 │   ├── setup_database.sql      # Resets the public schema; loads every domain's raw + procedures
@@ -153,10 +152,10 @@ docker exec -i conduit_postgres \
 one. Each `dags/_all.sql` starts with `conduit.reset_dag` for its own DAGs, so domains can be
 re-run independently without touching other DAGs. Details: [`examples/README.md`](examples/README.md).
 
-To diagnose any DAG (an example or your own) through the public API:
+To diagnose any DAG (an example or your own), in Markdown:
 
 ```bash
-psql -v dag=varejo_diario -f examples/diagnostico.sql
+psql -At -c "SELECT conduit.diagnose('varejo_diario', 'markdown')"
 ```
 
 ### 3) Validate
@@ -226,14 +225,16 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly |
 | `conduit.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score and label |
 | `conduit.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
+| `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations) |
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
+| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `diff`, `contracts`, `lineage`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
 | `conduit.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
 | `conduit.contract_results` | every contract check of every run: status, failing rows, detail |
 | `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
-`diff_versions(dag_name)`) filter by DAG; for an orchestrator they include the DAGs it
+`task_performance`, `diff_versions(dag_name)`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
 triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
 ### Manifest
@@ -573,6 +574,20 @@ for the run date).
 
 ### Versions and runs
 
+Every deploy that changes the manifest publishes a new version, tagged by the engine from
+the changes; the largest bump wins:
+
+| Change | Bump |
+|---|---|
+| task removed; `call_fn` changed; a task's `dependencies` changed | MAJOR |
+| task added; `call_args`, `chunk_config` or `schedule` changed | MINOR |
+| `description`, `allow_disconnected`, `max_retries`, `retry_delay_seconds`, `sla_ms_override`, `layer` | PATCH |
+| data contracts | see [Data contracts](#data-contracts) |
+
+A task added at the end of the graph, or in a parallel branch, is MINOR. Inserting one in
+the middle is MAJOR, because the existing task that now depends on it changes its
+`dependencies`.
+
 Each run executes the spec of one version (`dag_runs.version_id`): at start, the run copies
 that version's topology (functions, arguments, dependencies, chunks, retries) into its own
 `task_instances`, and dispatch, retries and the dependency cascade read only that copy.
@@ -639,6 +654,20 @@ $$;
   accepting it unfiltered would make every chunk process everything.
 - `in_chunk` is inlined by the planner; it costs about 0.2 µs per row more than the literal
   predicate (it reads the chunk from the session on each row).
+
+**When chunking pays off.** Each chunk is a task of its own: it opens a worker connection
+and goes through dispatch (tens of ms each). It shortens the run only when:
+
+- the task is heavy: a task of ~100 ms gets slower with chunks, not faster;
+- each chunk really does ~1/N of the work: the chunk filter should restrict what the task
+  reads, not discard rows after reading the whole day;
+- the chunks write disjoint rows, so they do not wait on each other's locks.
+
+Deploying `chunk_config` on a task whose median duration (last 30 successful executions,
+at least 3) is below `dag_engine.chunk_min_task_ms` (default `1000`) raises a notice.
+Afterwards, `conduit.task_performance(dag_name)` shows both sides per version: **wall**
+(what the run waits for) should go down, while **work** (the sum of the chunks) should stay
+close to the unchunked duration.
 
 ### Volume telemetry
 

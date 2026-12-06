@@ -1,18 +1,39 @@
 -- ==============================================================================
 -- Domínio varejo — tour/05_chunking
 -- ==============================================================================
--- Redeploy com chunking hash 4x no critical path, nova run e comparação
--- entre versões, pela API pública.
+-- Chunking do caminho crítico, medido com justiça: o mesmo dia reprocessado antes e
+-- depois, nas mesmas condições, pela API pública.
+--
+-- Leia wall e trabalho separados:
+--   wall     = do primeiro início ao último fim dos chunks (o que a run espera);
+--   trabalho = soma das durações dos chunks.
+-- O chunking compensa quando cada chunk faz ~1/N do trabalho e a task é pesada o bastante
+-- para pagar a conexão de cada chunk. As tasks deste exemplo levam ~100 ms: o wall muda
+-- pouco (para mais ou para menos) e o trabalho total dobra ou triplica, e o deploy avisa.
 --
 -- Pré-requisito: tour/04_proactive_alerts.sql (os passos são cumulativos)
 -- ==============================================================================
 
+-- Linha de base: reprocessa o último dia sem chunking. Limpar a run do orquestrador
+-- limpa também as runs filhas que ele disparou, e a nova run dispara todas de novo.
+CALL conduit.clear_run('varejo_diario', '2024-06-04');
+CALL conduit.run('varejo_diario', '2024-06-04');
+
+DROP TABLE IF EXISTS pg_temp.chunking_medida;
+CREATE TEMP TABLE chunking_medida AS
+SELECT 'antes'::TEXT AS cenario,
+       regexp_replace(task_name, '_chunk_[0-9]+$', '') AS task,
+       count(*) AS pedacos,
+       max(start_offset_ms + duration_ms) - min(start_offset_ms) AS wall_ms,
+       sum(duration_ms) AS trabalho_ms
+FROM conduit.run_profile('varejo_diario', '2024-06-04')
+WHERE task_name ~ '^(snapshot_clientes|acumular_atividade)(_chunk_[0-9]+)?$'
+GROUP BY 1, 2;
+
 -- ==============================================================================
--- Redeploy com chunking do critical path
--- snapshot_clientes (varejo_dimensoes) e acumular_atividade (varejo_vendas) são
--- particionadas em 4 chunks paralelos por hash de cliente_id. A task original é
--- substituída pelos chunks: bump MAJOR calculado pelo motor. As procedures não mudam:
--- já filtram com conduit.in_chunk(cliente_id), então o manifest só declara chunk_config.
+-- Redeploy com chunking: snapshot_clientes (varejo_dimensoes) e acumular_atividade
+-- (varejo_vendas) em 4 chunks paralelos por hash de cliente_id. Mudar chunk_config é
+-- bump MINOR. As procedures não mudam: já filtram com conduit.in_chunk(cliente_id).
 -- ==============================================================================
 CALL conduit.deploy(conduit.dag('varejo_dimensoes',
     description => 'Dimensões de clientes (SCD1/SCD2) e produtos (SCD3) do varejo',
@@ -62,19 +83,30 @@ CALL conduit.deploy(conduit.dag('varejo_vendas',
             expressions => '[{"name": "vigencia_ordenada", "sql": "data_fim IS NULL OR data_fim >= data_inicio"}]')]),
     'Chunking hash 4x em acumular_atividade por cliente_id');
 
--- O diff da nova versão: a task deu lugar aos chunks
+-- O diff da nova versão
 SELECT * FROM conduit.diff_versions('varejo_vendas');
 
--- Refaz o último dia com as novas versões: limpar a run do orquestrador limpa
--- também as runs filhas que ele disparou, e a nova run dispara todas de novo.
+-- O mesmo dia, agora com chunking
 CALL conduit.clear_run('varejo_diario', '2024-06-04');
 CALL conduit.run('varejo_diario', '2024-06-04');
 
--- Os chunks rodam em paralelo: início relativo e duração de cada um na nova run
+INSERT INTO chunking_medida
+SELECT 'depois', regexp_replace(task_name, '_chunk_[0-9]+$', ''), count(*),
+       max(start_offset_ms + duration_ms) - min(start_offset_ms), sum(duration_ms)
+FROM conduit.run_profile('varejo_diario', '2024-06-04')
+WHERE task_name ~ '^(snapshot_clientes|acumular_atividade)(_chunk_[0-9]+)?$'
+GROUP BY 1, 2;
+
+-- 2024-06-04 antes e depois: wall (o que a run espera) e trabalho total
+SELECT task, cenario, pedacos, wall_ms, trabalho_ms
+FROM chunking_medida ORDER BY task, cenario;
+
+-- Os chunks rodando em paralelo: início relativo à run do orquestrador
 SELECT dag_name, task_name, start_offset_ms, duration_ms, rows_processed
 FROM conduit.run_profile('varejo_diario', '2024-06-04')
 WHERE task_name LIKE '%\_chunk\_%'
 ORDER BY start_offset_ms;
 
--- Wall time por versão: antes vs depois do chunking
-SELECT * FROM conduit.version_performance('varejo_vendas');
+-- Histórico por task e versão, com os chunks somados na task lógica
+SELECT * FROM conduit.task_performance('varejo_vendas')
+WHERE task_name = 'acumular_atividade';

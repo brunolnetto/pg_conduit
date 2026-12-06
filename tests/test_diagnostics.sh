@@ -1,13 +1,14 @@
 #!/bin/bash
 # ==============================================================================
 # Diagnóstico por DAG na API pública: conduit.health, conduit.run_profile,
-# conduit.version_performance, conduit.diff_versions(dag) e conduit.report, num DAG
-# simples, num orquestrador com filhos (recursivo), num DAG sem runs e numa falha.
-# Nenhuma função mistura DAGs.
+# conduit.version_performance, conduit.task_performance, conduit.diff_versions(dag) e
+# conduit.report e conduit.diagnose, num DAG simples, num orquestrador com filhos (recursivo), num DAG sem
+# runs e numa falha. Nenhuma função mistura DAGs. E o aviso do deploy ao ligar o
+# chunking numa task rápida.
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DAGS=(dg_orch dg_mid dg_c1 dg_c2 dg_other dg_empty dg_fail dg_chunk)
+DAGS=(dg_orch dg_mid dg_c1 dg_c2 dg_other dg_empty dg_fail dg_chunk dg_tp dg_tp2)
 reset_dags "${DAGS[@]}"
 
 sql_script >/dev/null <<'SQL'
@@ -100,6 +101,79 @@ expect_value "família de um DAG: profundidade pelo menor caminho" "dg_orch:0,dg
 deploy "$(spec dg_chunk '[{"task_name":"dg_chunk_a","call_fn":"t_dg.chunked","chunk_config":{"buckets":2,"method":"hash"}}]')"
 expect_value "tasks da família incluem as sub-tasks de chunk" "dg_chunk_a_chunk_0:dg_chunk_a,dg_chunk_a_chunk_1:dg_chunk_a" \
     "SELECT string_agg(task_name || ':' || COALESCE(parent_task, ''), ',' ORDER BY task_name) FROM dag_engine.fn_dag_family_tasks('dg_chunk')"
+
+section "conduit.task_performance e aviso de chunking no deploy"
+tp() {
+    local chunk=""
+    [[ -n "${2:-}" ]] && chunk=",\"chunk_config\":{\"buckets\":$2,\"method\":\"hash\"}"
+    printf '[{"task_name":"%s_a","call_fn":"t_dg.chunked"%s}]' "$1" "$chunk"
+}
+deploy "$(spec dg_tp "$(tp dg_tp)")"
+deploy "$(spec dg_tp2 "$(tp dg_tp2)")"
+for d in 01 02 03; do
+    sql "CALL conduit.run('dg_tp', '2024-04-$d')" >/dev/null
+    sql "CALL conduit.run('dg_tp2', '2024-04-$d')" >/dev/null
+done
+out=$(sql "$(deploy_sql "$(spec dg_tp "$(tp dg_tp 3)")")")
+if grep -q '💡 chunking em "dg_tp_a": a task dura [0-9]* ms (mediana de 3 execuções)' <<<"$out"; then
+    pass "ligar o chunking numa task rápida com histórico avisa no deploy"
+else fail "ligar o chunking numa task rápida com histórico avisa no deploy" "$out"; fi
+out=$(sql "$(deploy_sql "$(spec dg_tp "$(tp dg_tp 2)")")")
+if grep -q '💡' <<<"$out"; then fail "sem aviso quando o chunking já estava ligado" "$out"
+else pass "sem aviso quando o chunking já estava ligado (só mudam os buckets)"; fi
+out=$(sql_script <<SQL
+SET dag_engine.chunk_min_task_ms = 0;
+$(deploy_sql "$(spec dg_tp2 "$(tp dg_tp2 3)")");
+SQL
+)
+if grep -q '💡' <<<"$out"; then fail "dag_engine.chunk_min_task_ms = 0 desliga o aviso" "$out"
+else pass "dag_engine.chunk_min_task_ms = 0 desliga o aviso"; fi
+expect_ok "run com 2 chunks" "CALL conduit.run('dg_tp', '2024-04-04')"
+expect_value "chunks somados na task lógica, só versões executadas" "dg_tp:dg_tp_a:v1.0.0:1:3,dg_tp:dg_tp_a:v1.2.0:2:1" \
+    "SELECT string_agg(concat_ws(':', dag_name, task_name, version, chunks, runs), ',' ORDER BY version) FROM conduit.task_performance('dg_tp')"
+expect_true "wall = primeiro início → último fim; trabalho = soma das durações" \
+    "SELECT p.avg_wall_ms = round((extract(epoch FROM max(ti.end_ts) - min(ti.start_ts)) * 1000)::NUMERIC, 1)
+        AND p.avg_work_ms = round(sum(ti.duration_ms)::NUMERIC, 1)
+     FROM conduit.task_performance('dg_tp') p, conduit.runs r JOIN dag_engine.task_instances ti USING (run_id)
+     WHERE p.version = 'v1.2.0' AND r.dag_name = 'dg_tp' AND r.run_date = '2024-04-04'
+     GROUP BY p.avg_wall_ms, p.avg_work_ms"
+expect_value "orquestrador: só as tasks dele (a de um filho é a chamada trigger)" "dg_orch" \
+    "$(only_dags "conduit.task_performance('dg_orch')")"
+expect_error "conduit.task_performance('dg_nada')" 'DAG "dg_nada" não encontrado' "SELECT * FROM conduit.task_performance('dg_nada')"
+
+section "conduit.diagnose"
+expect_value "JSON com uma chave por seção" \
+    "contracts,dag,dag_name,diff,generated_at,health,lineage,mermaid,report,run_profile,task_performance,version_performance" \
+    "SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_object_keys(conduit.diagnose('dg_orch')) k"
+expect_true "cada seção traz as linhas da função de origem" \
+    "SELECT d->'report' = (SELECT jsonb_agg(to_jsonb(x)) FROM conduit.report('dg_orch') x)
+        AND d->'health' = (SELECT jsonb_agg(to_jsonb(x)) FROM conduit.health('dg_orch') x)
+        AND jsonb_array_length(d->'run_profile') = (SELECT count(*) FROM conduit.run_profile('dg_orch'))
+        AND d->'dag'->>'dag_name' = 'dg_orch' AND d->>'mermaid' = conduit.mermaid('dg_orch')
+     FROM conduit.diagnose('dg_orch') d"
+expect_value "orquestrador: inclui os DAGs que ele dispara" "dg_c1,dg_c2,dg_mid,dg_orch" \
+    "SELECT string_agg(DISTINCT e->>'dag_name', ',' ORDER BY e->>'dag_name') FROM jsonb_array_elements(conduit.diagnose('dg_orch')->'report') e"
+expect_value "DAG sem runs: seções de execução vazias, sem erro" "0|0|0|0|1" \
+    "SELECT concat_ws('|', jsonb_array_length(d->'report'), jsonb_array_length(d->'run_profile'),
+                      jsonb_array_length(d->'health'), jsonb_array_length(d->'contracts'),
+                      jsonb_array_length(d->'version_performance'))
+     FROM conduit.diagnose('dg_empty') d"
+expect_error "DAG inexistente: mesmo erro das demais" 'DAG "dg_nada" não encontrado' "SELECT conduit.diagnose('dg_nada')"
+expect_error "format inválido" 'format "html" inválido' "SELECT conduit.diagnose('dg_orch', 'html')"
+expect_true "format json: o mesmo documento, indentado" \
+    "SELECT (conduit.diagnose('dg_orch', 'json')::JSONB - 'generated_at') = (conduit.diagnose('dg_orch') - 'generated_at')
+        AND conduit.diagnose('dg_orch', 'json') LIKE E'{\\n%'"
+MD=$(value "SELECT conduit.diagnose('dg_orch', 'markdown')")
+expect_value "markdown: título e uma seção por chave, na ordem do documento" \
+    "# Diagnóstico de \`dg_orch\`|## DAG|## Resumo de plantão da última run|## Perfil da última run|## Saúde por task|## Desempenho por versão|## Desempenho por task e versão (chunks somados)|## O que mudou na última versão|## Data contracts da última run|## dependencies × linhagem de tabelas|## Topologia" \
+    "SELECT string_agg(l, '|' ORDER BY i) FROM unnest(string_to_array(\$md\$$MD\$md\$, E'\\n')) WITH ORDINALITY u(l, i) WHERE l LIKE '#%'"
+if grep -qx '| dag_name | task_name | status | attempt | start_offset_ms | queue_wait_ms | duration_ms | rows_processed | sla_status | anomaly |' <<<"$MD" \
+   && grep -q '^| dg_c1 | dg_c1_a | SUCCESS | 1 | ' <<<"$MD" \
+   && grep -qx '```mermaid' <<<"$MD" && grep -q '^_sem linhas_$' <<<"$MD"; then
+    pass "markdown: colunas na ordem da função, linhas, bloco mermaid e seção vazia"
+else fail "markdown: colunas na ordem da função, linhas, bloco mermaid e seção vazia" "$MD"; fi
+expect_value "célula markdown: NULL vazio, | escapado, quebra de linha vira <br>" '|a\|b<br>c|42' \
+    "SELECT dag_engine.fn_md_cell(NULL) || '|' || dag_engine.fn_md_cell('\"a|b\\nc\"') || '|' || dag_engine.fn_md_cell('42')"
 
 reset_dags "${DAGS[@]}"
 sql "DROP SCHEMA t_dg CASCADE" >/dev/null
