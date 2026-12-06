@@ -92,6 +92,13 @@ expect_value "vw_anomaly_feed: cada linha com o DAG da run" "0" \
 expect_value "v_task_percentiles: uma linha por (DAG, task)" "sc_a|sc_b" \
     "SELECT string_agg(pipeline_name, '|' ORDER BY pipeline_name) FROM dag_engine.v_task_percentiles
      WHERE step_name = 'carregar' AND pipeline_name IN ('sc_a', 'sc_b')"
+expect_value "gold_degradation_streaks e gold_health_streak trazem o DAG da versão (#62)" "sc_a|sc_b;sc_a|sc_b;0" \
+    "SELECT (SELECT string_agg(DISTINCT dag_name, '|') FROM dag_medallion.gold_degradation_streaks
+             WHERE task_name = 'carregar' AND dag_name IN ('sc_a', 'sc_b'))
+         || ';' || (SELECT string_agg(DISTINCT dag_name, '|') FROM dag_medallion.gold_health_streak
+             WHERE task_name = 'carregar' AND dag_name IN ('sc_a', 'sc_b'))
+         || ';' || (SELECT count(*) FROM dag_medallion.gold_degradation_streaks s
+                    JOIN dag_engine.dag_versions v USING (version_id) WHERE s.dag_name IS DISTINCT FROM v.dag_name)"
 
 section "Diagnóstico e alertas por DAG"
 expect_value "conduit.health de cada DAG" "carregar:4:100.00|carregar:4:75.00" \

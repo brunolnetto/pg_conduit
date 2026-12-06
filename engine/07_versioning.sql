@@ -318,8 +318,10 @@ SELECT
     dag_medallion.was_healthy_on_day(health_bitmap_32d, 7)  AS healthy_d7,
     dag_medallion.was_healthy_on_day(health_bitmap_32d, 14) AS healthy_d14,
     dag_medallion.was_healthy_on_day(health_bitmap_32d, 30) AS healthy_d30,
-    health_bitmap_32d::BIT(32)                              AS bitmap_visual
-FROM dag_medallion.task_health_cumulative
+    health_bitmap_32d::BIT(32)                              AS bitmap_visual,
+    -- version_id é de um DAG só; dag_name vem dela (#62)
+    (SELECT v.dag_name FROM dag_engine.dag_versions v WHERE v.version_id = h.version_id)::TEXT AS dag_name
+FROM dag_medallion.task_health_cumulative h
 WHERE run_type = 'INCREMENTAL'
 ORDER BY task_name, version_id, data_snapshot DESC;
 
@@ -364,7 +366,9 @@ SELECT
         WHERE t.task_name  = si.task_name
           AND t.version_id = si.version_id
           AND t.run_type   = 'INCREMENTAL'
-    )                  AS is_current
+    )                  AS is_current,
+    -- version_id é de um DAG só: as ilhas já não misturam DAGs; dag_name as identifica (#62)
+    (SELECT v.dag_name FROM dag_engine.dag_versions v WHERE v.version_id = si.version_id)::TEXT AS dag_name
 FROM streak_identified si
 GROUP BY task_name, version_id, health_state, streak_id
 ORDER BY task_name, version_id, streak_start DESC;
