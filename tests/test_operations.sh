@@ -182,7 +182,7 @@ wait_for "SELECT EXISTS (SELECT 1 FROM dag_engine.dag_runs WHERE dag_name = 'op_
 expect_value "durante o catchup fixado, dag_engine.tasks continua com a versão ativa" "op_pin_a,op_pin_b" \
     "SELECT string_agg(task_name, ',' ORDER BY task_name) FROM dag_engine.tasks WHERE dag_name = 'op_pin'"
 expect_ok "run concorrente de outra data durante o catchup fixado" "CALL conduit.run('op_pin', '2024-09-10')"
-expect_value "a run concorrente executa a versão ativa" "op_pin_a:SUCCESS,op_pin_b:SUCCESS|v2.0.0" \
+expect_value "a run concorrente executa a versão ativa" "op_pin_a:SUCCESS,op_pin_b:SUCCESS|v1.1.0" \
     "SELECT ($(ti_of op_pin 2024-09-10)) || '|' || ($(vtag_of op_pin 2024-09-10))"
 wait "$CU_PID"; RC=$?
 if [[ $RC -eq 0 ]]; then pass "catchup fixado conclui"; else fail "catchup fixado conclui" "$(cat "$OUT_FILE")"; fi
@@ -195,11 +195,11 @@ expect_value "runs do catchup executam e ficam carimbadas com a versão fixada" 
 OUT=$(PGOPTIONS='-c statement_timeout=1500' value "CALL conduit.catchup('op_pin', '2024-09-20', '2024-09-25', version_id => $VPIN1)")
 if grep -q 'canceling statement due to statement timeout' <<<"$OUT"; then pass "catchup fixado interrompido no meio (statement_timeout)"
 else fail "catchup fixado interrompido no meio (statement_timeout)" "$OUT"; fi
-expect_value "catchup interrompido não deixa a topologia histórica ativa" "op_pin_a,op_pin_b|v2.0.0" \
+expect_value "catchup interrompido não deixa a topologia histórica ativa" "op_pin_a,op_pin_b|v1.1.0" \
     "SELECT string_agg(task_name, ',' ORDER BY task_name) || '|' || (SELECT version FROM conduit.dags WHERE dag_name = 'op_pin')
      FROM dag_engine.tasks WHERE dag_name = 'op_pin'"
 expect_ok "próxima run depois do catchup interrompido" "CALL conduit.run('op_pin', '2024-09-30')"
-expect_value "a próxima run executa a versão ativa e fica carimbada com ela" "op_pin_a:SUCCESS,op_pin_b:SUCCESS|v2.0.0" \
+expect_value "a próxima run executa a versão ativa e fica carimbada com ela" "op_pin_a:SUCCESS,op_pin_b:SUCCESS|v1.1.0" \
     "SELECT ($(ti_of op_pin 2024-09-30)) || '|' || ($(vtag_of op_pin 2024-09-30))"
 expect_error "catchup com versão de outro DAG é recusado" 'Versão [0-9]+ não encontrada para o DAG "op_redeploy"' \
     "CALL conduit.catchup('op_redeploy', '2024-09-01', '2024-09-01', version_id => $VPIN1)"

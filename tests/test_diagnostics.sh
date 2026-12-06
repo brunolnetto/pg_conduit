@@ -1,13 +1,14 @@
 #!/bin/bash
 # ==============================================================================
 # Diagnóstico por DAG na API pública: conduit.health, conduit.run_profile,
-# conduit.version_performance, conduit.diff_versions(dag) e conduit.report, num DAG
-# simples, num orquestrador com filhos (recursivo), num DAG sem runs e numa falha.
-# Nenhuma função mistura DAGs.
+# conduit.version_performance, conduit.task_performance, conduit.diff_versions(dag) e
+# conduit.report, num DAG simples, num orquestrador com filhos (recursivo), num DAG sem
+# runs e numa falha. Nenhuma função mistura DAGs. E o aviso do deploy ao ligar o
+# chunking numa task rápida.
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DAGS=(dg_orch dg_mid dg_c1 dg_c2 dg_other dg_empty dg_fail dg_chunk)
+DAGS=(dg_orch dg_mid dg_c1 dg_c2 dg_other dg_empty dg_fail dg_chunk dg_tp dg_tp2)
 reset_dags "${DAGS[@]}"
 
 sql_script >/dev/null <<'SQL'
@@ -100,6 +101,45 @@ expect_value "família de um DAG: profundidade pelo menor caminho" "dg_orch:0,dg
 deploy "$(spec dg_chunk '[{"task_name":"dg_chunk_a","call_fn":"t_dg.chunked","chunk_config":{"buckets":2,"method":"hash"}}]')"
 expect_value "tasks da família incluem as sub-tasks de chunk" "dg_chunk_a_chunk_0:dg_chunk_a,dg_chunk_a_chunk_1:dg_chunk_a" \
     "SELECT string_agg(task_name || ':' || COALESCE(parent_task, ''), ',' ORDER BY task_name) FROM dag_engine.fn_dag_family_tasks('dg_chunk')"
+
+section "conduit.task_performance e aviso de chunking no deploy"
+tp() {
+    local chunk=""
+    [[ -n "${2:-}" ]] && chunk=",\"chunk_config\":{\"buckets\":$2,\"method\":\"hash\"}"
+    printf '[{"task_name":"%s_a","call_fn":"t_dg.chunked"%s}]' "$1" "$chunk"
+}
+deploy "$(spec dg_tp "$(tp dg_tp)")"
+deploy "$(spec dg_tp2 "$(tp dg_tp2)")"
+for d in 01 02 03; do
+    sql "CALL conduit.run('dg_tp', '2024-04-$d')" >/dev/null
+    sql "CALL conduit.run('dg_tp2', '2024-04-$d')" >/dev/null
+done
+out=$(sql "$(deploy_sql "$(spec dg_tp "$(tp dg_tp 3)")")")
+if grep -q '💡 chunking em "dg_tp_a": a task dura [0-9]* ms (mediana de 3 execuções)' <<<"$out"; then
+    pass "ligar o chunking numa task rápida com histórico avisa no deploy"
+else fail "ligar o chunking numa task rápida com histórico avisa no deploy" "$out"; fi
+out=$(sql "$(deploy_sql "$(spec dg_tp "$(tp dg_tp 2)")")")
+if grep -q '💡' <<<"$out"; then fail "sem aviso quando o chunking já estava ligado" "$out"
+else pass "sem aviso quando o chunking já estava ligado (só mudam os buckets)"; fi
+out=$(sql_script <<SQL
+SET dag_engine.chunk_min_task_ms = 0;
+$(deploy_sql "$(spec dg_tp2 "$(tp dg_tp2 3)")");
+SQL
+)
+if grep -q '💡' <<<"$out"; then fail "dag_engine.chunk_min_task_ms = 0 desliga o aviso" "$out"
+else pass "dag_engine.chunk_min_task_ms = 0 desliga o aviso"; fi
+expect_ok "run com 2 chunks" "CALL conduit.run('dg_tp', '2024-04-04')"
+expect_value "chunks somados na task lógica, só versões executadas" "dg_tp:dg_tp_a:v1.0.0:1:3,dg_tp:dg_tp_a:v1.2.0:2:1" \
+    "SELECT string_agg(concat_ws(':', dag_name, task_name, version, chunks, runs), ',' ORDER BY version) FROM conduit.task_performance('dg_tp')"
+expect_true "wall = primeiro início → último fim; trabalho = soma das durações" \
+    "SELECT p.avg_wall_ms = round((extract(epoch FROM max(ti.end_ts) - min(ti.start_ts)) * 1000)::NUMERIC, 1)
+        AND p.avg_work_ms = round(sum(ti.duration_ms)::NUMERIC, 1)
+     FROM conduit.task_performance('dg_tp') p, conduit.runs r JOIN dag_engine.task_instances ti USING (run_id)
+     WHERE p.version = 'v1.2.0' AND r.dag_name = 'dg_tp' AND r.run_date = '2024-04-04'
+     GROUP BY p.avg_wall_ms, p.avg_work_ms"
+expect_value "orquestrador: só as tasks dele (a de um filho é a chamada trigger)" "dg_orch" \
+    "$(only_dags "conduit.task_performance('dg_orch')")"
+expect_error "conduit.task_performance('dg_nada')" 'DAG "dg_nada" não encontrado' "SELECT * FROM conduit.task_performance('dg_nada')"
 
 reset_dags "${DAGS[@]}"
 sql "DROP SCHEMA t_dg CASCADE" >/dev/null
