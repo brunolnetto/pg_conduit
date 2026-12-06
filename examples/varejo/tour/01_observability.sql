@@ -2,8 +2,9 @@
 -- Domínio varejo — tour/01_observability
 -- ==============================================================================
 -- Diagnóstico do orquestrador pela API pública (conduit.*): cada função filtra por
--- DAG e inclui os DAGs que ele dispara. O mesmo vale para qualquer DAG com
---   psql -v dag=<nome> -f examples/diagnostico.sql
+-- DAG e inclui os DAGs que ele dispara. Tudo junto, para qualquer DAG:
+--   SELECT conduit.diagnose('<dag>');               -- JSONB
+--   SELECT conduit.diagnose('<dag>', 'markdown');   -- texto
 --
 -- Pré-requisito: executar.sql (os passos são cumulativos)
 -- ==============================================================================

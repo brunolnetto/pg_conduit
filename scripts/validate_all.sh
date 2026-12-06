@@ -5,7 +5,7 @@
 #   1. Reseta o banco (scripts/setup_database.sql + remove schemas do motor)
 #   2. Aplica pg_conduit.sql (duas vezes: valida idempotência)
 #   3. Executa cada exemplo a partir do raw (examples/*/run_all.sql)
-#   4. Diagnóstico genérico (examples/diagnostico.sql) no orquestrador de cada domínio
+#   4. conduit.diagnose (Markdown no log) no orquestrador de cada domínio
 #   5. Checa invariantes (runs, tasks, workers, versões, camadas derivadas)
 #   6. Suíte de testes do motor com cobertura (tests/run.sh, banco próprio)
 #
@@ -56,9 +56,17 @@ reset_database() {
 
 load_engine()  { expand_sql "$PROJECT_ROOT/pg_conduit.sql" | run_sql; }
 run_example()  { expand_sql "$EXAMPLES_DIR/$1/run_all.sql" | run_sql; }
-# Diagnóstico genérico (examples/diagnostico.sql) sobre o orquestrador do domínio
+# conduit.diagnose sobre o orquestrador do domínio: o Markdown vai para o log, e a última
+# run tem de aparecer no resumo de plantão
 run_diagnostico() {
-    expand_sql "$EXAMPLES_DIR/diagnostico.sql" | $PSQL -X -q -v ON_ERROR_STOP=1 -v dag="$1" >> "$LOG_FILE" 2>&1
+    $PSQL -X -q -At -v ON_ERROR_STOP=1 >> "$LOG_FILE" 2>&1 <<SQL
+SELECT conduit.diagnose('$1', 'markdown');
+DO \$\$ BEGIN
+    IF jsonb_array_length(conduit.diagnose('$1')->'report') = 0 THEN
+        RAISE EXCEPTION 'conduit.diagnose(%): resumo de plantão vazio', '$1';
+    END IF;
+END \$\$;
+SQL
 }
 
 # Falha cedo, com orientação, se o banco não responde.
@@ -177,7 +185,7 @@ for ex in "${EXAMPLES[@]}"; do
     step "Domínio $ex (raw → DAGs → análise)" run_example "$ex"
 done
 for ex in "${EXAMPLES[@]}"; do
-    step "Diagnóstico de ${ex}_diario (examples/diagnostico.sql)" run_diagnostico "${ex}_diario"
+    step "Diagnóstico de ${ex}_diario (conduit.diagnose)" run_diagnostico "${ex}_diario"
 done
 step "Invariantes"                            check_invariants
 step "Testes do motor + cobertura"           run_engine_tests
