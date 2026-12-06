@@ -43,6 +43,20 @@ CREATE TABLE IF NOT EXISTS dag_engine.async_workers (
     launched_at TIMESTAMP DEFAULT clock_timestamp()
 );
 
+-- 9.3.1 fn_relax_commit (#54): commits intermediários da run sem esperar o fsync.
+-- Cada task faz três commits (despacho, resultado no worker, coleta); com fsync de
+-- ~10 ms eles dominavam o custo de uma task curta. O commit que fecha a run (status
+-- final) continua síncrono e, como o WAL é sequencial, torna duráveis todos os
+-- anteriores: uma run concluída está inteira em disco. Numa queda no meio da run,
+-- os últimos commits podem se perder junto com ela (que fica RUNNING e é refeita com
+-- clear_run). dag_engine.synchronous_task_commit = on mantém cada commit síncrono.
+CREATE OR REPLACE FUNCTION dag_engine.fn_relax_commit()
+RETURNS VOID LANGUAGE sql AS $$
+    SELECT set_config('synchronous_commit', 'off', true)
+    WHERE COALESCE(NULLIF(current_setting('dag_engine.synchronous_task_commit', true), ''), 'off')
+          NOT IN ('on', 'true', '1');
+$$;
+
 -- 9.4 fn_bgw_task: wrapper executado na sessão do worker (dblink) ou inline (fallback síncrono)
 -- Executa o SQL, persiste SUCCESS/PENDING(retry)/FAILED e cascade UPSTREAM_FAILED.
 -- Volume (task_instances.rows_processed), na ordem de precedência:
@@ -69,6 +83,7 @@ DECLARE
     v_detail      TEXT;
 BEGIN
     -- Run corrente visível para a task (conduit.trigger_dag liga a run filha a ela)
+    PERFORM dag_engine.fn_relax_commit();
     PERFORM set_config('conduit.current_run_id', p_run_id::TEXT, true);
     PERFORM set_config('conduit.current_task', p_task_name, true);
     PERFORM set_config('conduit.rows_processed', '', true);   -- acumulado por conduit.report_rows
@@ -102,6 +117,7 @@ BEGIN
 
 EXCEPTION WHEN OTHERS THEN
     v_err := SQLERRM;
+    PERFORM dag_engine.fn_relax_commit();   -- o rollback do bloco desfez o SET LOCAL acima
     -- Task-portão de contrato violado (engine/14): os resultados vêm no DETAIL e são
     -- gravados aqui, depois que o EXCEPTION desfez a tentativa
     GET STACKED DIAGNOSTICS v_state = RETURNED_SQLSTATE, v_detail = PG_EXCEPTION_DETAIL;
