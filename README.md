@@ -92,6 +92,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── build_extension.sh      # Engine → extension script (CREATE EXTENSION pg_conduit)
 │   ├── test_extension.sh       # Extension upgrade (ALTER EXTENSION UPDATE) and pg_dump/restore
 │   ├── psql_cmd.sh             # Uses the psql binary directly instead of Debian's pg_wrapper
+│   ├── bench_workers.sql       # Dispatch overhead per task (short tasks, serial and wide DAGs)
 │   └── validate_all.sh         # End-to-end validation (reset → engine ×2 → all examples → invariants → engine tests)
 ├── tests/
 │   ├── run.sh                  # Test runner: throwaway database, all test files, coverage gate
@@ -851,7 +852,23 @@ PSQL="psql -h localhost -p 5432 -U conduit -d conduit" ./scripts/validate_all.sh
 ## Async Execution Notes
 
 Execution model:
-- Each task runs in its own session opened with **`dblink`** (`dblink_send_query`), so independent tasks run in parallel.
+- Each task runs in a worker session over **`dblink`** (`dblink_send_query`), so independent tasks run in parallel.
+- **Worker pool per run:** a run keeps its worker connections (`dag_pool_<run_id>_<n>`)
+  open and hands an idle one to the next task, so the pool grows only to the run's widest
+  wave. A finished task's connection is reset with `DISCARD ALL` before it is reused:
+  `search_path`, session `SET`s, temporary tables, advisory locks and prepared plans do not
+  leak into the next task. A worker cancelled by the timeout is closed, never reused. The
+  pool closes when the run ends (leftovers from a run that aborted are closed by the next
+  run in the same session).
+- **Commits:** a task commits three times (dispatch, result, collection). These
+  intermediate commits don't wait for the WAL flush (`synchronous_commit = off`, local
+  to each transaction); the commit that sets the run's final status does, and since the
+  WAL is sequential it makes everything before it durable: a finished run is entirely on
+  disk. A crash mid-run can lose the last few task updates of that run, which is left
+  `RUNNING` and is redone with `conduit.clear_run`. To keep every commit synchronous:
+  `ALTER DATABASE conduit SET dag_engine.synchronous_task_commit = on;`
+- The coordinator polls its workers every 1 ms right after something changes, backing off
+  to 10 ms, and to 50 ms after a second with nothing finishing.
 
 Workers connect back to the same database over the local Unix socket
 (`unix_socket_directories` + `port` + current database/user). To override, set the

@@ -112,7 +112,7 @@ expect_value "run SUCCESS, INCREMENTAL, ligada à versão ativa" "SUCCESS|INCREM
      FROM dag_engine.dag_runs r JOIN dag_engine.dag_versions v ON v.dag_name = r.dag_name AND v.is_active
      WHERE r.dag_name = 'ex_par'"
 expect_value "tasks executadas por workers dblink assíncronos" "4" \
-    "SELECT COUNT(*) FROM conduit.run_status('ex_par') WHERE worker LIKE 'dag_worker_%'"
+    "SELECT COUNT(*) FROM conduit.run_status('ex_par') WHERE worker LIKE 'dag_pool_%'"
 expect_value "transições registradas: NONE→PENDING→RUNNING→SUCCESS" "NONE>PENDING,PENDING>RUNNING,RUNNING>SUCCESS" \
     "SELECT string_agg(old_state || '>' || new_state, ',' ORDER BY transition_id)
      FROM dag_engine.state_transitions st JOIN dag_engine.dag_runs r USING (run_id)
