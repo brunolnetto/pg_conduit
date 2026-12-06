@@ -81,7 +81,6 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── varejo/                 # Retail DW (+ tour/ of engine features)
 │   ├── saude/                  # Multi-valued fact allocation (bridge vs arrays)
 │   ├── social/                 # Social network as a graph + recommendations
-│   ├── diagnostico.sql         # Diagnosis of any DAG: psql -v dag=<name> -f examples/diagnostico.sql
 │   └── run_all.sql             # All three domains
 ├── scripts/
 │   ├── setup_database.sql      # Resets the public schema; loads every domain's raw + procedures
@@ -153,10 +152,10 @@ docker exec -i conduit_postgres \
 one. Each `dags/_all.sql` starts with `conduit.reset_dag` for its own DAGs, so domains can be
 re-run independently without touching other DAGs. Details: [`examples/README.md`](examples/README.md).
 
-To diagnose any DAG (an example or your own) through the public API:
+To diagnose any DAG (an example or your own), in Markdown:
 
 ```bash
-psql -v dag=varejo_diario -f examples/diagnostico.sql
+psql -At -c "SELECT conduit.diagnose('varejo_diario', 'markdown')"
 ```
 
 ### 3) Validate
@@ -228,13 +227,14 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
 | `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations) |
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
+| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `diff`, `contracts`, `lineage`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
 | `conduit.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
 | `conduit.contract_results` | every contract check of every run: status, failing rows, detail |
 | `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
-`task_performance`, `diff_versions(dag_name)`) filter by DAG; for an orchestrator they include the DAGs it
+`task_performance`, `diff_versions(dag_name)`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
 triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
 ### Manifest

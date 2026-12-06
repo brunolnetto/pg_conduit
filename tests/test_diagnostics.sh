@@ -2,7 +2,7 @@
 # ==============================================================================
 # Diagnóstico por DAG na API pública: conduit.health, conduit.run_profile,
 # conduit.version_performance, conduit.task_performance, conduit.diff_versions(dag) e
-# conduit.report, num DAG simples, num orquestrador com filhos (recursivo), num DAG sem
+# conduit.report e conduit.diagnose, num DAG simples, num orquestrador com filhos (recursivo), num DAG sem
 # runs e numa falha. Nenhuma função mistura DAGs. E o aviso do deploy ao ligar o
 # chunking numa task rápida.
 # ==============================================================================
@@ -140,6 +140,40 @@ expect_true "wall = primeiro início → último fim; trabalho = soma das duraç
 expect_value "orquestrador: só as tasks dele (a de um filho é a chamada trigger)" "dg_orch" \
     "$(only_dags "conduit.task_performance('dg_orch')")"
 expect_error "conduit.task_performance('dg_nada')" 'DAG "dg_nada" não encontrado' "SELECT * FROM conduit.task_performance('dg_nada')"
+
+section "conduit.diagnose"
+expect_value "JSON com uma chave por seção" \
+    "contracts,dag,dag_name,diff,generated_at,health,lineage,mermaid,report,run_profile,task_performance,version_performance" \
+    "SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_object_keys(conduit.diagnose('dg_orch')) k"
+expect_true "cada seção traz as linhas da função de origem" \
+    "SELECT d->'report' = (SELECT jsonb_agg(to_jsonb(x)) FROM conduit.report('dg_orch') x)
+        AND d->'health' = (SELECT jsonb_agg(to_jsonb(x)) FROM conduit.health('dg_orch') x)
+        AND jsonb_array_length(d->'run_profile') = (SELECT count(*) FROM conduit.run_profile('dg_orch'))
+        AND d->'dag'->>'dag_name' = 'dg_orch' AND d->>'mermaid' = conduit.mermaid('dg_orch')
+     FROM conduit.diagnose('dg_orch') d"
+expect_value "orquestrador: inclui os DAGs que ele dispara" "dg_c1,dg_c2,dg_mid,dg_orch" \
+    "SELECT string_agg(DISTINCT e->>'dag_name', ',' ORDER BY e->>'dag_name') FROM jsonb_array_elements(conduit.diagnose('dg_orch')->'report') e"
+expect_value "DAG sem runs: seções de execução vazias, sem erro" "0|0|0|0|1" \
+    "SELECT concat_ws('|', jsonb_array_length(d->'report'), jsonb_array_length(d->'run_profile'),
+                      jsonb_array_length(d->'health'), jsonb_array_length(d->'contracts'),
+                      jsonb_array_length(d->'version_performance'))
+     FROM conduit.diagnose('dg_empty') d"
+expect_error "DAG inexistente: mesmo erro das demais" 'DAG "dg_nada" não encontrado' "SELECT conduit.diagnose('dg_nada')"
+expect_error "format inválido" 'format "html" inválido' "SELECT conduit.diagnose('dg_orch', 'html')"
+expect_true "format json: o mesmo documento, indentado" \
+    "SELECT (conduit.diagnose('dg_orch', 'json')::JSONB - 'generated_at') = (conduit.diagnose('dg_orch') - 'generated_at')
+        AND conduit.diagnose('dg_orch', 'json') LIKE E'{\\n%'"
+MD=$(value "SELECT conduit.diagnose('dg_orch', 'markdown')")
+expect_value "markdown: título e uma seção por chave, na ordem do documento" \
+    "# Diagnóstico de \`dg_orch\`|## DAG|## Resumo de plantão da última run|## Perfil da última run|## Saúde por task|## Desempenho por versão|## Desempenho por task e versão (chunks somados)|## O que mudou na última versão|## Data contracts da última run|## dependencies × linhagem de tabelas|## Topologia" \
+    "SELECT string_agg(l, '|' ORDER BY i) FROM unnest(string_to_array(\$md\$$MD\$md\$, E'\\n')) WITH ORDINALITY u(l, i) WHERE l LIKE '#%'"
+if grep -qx '| dag_name | task_name | status | attempt | start_offset_ms | queue_wait_ms | duration_ms | rows_processed | sla_status | anomaly |' <<<"$MD" \
+   && grep -q '^| dg_c1 | dg_c1_a | SUCCESS | 1 | ' <<<"$MD" \
+   && grep -qx '```mermaid' <<<"$MD" && grep -q '^_sem linhas_$' <<<"$MD"; then
+    pass "markdown: colunas na ordem da função, linhas, bloco mermaid e seção vazia"
+else fail "markdown: colunas na ordem da função, linhas, bloco mermaid e seção vazia" "$MD"; fi
+expect_value "célula markdown: NULL vazio, | escapado, quebra de linha vira <br>" '|a\|b<br>c|42' \
+    "SELECT dag_engine.fn_md_cell(NULL) || '|' || dag_engine.fn_md_cell('\"a|b\\nc\"') || '|' || dag_engine.fn_md_cell('42')"
 
 reset_dags "${DAGS[@]}"
 sql "DROP SCHEMA t_dg CASCADE" >/dev/null

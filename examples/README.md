@@ -61,12 +61,13 @@ psql -v ON_ERROR_STOP=1 -f examples/run_all.sql            # os três domínios
 psql -v ON_ERROR_STOP=1 -f examples/<domínio>/run_all.sql   # um domínio
 ```
 
-Diagnóstico de qualquer DAG (dos exemplos ou seu), só pela API pública: resumo de
-plantão, perfil da última run, saúde por task, desempenho por versão, diff da última
-versão, linhagem e diagrama. Num orquestrador, inclui os DAGs que ele dispara.
+Diagnóstico de qualquer DAG (dos exemplos ou seu) com `conduit.diagnose`: resumo de
+plantão, perfil da última run, saúde por task, desempenho por versão e por task, diff da
+última versão, data contracts, linhagem e diagrama. Num orquestrador, inclui os DAGs que
+ele dispara. O padrão é JSON; em Markdown:
 
 ```bash
-psql -v dag=varejo_diario -f examples/diagnostico.sql
+psql -At -c "SELECT conduit.diagnose('varejo_diario', 'markdown')"
 ```
 
 ## DAG de DAGs
