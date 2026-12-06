@@ -88,7 +88,7 @@ jobs:
                -c "SELECT extversion FROM pg_extension WHERE extname = 'pg_conduit'"
       - name: Upload the PGXN bundle
         if: matrix.postgres == '16'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pgxn-bundle
           path: pg_conduit-*.zip
