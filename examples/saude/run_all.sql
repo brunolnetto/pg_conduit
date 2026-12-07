@@ -9,3 +9,13 @@
 \ir dags/_all.sql
 \ir executar.sql
 \ir analise/_all.sql
+
+-- Tour pelos recursos do motor, cumulativo sobre o estado deixado por executar.sql:
+-- os passos genéricos (examples/tour/) valem para qualquer DAG; versioning e chunking
+-- são ações deste domínio
+\set dag saude_diario
+\ir ../tour/observability.sql
+\ir tour/versioning.sql
+\ir ../tour/operations.sql
+\ir tour/chunking.sql
+\ir ../tour/reliability.sql

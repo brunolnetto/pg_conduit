@@ -426,8 +426,12 @@ SELECT
     change_summary,
     parent_version  AS parent_version_id,
     schedule,
-    spec
-FROM dag_engine.dag_versions;
+    spec,
+    -- Linhagem (#63): geração na árvore de versões, tag da versão pai e runs executadas
+    (SELECT l.generation FROM dag_engine.vw_version_lineage l WHERE l.version_id = dv.version_id) AS generation,
+    (SELECT p.version_tag::TEXT FROM dag_engine.dag_versions p WHERE p.version_id = dv.parent_version) AS parent_version,
+    (SELECT count(*) FROM dag_engine.dag_runs r WHERE r.version_id = dv.version_id) AS total_runs
+FROM dag_engine.dag_versions dv;
 
 -- rows_processed entrou no retorno: CREATE OR REPLACE não muda o tipo de retorno
 DROP FUNCTION IF EXISTS conduit.run_status(TEXT, DATE);
@@ -673,6 +677,215 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- ------------------------------------------------------------------------------
+-- Telemetria por DAG (#63): concorrência, throughput, alertas, confiabilidade,
+-- histórico de saúde e anomalias. Mesmo padrão de health/report: num orquestrador,
+-- incluem os DAGs que ele dispara; cada linha traz o dag_name.
+-- ------------------------------------------------------------------------------
+
+-- Linha do tempo de execução e fila da run (padrão: a última), com as runs filhas
+CREATE OR REPLACE FUNCTION conduit.concurrency(dag_name TEXT, run_date DATE DEFAULT NULL)
+RETURNS TABLE (dag_name TEXT, run_date DATE, offset_ms NUMERIC, trigger_task TEXT, running INT,
+               queued INT, blocked_by_deps INT, pct_queued NUMERIC)
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE
+    fam AS (SELECT f.dag_name FROM dag_engine.fn_dag_family(concurrency.dag_name) f),
+    root AS (
+        SELECT r.run_id, r.start_ts FROM dag_engine.dag_runs r
+        WHERE r.dag_name = concurrency.dag_name
+          AND (concurrency.run_date IS NULL OR r.run_date = concurrency.run_date)
+          AND EXISTS (SELECT 1 FROM fam)
+        ORDER BY r.run_date DESC, r.run_id DESC LIMIT 1
+    ),
+    runs(run_id) AS (
+        SELECT run_id FROM root
+        UNION ALL
+        SELECT r.run_id FROM dag_engine.dag_runs r JOIN runs ON r.parent_run_id = runs.run_id
+    )
+    SELECT r.dag_name::TEXT, q.run_date::DATE,
+           round((extract(epoch FROM q.transition_ts - (SELECT start_ts FROM root)) * 1000)::NUMERIC, 1),
+           q.trigger_task::TEXT, q.concurrent_running::INT, q.queued_pending::INT,
+           q.blocked_by_deps::INT, q.pct_queued::NUMERIC
+    FROM runs
+    JOIN dag_engine.dag_runs r                ON r.run_id = runs.run_id
+    JOIN dag_engine.v_queue_depth_timeline q  ON q.run_id = r.run_id
+    ORDER BY q.transition_ts, r.dag_name;
+$$;
+
+-- Trilha de auditoria da run (padrão: a última) e das filhas: cada mudança de estado de
+-- cada task, na ordem, com a tentativa e, na transição final de falha, o erro.
+-- Lê as transições vivas, não o snapshot Bronze: vale para runs em andamento.
+CREATE OR REPLACE FUNCTION conduit.audit_trail(dag_name TEXT, run_date DATE DEFAULT NULL)
+RETURNS TABLE (dag_name TEXT, run_date DATE, offset_ms NUMERIC, task_name TEXT, old_state TEXT,
+               new_state TEXT, attempt INT, transition_ts TIMESTAMP, error_text TEXT)
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE
+    fam AS (SELECT f.dag_name FROM dag_engine.fn_dag_family(audit_trail.dag_name) f),
+    root AS (
+        SELECT r.run_id, r.start_ts FROM dag_engine.dag_runs r
+        WHERE r.dag_name = audit_trail.dag_name
+          AND (audit_trail.run_date IS NULL OR r.run_date = audit_trail.run_date)
+          AND EXISTS (SELECT 1 FROM fam)
+        ORDER BY r.run_date DESC, r.run_id DESC LIMIT 1
+    ),
+    runs(run_id) AS (
+        SELECT run_id FROM root
+        UNION ALL
+        SELECT r.run_id FROM dag_engine.dag_runs r JOIN runs ON r.parent_run_id = runs.run_id
+    ),
+    tr AS (
+        SELECT r.dag_name, r.run_date, st.run_id, st.task_name, st.old_state, st.new_state,
+               st.transition_ts, st.transition_id,
+               -- tentativa = quantas vezes a task entrou em RUNNING até aqui (0 antes da primeira)
+               count(*) FILTER (WHERE st.new_state = 'RUNNING')
+                   OVER (PARTITION BY st.run_id, st.task_name ORDER BY st.transition_ts, st.transition_id) AS attempt,
+               row_number() OVER (PARTITION BY st.run_id, st.task_name
+                                  ORDER BY st.transition_ts DESC, st.transition_id DESC) AS from_last
+        FROM runs
+        JOIN dag_engine.dag_runs r          ON r.run_id = runs.run_id
+        JOIN dag_engine.state_transitions st ON st.run_id = r.run_id AND st.task_name IS NOT NULL
+    )
+    SELECT tr.dag_name::TEXT, tr.run_date::DATE,
+           round((extract(epoch FROM tr.transition_ts - (SELECT start_ts FROM root)) * 1000)::NUMERIC, 1),
+           tr.task_name::TEXT, tr.old_state::TEXT, tr.new_state::TEXT, tr.attempt::INT, tr.transition_ts,
+           CASE WHEN tr.from_last = 1 AND tr.new_state = 'FAILED' THEN ti.error_text::TEXT END
+    FROM tr
+    LEFT JOIN dag_engine.task_instances ti ON ti.run_id = tr.run_id AND ti.task_name = tr.task_name
+    ORDER BY tr.transition_ts, tr.transition_id;
+$$;
+
+-- Throughput diário: tasks/h normalizado pelo wall, paralelismo médio, média de 7 dias
+CREATE OR REPLACE FUNCTION conduit.throughput(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, run_date DATE, tasks_total BIGINT, tasks_succeeded BIGINT, tasks_failed BIGINT,
+               success_rate NUMERIC, wall_min NUMERIC, avg_parallelism NUMERIC, tasks_per_hour NUMERIC,
+               tasks_per_hour_7d_avg NUMERIC, tasks_per_hour_dod_pct NUMERIC)
+LANGUAGE sql STABLE AS $$
+    SELECT t.dag_name::TEXT, t.run_date::DATE, t.tasks_total::BIGINT, t.tasks_succeeded::BIGINT,
+           t.tasks_failed::BIGINT, t.success_rate_pct::NUMERIC, round(t.wall_min::NUMERIC, 3),
+           t.avg_parallelism::NUMERIC, t.tasks_per_run_hour::NUMERIC, t.throughput_7d_avg::NUMERIC,
+           t.throughput_dod_pct::NUMERIC
+    FROM dag_engine.fn_dag_family(throughput.dag_name) f
+    JOIN dag_engine.v_throughput_metrics t ON t.dag_name = f.dag_name
+    ORDER BY t.run_date DESC, f.depth, t.dag_name;
+$$;
+
+-- Alertas disparados (conduit.check_alerts ou o job dag_alert_check do pg_cron)
+CREATE OR REPLACE FUNCTION conduit.alerts(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, fired_at TIMESTAMP, alert_type TEXT, task_name TEXT, run_date DATE,
+               health_label TEXT, health_score NUMERIC, breach_pct NUMERIC, sla_status TEXT)
+LANGUAGE sql STABLE AS $$
+    SELECT a.dag_name::TEXT, a.fired_at::TIMESTAMP, a.alert_type::TEXT, a.task_name::TEXT, a.run_date::DATE,
+           a.health_label::TEXT, a.health_score::NUMERIC, a.breach_pct::NUMERIC, a.sla_status::TEXT
+    FROM dag_engine.fn_dag_family(alerts.dag_name) f
+    JOIN dag_engine.v_alert_log a ON a.dag_name = f.dag_name
+    ORDER BY a.fired_at DESC, a.dag_name, a.task_name;
+$$;
+
+-- Avalia as condições de alerta agora (o que o job dag_alert_check faz a cada 5 min)
+CREATE OR REPLACE FUNCTION conduit.check_alerts()
+RETURNS INT LANGUAGE sql AS $$ SELECT dag_engine.fn_check_alerts() $$;
+
+-- Agendamentos: o job de cada DAG com schedule e o de alertas. Sem pg_cron, os
+-- schedules aparecem com scheduled = false (o motor não agenda sem ele).
+CREATE OR REPLACE FUNCTION conduit.schedules()
+RETURNS TABLE (job TEXT, dag_name TEXT, schedule TEXT, scheduled BOOLEAN, active BOOLEAN,
+               last_started_at TIMESTAMPTZ, last_status TEXT, last_message TEXT)
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+        RETURN QUERY
+        SELECT 'dag_run_' || v.dag_name, v.dag_name::TEXT, v.schedule::TEXT, FALSE, NULL::BOOLEAN,
+               NULL::TIMESTAMPTZ, NULL::TEXT, 'pg_cron não instalado'::TEXT
+        FROM dag_engine.dag_versions v WHERE v.is_active AND v.schedule IS NOT NULL
+        ORDER BY 1;
+        RETURN;
+    END IF;
+    RETURN QUERY EXECUTE $q$
+        WITH wanted AS (
+            SELECT 'dag_run_' || v.dag_name AS job, v.dag_name::TEXT AS dag_name, v.schedule::TEXT AS schedule
+            FROM dag_engine.dag_versions v WHERE v.is_active AND v.schedule IS NOT NULL
+            UNION ALL
+            SELECT 'dag_alert_check', NULL, NULL
+        )
+        SELECT w.job, w.dag_name, COALESCE(j.schedule, w.schedule)::TEXT, j.jobid IS NOT NULL, j.active,
+               d.start_time, d.status::TEXT, d.return_message::TEXT
+        FROM wanted w
+        LEFT JOIN cron.job j ON j.jobname = w.job
+        LEFT JOIN LATERAL (
+            SELECT rd.start_time, rd.status, rd.return_message FROM cron.job_run_details rd
+            WHERE rd.jobid = j.jobid ORDER BY rd.start_time DESC LIMIT 1) d ON TRUE
+        ORDER BY w.dag_name NULLS LAST, w.job
+    $q$;
+END;
+$$;
+
+-- Confiabilidade por semana (8 semanas, contra as 4 anteriores) e por mês (× SLA).
+-- Só runs INCREMENTAL, como a camada semântica.
+CREATE OR REPLACE FUNCTION conduit.reliability(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, grain TEXT, period_start DATE, total_runs BIGINT, ok_runs BIGINT,
+               success_rate NUMERIC, success_rate_delta NUMERIC, pct_tasks_within_sla NUMERIC,
+               avg_health_score NUMERIC, signal TEXT)
+LANGUAGE sql STABLE AS $$
+    SELECT * FROM (
+        SELECT w.dag_name::TEXT, 'week'::TEXT, w.week_start::DATE, w.total_runs::BIGINT, w.ok_runs::BIGINT,
+               w.success_rate::NUMERIC, w.success_rate_delta::NUMERIC, NULL::NUMERIC, NULL::NUMERIC,
+               w.weekly_signal::TEXT
+        FROM dag_engine.fn_dag_family(reliability.dag_name) f
+        JOIN dag_semantic.rpt_weekly_reliability w ON w.dag_name = f.dag_name
+        UNION ALL
+        SELECT m.dag_name::TEXT, 'month', m.mes_referencia::DATE, m.total_runs::BIGINT, m.ok_runs::BIGINT,
+               m.success_rate_mes::NUMERIC, NULL, m.pct_tasks_dentro_sla::NUMERIC, m.avg_health_score::NUMERIC,
+               m.commitment_status::TEXT
+        FROM dag_engine.fn_dag_family(reliability.dag_name) f
+        JOIN dag_semantic.rpt_monthly_sla_delivery m ON m.dag_name = f.dag_name
+    ) x(dag_name, grain, period_start, total_runs, ok_runs, success_rate, success_rate_delta,
+        pct_tasks_within_sla, avg_health_score, signal)
+    ORDER BY x.dag_name, x.grain DESC, x.period_start DESC;
+$$;
+
+-- Histórico de saúde por task: sequências (ilhas) de dias SAUDAVEL/DEGRADADO por versão;
+-- na sequência corrente, o bitmap dos últimos 32 dias (bit mais à direita = hoje)
+CREATE OR REPLACE FUNCTION conduit.health_history(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, task_name TEXT, version TEXT, health_state TEXT, streak_start DATE,
+               streak_end DATE, streak_days BIGINT, is_current BOOLEAN, last_32d TEXT)
+LANGUAGE sql STABLE AS $$
+    SELECT s.dag_name, s.task_name::TEXT, v.version_tag::TEXT, s.health_state::TEXT, s.streak_start::DATE,
+           s.streak_end::DATE, s.streak_days::BIGINT, s.is_current,
+           CASE WHEN s.is_current THEN (
+               SELECT g.bitmap_visual::TEXT FROM dag_medallion.gold_health_streak g
+               WHERE g.version_id = s.version_id AND g.task_name = s.task_name
+               ORDER BY g.data_snapshot DESC LIMIT 1) END
+    FROM dag_engine.fn_dag_family(health_history.dag_name) f
+    JOIN dag_medallion.gold_degradation_streaks s ON s.dag_name = f.dag_name
+    JOIN dag_engine.dag_versions v ON v.version_id = s.version_id
+    ORDER BY s.dag_name, s.task_name, v.version_id, s.streak_start DESC;
+$$;
+
+-- Anomalias: duração fora do normal (z-score por task), volume fora do normal
+-- (conduit.report_rows) e incidentes do dia classificados pela topologia
+CREATE OR REPLACE FUNCTION conduit.anomalies(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, run_date DATE, kind TEXT, task_name TEXT, z_score NUMERIC, flag TEXT, detail TEXT)
+LANGUAGE sql STABLE AS $$
+    SELECT * FROM (
+        SELECT a.dag_name::TEXT, a.run_date::DATE, 'duration'::TEXT, a.task_name::TEXT, a.z_score::NUMERIC,
+               a.health_flag::TEXT, format('%s ms (média %s ms)', round(a.duration_ms::NUMERIC), round(a.media_ms::NUMERIC))
+        FROM dag_engine.fn_dag_family(anomalies.dag_name) f
+        JOIN dag_semantic.vw_anomaly_feed a ON a.dag_name = f.dag_name
+        UNION ALL
+        SELECT t.dag_name::TEXT, t.run_date::DATE, 'volume', t.task_name::TEXT, t.volume_z_score::NUMERIC,
+               t.volume_flag::TEXT, format('%s linhas (média de 7 dias %s)', t.rows_processed, round(t.rows_7d_avg::NUMERIC))
+        FROM dag_engine.fn_dag_family(anomalies.dag_name) f
+        JOIN dag_semantic.vw_rows_throughput t ON t.dag_name = f.dag_name
+        WHERE t.volume_flag IS NOT NULL AND t.volume_flag NOT LIKE '🟢%'
+        UNION ALL
+        SELECT i.dag_name::TEXT, i.run_date::DATE, 'incident', NULL, i.max_z_score::NUMERIC,
+               i.incident_type::TEXT, concat_ws(' — ', i.affected_tasks::TEXT, i.recommended_action::TEXT)
+        FROM dag_engine.fn_dag_family(anomalies.dag_name) f
+        JOIN dag_semantic.rpt_historical_incidents i ON i.dag_name = f.dag_name
+    ) x(dag_name, run_date, kind, task_name, z_score, flag, detail)
+    ORDER BY x.run_date DESC, x.dag_name, x.kind, x.task_name;
+$$;
+
+-- ------------------------------------------------------------------------------
 -- conduit.diagnose (#56): o diagnóstico de um DAG num documento só.
 --   diagnose(dag)            → JSONB, uma chave por seção (contrato para ferramentas)
 --   diagnose(dag, format)    → TEXT: 'json' (indentado) ou 'markdown' (renderização do JSON)
@@ -705,7 +918,14 @@ BEGIN
         (8,  'contracts',           'Data contracts da última run',             NULL,
              ARRAY['dag_name','table_name','check_name','column_name','severity','status','failing_rows','detail']),
         (9,  'lineage',             'dependencies × linhagem de tabelas',       'conduit.lineage_check(text)', NULL),
-        (10, 'mermaid',             'Topologia',                                NULL, NULL)
+        (10, 'concurrency',         'Concorrência e fila da última run',        'conduit.concurrency(text,date)', NULL),
+        (11, 'audit_trail',         'Trilha de auditoria da última run',        'conduit.audit_trail(text,date)', NULL),
+        (12, 'throughput',          'Throughput por dia',                       'conduit.throughput(text)', NULL),
+        (13, 'reliability',         'Confiabilidade por semana e por mês',      'conduit.reliability(text)', NULL),
+        (14, 'health_history',      'Histórico de saúde por task',              'conduit.health_history(text)', NULL),
+        (15, 'anomalies',           'Anomalias de duração e volume, e incidentes', 'conduit.anomalies(text)', NULL),
+        (16, 'alerts',              'Alertas disparados',                       'conduit.alerts(text)', NULL),
+        (17, 'mermaid',             'Topologia',                                NULL, NULL)
     ) s(ord, section, title, src, cols);
 END;
 $$;
@@ -736,6 +956,13 @@ BEGIN
                                       WHERE c.run_id = (SELECT max(r.run_id) FROM dag_engine.dag_runs r
                                                         WHERE r.dag_name = f.dag_name)) x),
         'lineage',             (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.lineage_check(v_dag) x),
+        'concurrency',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.concurrency(v_dag) x),
+        'audit_trail',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.audit_trail(v_dag) x),
+        'throughput',          (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.throughput(v_dag) x),
+        'reliability',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.reliability(v_dag) x),
+        'health_history',      (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.health_history(v_dag) x),
+        'anomalies',           (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.anomalies(v_dag) x),
+        'alerts',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.alerts(v_dag) x),
         'mermaid',             conduit.mermaid(v_dag))
     INTO v_doc;
     RETURN v_doc;
@@ -804,7 +1031,7 @@ ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN
 COMMENT ON SCHEMA conduit IS
     'API pública do pg_conduit (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
     'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check(). '
-    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), diagnose(). '
+    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), concurrency(), audit_trail(), throughput(), reliability(), health_history(), anomalies(), alerts(), check_alerts(), schedules(), diagnose(). '
     'Data contracts: contracts, contract_results, check_contract().';
 COMMENT ON SCHEMA dag_engine IS
     'Interno do pg_conduit: metadados, execução e versionamento. Use o schema conduit; '
@@ -881,8 +1108,26 @@ COMMENT ON FUNCTION conduit.version_performance(TEXT) IS
     'Por versão do DAG: runs, taxa de sucesso e wall time médio e mediano.';
 COMMENT ON FUNCTION conduit.task_performance(TEXT) IS
     'Por task e versão, chunks somados na task lógica: wall (primeiro início → último fim) e trabalho (soma das durações).';
+COMMENT ON FUNCTION conduit.concurrency(TEXT, DATE) IS
+    'Linha do tempo da run (padrão: a última) e das filhas: tasks rodando, na fila e bloqueadas por dependência a cada transição.';
+COMMENT ON FUNCTION conduit.audit_trail(TEXT, DATE) IS
+    'Cada mudança de estado das tasks da run (padrão: a última) e das filhas, na ordem: tentativa e, na falha final, o erro.';
+COMMENT ON FUNCTION conduit.throughput(TEXT) IS
+    'Por dia: tasks, sucesso, wall, paralelismo médio, tasks por hora de wall, média de 7 dias e variação dia a dia.';
+COMMENT ON FUNCTION conduit.alerts(TEXT) IS
+    'Alertas disparados (saúde baixa, SLA, degradação contínua) para o DAG e os que ele dispara.';
+COMMENT ON FUNCTION conduit.check_alerts() IS
+    'Avalia agora as condições de alerta, grava e notifica (pg_notify); devolve quantos disparou. O pg_cron faz o mesmo a cada 5 min.';
+COMMENT ON FUNCTION conduit.schedules() IS
+    'Jobs do pg_cron de cada DAG com schedule e o de alertas: agenda, se está agendado e ativo, e a última execução.';
+COMMENT ON FUNCTION conduit.reliability(TEXT) IS
+    'Confiabilidade por semana (contra as 4 anteriores) e por mês (× SLA), só runs INCREMENTAL.';
+COMMENT ON FUNCTION conduit.health_history(TEXT) IS
+    'Sequências de dias saudáveis/degradados por task e versão; na sequência corrente, o bitmap dos últimos 32 dias.';
+COMMENT ON FUNCTION conduit.anomalies(TEXT) IS
+    'Duração fora do normal (z-score), volume fora do normal e incidentes classificados pela topologia.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT) IS
-    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, mermaid.';
+    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, mermaid.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT, TEXT) IS
     'O diagnóstico como texto: format ''json'' (indentado) ou ''markdown'' (uma tabela por seção e o Mermaid num bloco).';
 COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
