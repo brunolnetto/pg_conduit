@@ -925,6 +925,14 @@ the setting.
   or a file with `psql -f`).
 - Cycle-prevention logic is enforced by trigger (`trg_prevent_cycles`) to block circular dependencies.
 - Scheduling behavior depends on correct `pg_cron` environment/configuration.
+- **Replicas (hot standby):** orchestration runs on the primary only. On a replica, the
+  routines that write (`deploy`, `run`, `catchup`, `clear_run`, `reset_dag`, `trigger_dag`,
+  `check_alerts`, `set_layer`, `unset_layer`) fail at once with
+  `pg_conduit: este nó é uma réplica (somente leitura)`. Every query (`conduit.runs`,
+  `run_status`, `report`, `health`, `diagnose`, ...) works there and offloads the primary;
+  `conduit.diagnose` reports the node in `node` (`is_replica`, `replay_lag_s`).
+  pg_cron also runs jobs only on the primary: after a failover the jobs, replicated in
+  `cron.job`, run on the new primary.
 
 ---
 
