@@ -290,6 +290,12 @@ DECLARE
     v_tbl_rec     RECORD;
     v_layer_rec   RECORD;
     v_lin_rec     RECORD;
+    -- Conjuntos intermediários em memória (#74): tabelas temporárias não existem num
+    -- hot standby, e o Mermaid precisa rodar na réplica
+    v_topo        JSONB;
+    v_lin         JSONB;
+    v_tbl         JSONB;
+    v_role        JSONB;
     v_colors TEXT[] := ARRAY[
         'fill:#4a90d9,stroke:#2c6ea5,color:#fff',
         'fill:#7db87d,stroke:#4a8c4a,color:#fff',
@@ -311,26 +317,17 @@ BEGIN
     v_lines := array_append(v_lines, 'graph LR');
     v_lines := array_append(v_lines, '    %% ' || v_title);
 
-    DROP TABLE IF EXISTS _dag_mermaid_topo;
-    CREATE TEMP TABLE _dag_mermaid_topo (
-        task_name TEXT,
-        layer     INT,
-        sem_layer TEXT,
-        call_fn   TEXT,
-        proc_call TEXT,
-        deps      TEXT[]
-    ) ON COMMIT DROP;
-
     IF p_version_id IS NULL THEN
-        INSERT INTO _dag_mermaid_topo (task_name, layer, sem_layer, call_fn, proc_call, deps)
+        SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') INTO v_topo FROM (
         SELECT v.task_name, v.topological_layer,
                COALESCE(v.layer, 'ORCHESTRATION'),
                v.call_fn,
                v.procedure_call, v.dependencies
         FROM dag_engine.vw_topological_sort v
-        WHERE v.dag_name = p_dag_name;
+        WHERE v.dag_name = p_dag_name
+        ) x(task_name, layer, sem_layer, call_fn, proc_call, deps);
     ELSE
-        INSERT INTO _dag_mermaid_topo (task_name, layer, sem_layer, call_fn, proc_call, deps)
+        SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') INTO v_topo FROM (
         WITH RECURSIVE spec_tasks AS (
             SELECT elem->>'task_name'      AS task_name,
                    elem->>'call_fn'        AS call_fn,
@@ -360,24 +357,25 @@ BEGIN
                         spec_layer, dag_engine.fn_resolve_task_layer(call_fn), 'ORCHESTRATION'),
                call_fn, proc_call, deps
         FROM topo
-        GROUP BY task_name, spec_layer, call_fn, proc_call, deps;
+        GROUP BY task_name, spec_layer, call_fn, proc_call, deps
+        ) x(task_name, layer, sem_layer, call_fn, proc_call, deps);
     END IF;
 
-    SELECT MAX(layer) INTO v_max_layer FROM _dag_mermaid_topo;
+    SELECT MAX(layer) INTO v_max_layer FROM jsonb_to_recordset(v_topo) AS _dag_mermaid_topo(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[]);
     IF v_max_layer IS NULL THEN
         RETURN '-- Nenhuma tarefa encontrada para o DAG "' || p_dag_name || '"';
     END IF;
 
     FOR v_layer IN 0..v_max_layer LOOP
         v_lines := array_append(v_lines, '    subgraph WAVE_' || v_layer || '["⚡ Wave ' || v_layer || CASE WHEN v_layer = 0 THEN ' · Roots"' ELSE '"' END || ']');
-        FOR v_rec IN SELECT task_name FROM _dag_mermaid_topo WHERE layer = v_layer ORDER BY task_name LOOP
+        FOR v_rec IN SELECT task_name FROM jsonb_to_recordset(v_topo) AS _dag_mermaid_topo(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[]) WHERE layer = v_layer ORDER BY task_name LOOP
             v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
             v_lines := array_append(v_lines, '        ' || v_node_id || '["' || v_rec.task_name || '"]');
         END LOOP;
         v_lines := array_append(v_lines, '    end');
     END LOOP;
 
-    FOR v_rec IN SELECT task_name, deps FROM _dag_mermaid_topo WHERE array_length(deps, 1) > 0 ORDER BY task_name LOOP
+    FOR v_rec IN SELECT task_name, deps FROM jsonb_to_recordset(v_topo) AS _dag_mermaid_topo(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[]) WHERE array_length(deps, 1) > 0 ORDER BY task_name LOOP
         v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
         FOREACH v_dep IN ARRAY v_rec.deps LOOP
             v_dep_id := replace(replace(v_dep, '-', '_'), '.', '_');
@@ -386,41 +384,38 @@ BEGIN
     END LOOP;
 
     IF p_show_tables THEN
-        DROP TABLE IF EXISTS _dag_mermaid_lineage;
-        CREATE TEMP TABLE _dag_mermaid_lineage (
-            task_name TEXT, direction TEXT, tbl_fqn TEXT, tbl_nid TEXT, sem_layer TEXT
-        ) ON COMMIT DROP;
 
-        INSERT INTO _dag_mermaid_lineage (task_name, direction, tbl_fqn, tbl_nid, sem_layer)
+        SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') INTO v_lin FROM (
         SELECT t.task_name, tl.direction,
                tl.table_schema || '.' || tl.table_name,
                replace(tl.table_schema || '_' || tl.table_name, '.', '_'),
                t.sem_layer
-        FROM _dag_mermaid_topo t
+        FROM jsonb_to_recordset(v_topo) AS t(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[])
         CROSS JOIN LATERAL dag_engine.fn_table_lineage(COALESCE(
             t.call_fn,
             regexp_replace(t.proc_call, '^\s*(?:CALL|SELECT)\s+([^\s(]+)\s*\(.*$', '\1', 'i'))
-        ) tl;
+        ) tl
+        ) x(task_name, direction, tbl_fqn, tbl_nid, sem_layer);
 
         -- Cada tabela é declarada uma única vez: na camada da task que a escreve
         -- (ou, se só é lida, na primeira camada que a lê)
-        DROP TABLE IF EXISTS _dag_mermaid_tbl;
-        CREATE TEMP TABLE _dag_mermaid_tbl ON COMMIT DROP AS
+        SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') INTO v_tbl FROM (
         SELECT DISTINCT ON (tbl_nid) tbl_nid, tbl_fqn, sem_layer
-        FROM _dag_mermaid_lineage
+        FROM jsonb_to_recordset(v_lin) AS _dag_mermaid_lineage(task_name TEXT, direction TEXT, tbl_fqn TEXT, tbl_nid TEXT, sem_layer TEXT)
         WHERE sem_layer IS NOT NULL
-        ORDER BY tbl_nid, (direction = 'WRITE') DESC, sem_layer;
+        ORDER BY tbl_nid, (direction = 'WRITE') DESC, sem_layer
+        ) x;
 
-        FOR v_layer_rec IN SELECT DISTINCT sem_layer FROM _dag_mermaid_tbl ORDER BY sem_layer LOOP
+        FOR v_layer_rec IN SELECT DISTINCT sem_layer FROM jsonb_to_recordset(v_tbl) AS _dag_mermaid_tbl(tbl_nid TEXT, tbl_fqn TEXT, sem_layer TEXT) ORDER BY sem_layer LOOP
             v_lines := array_append(v_lines, '');
             v_lines := array_append(v_lines, '    subgraph ART_' || v_layer_rec.sem_layer || '["🥈 ' || v_layer_rec.sem_layer || '"]');
-            FOR v_tbl_rec IN SELECT tbl_nid, tbl_fqn FROM _dag_mermaid_tbl WHERE sem_layer = v_layer_rec.sem_layer ORDER BY tbl_nid LOOP
+            FOR v_tbl_rec IN SELECT tbl_nid, tbl_fqn FROM jsonb_to_recordset(v_tbl) AS _dag_mermaid_tbl(tbl_nid TEXT, tbl_fqn TEXT, sem_layer TEXT) WHERE sem_layer = v_layer_rec.sem_layer ORDER BY tbl_nid LOOP
                 v_lines := array_append(v_lines, '        ' || v_tbl_rec.tbl_nid || '[["' || v_tbl_rec.tbl_fqn || '"]]');
             END LOOP;
             v_lines := array_append(v_lines, '    end');
         END LOOP;
 
-        FOR v_rec IN SELECT DISTINCT task_name, tbl_nid, direction FROM _dag_mermaid_lineage ORDER BY 1, 2, 3 LOOP
+        FOR v_rec IN SELECT DISTINCT task_name, tbl_nid, direction FROM jsonb_to_recordset(v_lin) AS _dag_mermaid_lineage(task_name TEXT, direction TEXT, tbl_fqn TEXT, tbl_nid TEXT, sem_layer TEXT) ORDER BY 1, 2, 3 LOOP
             v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
             IF v_rec.direction = 'WRITE' THEN
                 v_lines := array_append(v_lines, '    ' || v_node_id || ' -.-> ' || v_rec.tbl_nid);
@@ -434,27 +429,27 @@ BEGIN
 
         -- Papel de cada tabela: escrita por alguma task → destino; só lida → fonte.
         -- Assim cada tabela vira um único nó.
-        DROP TABLE IF EXISTS _dag_mermaid_role;
-        CREATE TEMP TABLE _dag_mermaid_role ON COMMIT DROP AS
+        SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') INTO v_role FROM (
         SELECT tl.table_schema,
                tl.table_schema || '.' || tl.table_name                     AS fqn,
                replace(tl.table_schema || '_' || tl.table_name, '.', '_')  AS nid,
                CASE WHEN bool_or(tl.direction = 'WRITE') THEN 'TGT' ELSE 'SRC' END AS role
-        FROM _dag_mermaid_topo tp
+        FROM jsonb_to_recordset(v_topo) AS tp(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[])
         CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
-        GROUP BY tl.table_schema, tl.table_name;
+        GROUP BY tl.table_schema, tl.table_name
+        ) x;
 
         -- Subgraphs de fontes agrupadas por schema
         FOR v_layer_rec IN
             SELECT DISTINCT table_schema, 'SRC_' || upper(table_schema) AS sg_id
-            FROM _dag_mermaid_role WHERE role = 'SRC'
+            FROM jsonb_to_recordset(v_role) AS _dag_mermaid_role(table_schema TEXT, fqn TEXT, nid TEXT, role TEXT) WHERE role = 'SRC'
             ORDER BY table_schema
         LOOP
             v_lines := array_append(v_lines,
                 '    subgraph ' || v_layer_rec.sg_id ||
                 '["📥 ' || v_layer_rec.table_schema || '"]');
             FOR v_tbl_rec IN
-                SELECT fqn, nid FROM _dag_mermaid_role
+                SELECT fqn, nid FROM jsonb_to_recordset(v_role) AS _dag_mermaid_role(table_schema TEXT, fqn TEXT, nid TEXT, role TEXT)
                 WHERE role = 'SRC' AND table_schema = v_layer_rec.table_schema
                 ORDER BY fqn
             LOOP
@@ -468,14 +463,14 @@ BEGIN
         -- Subgraphs de destinos agrupados por schema
         FOR v_layer_rec IN
             SELECT DISTINCT table_schema, 'TGT_' || upper(table_schema) AS sg_id
-            FROM _dag_mermaid_role WHERE role = 'TGT'
+            FROM jsonb_to_recordset(v_role) AS _dag_mermaid_role(table_schema TEXT, fqn TEXT, nid TEXT, role TEXT) WHERE role = 'TGT'
             ORDER BY table_schema
         LOOP
             v_lines := array_append(v_lines,
                 '    subgraph ' || v_layer_rec.sg_id ||
                 '["📤 ' || v_layer_rec.table_schema || '"]');
             FOR v_tbl_rec IN
-                SELECT fqn, nid FROM _dag_mermaid_role
+                SELECT fqn, nid FROM jsonb_to_recordset(v_role) AS _dag_mermaid_role(table_schema TEXT, fqn TEXT, nid TEXT, role TEXT)
                 WHERE role = 'TGT' AND table_schema = v_layer_rec.table_schema
                 ORDER BY fqn
             LOOP
@@ -493,7 +488,7 @@ BEGIN
                 replace(tl.table_schema || '_' || tl.table_name, '.', '_') AS tbl_nid,
                 replace(replace(tp.task_name, '-', '_'), '.', '_')          AS task_nid,
                 tl.direction
-            FROM _dag_mermaid_topo tp
+            FROM jsonb_to_recordset(v_topo) AS tp(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[])
             CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
             ORDER BY tl.direction, task_nid, tbl_nid
         LOOP
@@ -511,16 +506,16 @@ BEGIN
             '    classDef src_tbl fill:#f8f9fa,stroke:#6c757d,color:#555,stroke-dasharray:4');
         v_lines := array_append(v_lines,
             '    classDef tgt_tbl fill:#e8f5e9,stroke:#4caf50,color:#1b5e20,stroke-width:2px');
-        SELECT string_agg(nid, ',' ORDER BY nid) INTO v_class_list FROM _dag_mermaid_role WHERE role = 'SRC';
+        SELECT string_agg(nid, ',' ORDER BY nid) INTO v_class_list FROM jsonb_to_recordset(v_role) AS _dag_mermaid_role(table_schema TEXT, fqn TEXT, nid TEXT, role TEXT) WHERE role = 'SRC';
         IF v_class_list IS NOT NULL THEN v_lines := array_append(v_lines, '    class ' || v_class_list || ' src_tbl'); END IF;
-        SELECT string_agg(nid, ',' ORDER BY nid) INTO v_class_list FROM _dag_mermaid_role WHERE role = 'TGT';
+        SELECT string_agg(nid, ',' ORDER BY nid) INTO v_class_list FROM jsonb_to_recordset(v_role) AS _dag_mermaid_role(table_schema TEXT, fqn TEXT, nid TEXT, role TEXT) WHERE role = 'TGT';
         IF v_class_list IS NOT NULL THEN v_lines := array_append(v_lines, '    class ' || v_class_list || ' tgt_tbl'); END IF;
 
     END IF;
 
     FOR v_layer IN 0..v_max_layer LOOP
         v_lines := array_append(v_lines, '    classDef wave' || v_layer || ' ' || v_colors[LEAST(v_layer + 1, array_length(v_colors, 1))]);
-        SELECT string_agg(replace(replace(task_name, '-', '_'), '.', '_'), ',') INTO v_class_list FROM _dag_mermaid_topo WHERE layer = v_layer;
+        SELECT string_agg(replace(replace(task_name, '-', '_'), '.', '_'), ',') INTO v_class_list FROM jsonb_to_recordset(v_topo) AS _dag_mermaid_topo(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[]) WHERE layer = v_layer;
         IF v_class_list IS NOT NULL THEN v_lines := array_append(v_lines, '    class ' || v_class_list || ' wave' || v_layer); END IF;
     END LOOP;
 
@@ -528,7 +523,7 @@ BEGIN
         v_lines := array_append(v_lines, '    classDef health_ok fill:#2ecc71,stroke:#27ae60,color:#000');
         v_lines := array_append(v_lines, '    classDef health_warn fill:#f39c12,stroke:#d68910,color:#000');
         v_lines := array_append(v_lines, '    classDef health_critical fill:#e74c3c,stroke:#cb4335,color:#fff');
-        FOR v_rec IN SELECT t.task_name, g.health_label FROM _dag_mermaid_topo t JOIN dag_medallion.gold_pipeline_health g ON g.dag_name = p_dag_name AND g.task_name = t.task_name LOOP
+        FOR v_rec IN SELECT t.task_name, g.health_label FROM jsonb_to_recordset(v_topo) AS t(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[]) JOIN dag_medallion.gold_pipeline_health g ON g.dag_name = p_dag_name AND g.task_name = t.task_name LOOP
             v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
             v_lines := array_append(v_lines, '    class ' || v_node_id || ' ' || CASE WHEN v_rec.health_label LIKE '%ANOMALIA%' THEN 'health_critical' WHEN v_rec.health_label LIKE '%MODERADO%' THEN 'health_warn' ELSE 'health_ok' END);
         END LOOP;
