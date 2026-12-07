@@ -145,7 +145,7 @@ chk_dados "depois de refazer"
 echo "▶ linhagem e camadas"
 check_eq "venda_dia: camada e quem escreve" "Gold|{cs_dag.agregar}" \
     "$($Q -c "SELECT layer || '|' || written_by::TEXT FROM conduit.table_layers WHERE table_schema = 'cs' AND table_name = 'venda_dia'")"
-check_eq "venda_raw lida por limpar; venda_limpa escrita por limpar e lida por agregar" "{cs_dag.limpar}|{cs_dag.limpar}|{cs_dag.agregar}" \
+check_eq "venda_raw lida por limpar; venda_limpa escrita por limpar e lida por agregar (e pelo DELETE de limpar)" "{cs_dag.limpar}|{cs_dag.limpar}|{cs_dag.agregar,cs_dag.limpar}" \
     "$($Q -c "SELECT (SELECT read_by::TEXT FROM conduit.table_layers WHERE table_schema = 'cs' AND table_name = 'venda_raw')
                     || '|' || (SELECT written_by::TEXT || '|' || read_by::TEXT FROM conduit.table_layers WHERE table_schema = 'cs' AND table_name = 'venda_limpa')")"
 check_eq "diagnose roda" "t" "$($Q -c "SELECT conduit.diagnose('cs_dag') ? 'task_performance'")"
