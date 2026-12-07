@@ -890,6 +890,89 @@ COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
 COMMENT ON FUNCTION conduit.report(TEXT) IS
     'Resumo de plantão da última run do DAG e dos DAGs que ele dispara: status, falhas, retries, '
     'breaches de SLA e anomalias (dag_semantic.rpt_oncall_handoff).';
+-- ------------------------------------------------------------------------------
+-- Camada das tabelas (#68): a camada de uma task no Mermaid é a da tabela que ela
+-- escreve. Propriedade da tabela, não do DAG (uma tabela Bronze serve a vários DAGs).
+-- ------------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION conduit.set_layer(layer TEXT, VARIADIC tables REGCLASS[])
+RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE
+    v_layer TEXT := initcap(lower(trim(set_layer.layer)));
+    v_t     REGCLASS;
+    v_sch   TEXT;
+    v_tab   TEXT;
+    v_old   TEXT;
+    v_n     INT := 0;
+BEGIN
+    IF v_layer IS NULL OR v_layer NOT IN ('Bronze', 'Silver', 'Gold', 'Semantic') THEN
+        RAISE EXCEPTION 'camada "%" inválida: use Bronze, Silver, Gold ou Semantic', set_layer.layer;
+    END IF;
+    FOREACH v_t IN ARRAY tables LOOP
+        SELECT n.nspname, c.relname INTO v_sch, v_tab
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = v_t;
+        SELECT r.layer INTO v_old FROM dag_engine.table_layer_registry r
+        WHERE r.table_schema = v_sch AND r.table_name = v_tab;
+        CONTINUE WHEN v_old IS NOT DISTINCT FROM v_layer;
+        INSERT INTO dag_engine.table_layer_registry (table_schema, table_name, layer)
+        VALUES (v_sch, v_tab, v_layer)
+        ON CONFLICT (table_schema, table_name) DO UPDATE SET layer = EXCLUDED.layer;
+        IF v_old IS NOT NULL THEN
+            RAISE NOTICE 'camada de %.%: % → %', v_sch, v_tab, v_old, v_layer;
+        END IF;
+        v_n := v_n + 1;
+    END LOOP;
+    RETURN v_n;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION conduit.unset_layer(VARIADIC tables REGCLASS[])
+RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE
+    v_n INT;
+BEGIN
+    DELETE FROM dag_engine.table_layer_registry r
+    USING pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.oid = ANY(tables) AND r.table_schema = n.nspname AND r.table_name = c.relname;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    RETURN v_n;
+END;
+$$;
+
+-- Tabelas com camada registrada ou escritas/lidas por alguma task ativa: quem escreve
+-- uma tabela sem camada aparece como ORCHESTRATION no Mermaid
+CREATE OR REPLACE VIEW conduit.table_layers AS
+WITH lineage AS (
+    SELECT t.dag_name, t.task_name, l.direction, l.table_schema, l.table_name
+    FROM dag_engine.tasks t
+    CROSS JOIN LATERAL dag_engine.fn_table_lineage(t.call_fn) l
+    WHERE t.call_fn IS NOT NULL
+),
+tabs AS (
+    SELECT table_schema, table_name FROM dag_engine.table_layer_registry
+    UNION
+    SELECT table_schema, table_name FROM lineage
+)
+SELECT
+    tb.table_schema,
+    tb.table_name,
+    r.layer,
+    (SELECT array_agg(DISTINCT l.dag_name || '.' || l.task_name ORDER BY l.dag_name || '.' || l.task_name)
+     FROM lineage l WHERE l.direction = 'WRITE'
+       AND (l.table_schema, l.table_name) = (tb.table_schema, tb.table_name)) AS written_by,
+    (SELECT array_agg(DISTINCT l.dag_name || '.' || l.task_name ORDER BY l.dag_name || '.' || l.task_name)
+     FROM lineage l WHERE l.direction = 'READ'
+       AND (l.table_schema, l.table_name) = (tb.table_schema, tb.table_name)) AS read_by
+FROM tabs tb
+LEFT JOIN dag_engine.table_layer_registry r USING (table_schema, table_name)
+ORDER BY tb.table_schema, tb.table_name;
+
+COMMENT ON FUNCTION conduit.set_layer(TEXT, REGCLASS[]) IS
+    'Define a camada (Bronze, Silver, Gold, Semantic) das tabelas; avisa quando muda e devolve quantas mudaram.';
+COMMENT ON FUNCTION conduit.unset_layer(REGCLASS[]) IS
+    'Remove a camada registrada das tabelas; devolve quantas tinham.';
+COMMENT ON VIEW conduit.table_layers IS
+    'Tabelas com camada registrada ou tocadas por tasks ativas: camada (NULL = sem registro), quem escreve e quem lê.';
+
 COMMENT ON FUNCTION conduit.lineage_check(TEXT) IS
     'Confere as dependencies do DAG ativo com as tabelas que as rotinas leem e escrevem. '
     'MISSING_DEPENDENCY: a task lê uma tabela escrita por outra task do DAG sem depender dela; '

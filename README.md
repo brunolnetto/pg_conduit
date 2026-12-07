@@ -259,6 +259,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Backfill a range (inclusive) | `CALL conduit.catchup(dag_name, date_from, date_to, show_progress => false, version_id => NULL)` |
 | Remove one run to reprocess it | `CALL conduit.clear_run(dag_name, run_date)` |
 | Remove all state of one DAG | `CALL conduit.reset_dag(dag_name)` |
+| Set the layer of tables (diagrams; a task takes the layer of the table it writes) | `SELECT conduit.set_layer('Gold', 'sales.daily', ...)`, `conduit.unset_layer(...)` |
 | Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
 | Report rows processed, from inside a task | `PERFORM conduit.report_rows(n)` |
 | Run date, from inside a task (error outside a run) | `conduit.run_date()` |
@@ -281,6 +282,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations) |
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
 | `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `diff`, `contracts`, `lineage`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
+| `conduit.table_layers` | tables with a registered layer or touched by active tasks: layer (NULL = not registered), tasks that write and read each one |
 | `conduit.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
 | `conduit.contract_results` | every contract check of every run: status, failing rows, detail |
 | `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
@@ -324,7 +326,7 @@ SELECT * FROM conduit.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 | `tasks[].call_args` | when omitted, resolved from the routine's arity: `["$1"]` (the run date) if it accepts one argument, `[]` if it accepts only zero (a `WARNING` flags a single non-date parameter). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
 | `tasks[].dependencies` | names of tasks of the same DAG |
 | `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
-| `tasks[].layer` | layer shown in the diagrams (`conduit.mermaid`, `vw_topological_sort`). Precedence, the same for the active version and historical ones: `layer` → the layer of the table the task writes (`dag_engine.table_layer_registry`) → `ORCHESTRATION`. `Bronze`/`Silver`/`Gold`/`Semantic` are matched case-insensitively; other values are kept as written. Set it only to override the registry. `medallion_layer` is a deprecated synonym (accepted with a `WARNING`; both with different values is an error) |
+| `tasks[].layer` | layer shown in the diagrams (`conduit.mermaid`, `vw_topological_sort`). Precedence, the same for the active version and historical ones: `layer` → the layer of the table the task writes (`conduit.set_layer`) → `ORCHESTRATION`. `Bronze`/`Silver`/`Gold`/`Semantic` are matched case-insensitively; other values are kept as written. Set it only to override the registry. `medallion_layer` is a deprecated synonym (accepted with a `WARNING`; both with different values is an error) |
 | `tasks[].chunk_config` | `{"buckets" (2–64, default 4), "method": "hash" \| "range" (default)}`: the task runs as N parallel chunks. The routine filters its own rows with `conduit.in_chunk(<column>)` (`hash`) or `<timestamp> <@ conduit.chunk_window()` (`range`), see [Chunking](#chunking). The older form still works: `$chunk_filter` (needs `"column"`) or `$range_start`/`$range_end` in `call_args` |
 
 #### Writing the manifest in SQL
