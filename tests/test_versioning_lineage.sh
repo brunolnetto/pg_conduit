@@ -51,10 +51,9 @@ LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t_versioning.scratch (d) SELECT d FROM 
 CREATE PROCEDURE t_versioning.noop(p DATE)
 LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; END $$;
 
-INSERT INTO dag_engine.table_layer_registry (table_schema, table_name, layer) VALUES
-    ('t_versioning', 'raw',    'Bronze'),
-    ('t_versioning', 'silver', 'Silver'),
-    ('t_versioning', 'gold',   'Gold');
+SELECT conduit.set_layer('Bronze', 't_versioning.raw');
+SELECT conduit.set_layer('Silver', 't_versioning.silver');
+SELECT conduit.set_layer('Gold',   't_versioning.gold');
 SQL
 
 # ------------------------------------------------------------------------------
@@ -383,23 +382,34 @@ if [[ $RC -eq 0 ]] && grep -q 'WARNING:.*t_versioning.nao_existe não encontrada
     pass "fn_extract_tables_from_proc: rotina inexistente → WARNING e 0 linhas (sem ERROR)"
 else fail "fn_extract_tables_from_proc: rotina inexistente → WARNING e 0 linhas (sem ERROR)" "$OUT"; fi
 
-section "fn_resolve_task_layer / table_layer_registry"
+section "fn_resolve_task_layer / conduit.set_layer"
 expect_value "camada inferida pelo alvo de escrita" "Bronze|Silver|Gold" \
     "SELECT dag_engine.fn_resolve_task_layer('t_versioning.bronze') || '|' || dag_engine.fn_resolve_task_layer('t_versioning.to_silver')
             || '|' || dag_engine.fn_resolve_task_layer('t_versioning.to_gold')"
 expect_value "Gold tem precedência sobre Silver" "Gold" "SELECT dag_engine.fn_resolve_task_layer('t_versioning.to_both')"
-sql "INSERT INTO dag_engine.table_layer_registry VALUES ('t_versioning', 'scratch', 'Semantic')" >/dev/null
+sql "SELECT conduit.set_layer('semantic', 't_versioning.scratch')" >/dev/null
 expect_value "tabela registrada como Semantic → Semantic" "Semantic" \
     "SELECT dag_engine.fn_resolve_task_layer('t_versioning.unregistered')"
-sql "DELETE FROM dag_engine.table_layer_registry WHERE table_schema = 't_versioning' AND table_name = 'scratch'" >/dev/null
+expect_value "unset_layer devolve quantas tinham camada" "1|0" \
+    "SELECT conduit.unset_layer('t_versioning.scratch') || '|' || conduit.unset_layer('t_versioning.scratch')"
 expect_value "tabela fora do registry / sem escrita → NULL" "t|t" \
     "SELECT dag_engine.fn_resolve_task_layer('t_versioning.unregistered') IS NULL, dag_engine.fn_resolve_task_layer('t_versioning.noop') IS NULL"
-sql "DELETE FROM dag_engine.table_layer_registry WHERE table_schema = 't_versioning' AND table_name = 'raw'" >/dev/null
+sql "SELECT conduit.unset_layer('t_versioning.raw')" >/dev/null
 expect_value "registry consultado em tempo real (tabela removida → NULL)" "t" \
     "SELECT dag_engine.fn_resolve_task_layer('t_versioning.bronze') IS NULL"
-sql "INSERT INTO dag_engine.table_layer_registry VALUES ('t_versioning', 'raw', 'Bronze')" >/dev/null
-expect_error "registry aceita só camadas conhecidas" 'table_layer_registry_layer_check' \
-    "INSERT INTO dag_engine.table_layer_registry VALUES ('t_versioning', 'scratch', 'Platinum')"
+sql "SELECT conduit.set_layer('Bronze', 't_versioning.raw')" >/dev/null
+expect_error "set_layer aceita só camadas conhecidas" 'camada "Platinum" inválida' \
+    "SELECT conduit.set_layer('Platinum', 't_versioning.scratch')"
+expect_error "set_layer recusa tabela inexistente" 'relation "t_versioning.nao_existe" does not exist' \
+    "SELECT conduit.set_layer('Gold', 't_versioning.nao_existe')"
+expect_value "set_layer sem mudança devolve 0; com mudança conta só as que mudaram" "0|1" \
+    "SET client_min_messages = warning; SELECT conduit.set_layer('Bronze', 't_versioning.raw') || '|' || conduit.set_layer('Gold', 't_versioning.raw', 't_versioning.gold')"
+out=$(sql "SELECT conduit.set_layer('Bronze', 't_versioning.raw')" 2>&1)
+if grep -q 'camada de t_versioning.raw: Gold → Bronze' <<<"$out"; then pass "mudança de camada avisa a anterior e a nova"
+else fail "mudança de camada avisa a anterior e a nova" "$out"; fi
+expect_value "table_layers: camada registrada e tabela escrita sem camada" "Bronze|-" \
+    "SELECT (SELECT layer FROM conduit.table_layers WHERE table_schema = 't_versioning' AND table_name = 'raw')
+         || '|' || COALESCE((SELECT layer FROM conduit.table_layers WHERE table_schema = 't_versioning' AND table_name = 'scratch'), '-')"
 
 # ------------------------------------------------------------------------------
 section "vw_topological_sort"

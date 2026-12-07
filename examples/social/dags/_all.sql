@@ -28,10 +28,10 @@ CALL conduit.reset_dag('social_recomendacoes');
 \ir recomendacoes.sql
 \ir diario.sql
 
-INSERT INTO dag_engine.table_layer_registry VALUES
-    ('social', 'grafo_vertices',       'Silver'),
-    ('social', 'grafo_arestas',        'Silver'),
-    ('social', 'influenciadores',      'Gold'),
-    ('social', 'recomendacoes_amigos', 'Gold'),
-    ('social', 'sugestoes_conexao',    'Gold')
-ON CONFLICT DO NOTHING;
+SELECT conduit.set_layer('Silver',
+    'social.grafo_vertices',
+    'social.grafo_arestas');
+SELECT conduit.set_layer('Gold',
+    'social.influenciadores',
+    'social.recomendacoes_amigos',
+    'social.sugestoes_conexao');

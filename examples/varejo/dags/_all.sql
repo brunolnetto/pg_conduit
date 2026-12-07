@@ -33,24 +33,26 @@ CALL conduit.reset_dag('varejo_engajamento');
 \ir diario.sql
 
 -- Camada de cada tabela (linhagem e diagramas Mermaid)
-INSERT INTO dag_engine.table_layer_registry VALUES
-    ('varejo', 'origem_cliente',              'Bronze'),
-    ('varejo', 'origem_produto',              'Bronze'),
-    ('varejo', 'origem_venda',                'Bronze'),
-    ('varejo', 'cliente_snapshot_diario',     'Silver'),
-    ('varejo', 'dim_cliente_type1',           'Silver'),
-    ('varejo', 'dim_cliente_type2',           'Silver'),
-    ('varejo', 'dim_produto_type3',           'Silver'),
-    ('varejo', 'fato_vendas',                 'Silver'),
-    ('varejo', 'fct_atividade_acum',          'Silver'),
-    ('varejo', 'fct_vendas_mensal_array',     'Silver'),
-    ('varejo', 'fct_metricas_diarias',        'Gold'),
-    ('engajamento', 'usuarios_dim',                 'Silver'),
-    ('engajamento', 'usuarios_atividade_fato',      'Silver'),
-    ('engajamento', 'usuarios_atividade_acumulada', 'Silver'),
-    ('engajamento', 'engajamento_diario',           'Gold'),
-    ('dag_semantic', 'rpt_oncall_handoff',       'Semantic'),
-    ('dag_semantic', 'rpt_weekly_reliability',   'Semantic'),
-    ('dag_semantic', 'rpt_monthly_sla_delivery', 'Semantic'),
-    ('dag_semantic', 'rpt_version_impact',       'Semantic')
-ON CONFLICT DO NOTHING;
+SELECT conduit.set_layer('Bronze',
+    'varejo.origem_cliente',
+    'varejo.origem_produto',
+    'varejo.origem_venda');
+SELECT conduit.set_layer('Silver',
+    'varejo.cliente_snapshot_diario',
+    'varejo.dim_cliente_type1',
+    'varejo.dim_cliente_type2',
+    'varejo.dim_produto_type3',
+    'varejo.fato_vendas',
+    'varejo.fct_atividade_acum',
+    'varejo.fct_vendas_mensal_array',
+    'engajamento.usuarios_dim',
+    'engajamento.usuarios_atividade_fato',
+    'engajamento.usuarios_atividade_acumulada');
+SELECT conduit.set_layer('Gold',
+    'varejo.fct_metricas_diarias',
+    'engajamento.engajamento_diario');
+SELECT conduit.set_layer('Semantic',
+    'dag_semantic.rpt_oncall_handoff',
+    'dag_semantic.rpt_weekly_reliability',
+    'dag_semantic.rpt_monthly_sla_delivery',
+    'dag_semantic.rpt_version_impact');

@@ -26,6 +26,8 @@ END;
 $$;
 
 -- Mapeia linhagem e classifica direção (READ/WRITE) com validação contra pg_class
+-- conduit.table_layers (engine/13) lê fn_table_lineage: sai antes e é recriada lá
+DROP VIEW IF EXISTS conduit.table_layers;
 DROP FUNCTION IF EXISTS dag_engine.fn_table_lineage(TEXT);
 CREATE OR REPLACE FUNCTION dag_engine.fn_table_lineage(
     p_proc_name TEXT
