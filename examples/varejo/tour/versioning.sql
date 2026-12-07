@@ -59,6 +59,12 @@ SELECT * FROM conduit.diff_versions('varejo_vendas');
 -- Runs por versão: quantas, sucesso e wall time (separa estrutura de volume)
 SELECT * FROM conduit.version_performance('varejo_vendas');
 
+-- Impacto da versão nova sobre cada task, contra a anterior (só runs INCREMENTAL;
+-- com uma run por versão o sinal é indicativo)
+SELECT dag_name, task_name, version, prev_version, executions, success_rate_delta,
+       wall_ms, wall_ms_delta, p95_ms_delta, signal
+FROM conduit.version_impact('varejo_vendas') WHERE prev_version IS NOT NULL;
+
 -- Diagrama Mermaid da topologia ativa (com health overlay)
 -- Copie a saída e cole em https://mermaid.live para visualizar interativamente
 SELECT conduit.mermaid('varejo_vendas');

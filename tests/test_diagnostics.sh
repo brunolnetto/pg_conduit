@@ -145,6 +145,11 @@ expect_true "rpt_version_impact: effective_exec_ms é o wall da task lógica, co
      FROM dag_semantic.rpt_version_impact i
      JOIN conduit.task_performance('dg_tp') p ON p.task_name = i.task_name AND p.version = i.version_tag
      WHERE i.dag_name = 'dg_tp'"
+expect_value "version_impact: a versão nova contra a anterior, wall igual ao de rpt_version_impact" "v1.2.0:v1.0.0:2|true" \
+    "SELECT (SELECT version || ':' || prev_version || ':' || chunk_count FROM conduit.version_impact('dg_tp') ORDER BY deployed_at DESC LIMIT 1)
+         || '|' || (SELECT bool_and(v.wall_ms IS NOT DISTINCT FROM i.effective_exec_ms) FROM conduit.version_impact('dg_tp') v
+                    JOIN dag_semantic.rpt_version_impact i ON i.dag_name = v.dag_name AND i.task_name = v.task_name AND i.version_tag = v.version)"
+expect_error "conduit.version_impact('dg_nada')" 'DAG "dg_nada" não encontrado' "SELECT * FROM conduit.version_impact('dg_nada')"
 expect_value "orquestrador: só as tasks dele (a de um filho é a chamada trigger)" "dg_orch" \
     "$(only_dags "conduit.task_performance('dg_orch')")"
 expect_error "conduit.task_performance('dg_nada')" 'DAG "dg_nada" não encontrado' "SELECT * FROM conduit.task_performance('dg_nada')"
@@ -203,7 +208,7 @@ expect_value "versions: geração, versão pai e runs de cada versão" "v1.0.0:0
 
 section "conduit.diagnose"
 expect_value "JSON com uma chave por seção" \
-    "alerts,anomalies,audit_trail,concurrency,contracts,dag,dag_name,diff,generated_at,health,health_history,lineage,mermaid,reliability,report,run_profile,task_performance,throughput,version_performance" \
+    "alerts,anomalies,audit_trail,concurrency,contracts,dag,dag_name,diff,generated_at,health,health_history,lineage,mermaid,reliability,report,run_profile,task_performance,throughput,version_impact,version_performance" \
     "SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_object_keys(conduit.diagnose('dg_orch')) k"
 expect_true "cada seção traz as linhas da função de origem" \
     "SELECT d->'report' = (SELECT jsonb_agg(to_jsonb(x)) FROM conduit.report('dg_orch') x)
@@ -225,7 +230,7 @@ expect_true "format json: o mesmo documento, indentado" \
         AND conduit.diagnose('dg_orch', 'json') LIKE E'{\\n%'"
 MD=$(value "SELECT conduit.diagnose('dg_orch', 'markdown')")
 expect_value "markdown: título e uma seção por chave, na ordem do documento" \
-    "# Diagnóstico de \`dg_orch\`|## DAG|## Resumo de plantão da última run|## Perfil da última run|## Saúde por task|## Desempenho por versão|## Desempenho por task e versão (chunks somados)|## O que mudou na última versão|## Data contracts da última run|## dependencies × linhagem de tabelas|## Concorrência e fila da última run|## Trilha de auditoria da última run|## Throughput por dia|## Confiabilidade por semana e por mês|## Histórico de saúde por task|## Anomalias de duração e volume, e incidentes|## Alertas disparados|## Topologia" \
+    "# Diagnóstico de \`dg_orch\`|## DAG|## Resumo de plantão da última run|## Perfil da última run|## Saúde por task|## Desempenho por versão|## Desempenho por task e versão (chunks somados)|## Impacto de cada versão por task|## O que mudou na última versão|## Data contracts da última run|## dependencies × linhagem de tabelas|## Concorrência e fila da última run|## Trilha de auditoria da última run|## Throughput por dia|## Confiabilidade por semana e por mês|## Histórico de saúde por task|## Anomalias de duração e volume, e incidentes|## Alertas disparados|## Topologia" \
     "SELECT string_agg(l, '|' ORDER BY i) FROM unnest(string_to_array(\$md\$$MD\$md\$, E'\\n')) WITH ORDINALITY u(l, i) WHERE l LIKE '#%'"
 if grep -qx '| dag_name | task_name | status | attempt | start_offset_ms | queue_wait_ms | duration_ms | rows_processed | sla_status | anomaly |' <<<"$MD" \
    && grep -q '^| dg_c1 | dg_c1_a | SUCCESS | 1 | ' <<<"$MD" \

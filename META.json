@@ -2,7 +2,7 @@
    "name": "pg_conduit",
    "abstract": "DAG orchestration engine in native PostgreSQL",
    "description": "Orchestrates DAGs of SQL procedures inside PostgreSQL: versioned JSON manifests, dependencies, retries, schedules (pg_cron), parallel workers over dblink, DAGs of DAGs, catchup/backfill, data contracts and Medallion-style observability (bronze/silver/gold) with SLA analytics.",
-   "version": "1.0.0",
+   "version": "0.1.0",
    "maintainer": "Bruno Peixoto",
    "license": "mit",
    "provides": {
@@ -10,13 +10,13 @@
          "abstract": "DAG orchestration engine in native PostgreSQL",
          "file": "pg_conduit.sql",
          "docfile": "README.md",
-         "version": "1.0.0"
+         "version": "0.1.0"
       }
    },
    "prereqs": {
       "runtime": {
          "requires": {
-            "PostgreSQL": "15.0.0",
+            "PostgreSQL": "14.0.0",
             "dblink": 0,
             "plpgsql": 0
          },
@@ -50,5 +50,5 @@
       "data contracts",
       "observability"
    ],
-   "release_status": "stable"
+   "release_status": "testing"
 }
