@@ -108,7 +108,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 ## Prerequisites
 
 - Docker + Docker Compose (the bundled `Dockerfile` provides everything below), or
-- PostgreSQL 15+ with:
+- PostgreSQL 14+ with:
   - `dblink` (required: async task workers)
   - `pg_cron` (optional: automatic scheduling; without it, DAGs run only when called)
 
@@ -847,7 +847,7 @@ KEEP_DB=1 tests/run.sh                 # keep the test database for inspection
 ```
 
 CI (`.github/workflows/tests.yml`) runs `validate_all.sh` — examples plus the engine suite
-and its coverage gate — on PostgreSQL 15 and 16 for every pull request.
+and its coverage gate — on PostgreSQL 14, 15 and 16 for every pull request.
 
 `tests/test_cron.sh` (scheduling: job registered, updated and removed with the manifest's
 `schedule`) is skipped unless `pg_cron` is installed in the test database, which requires

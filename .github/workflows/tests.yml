@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["15", "16"]
+        postgres: ["14", "15", "16"]
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}
@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["15", "16"]
+        postgres: ["14", "15", "16"]
     env:
       PGUSER: postgres
       PSQL: psql -U postgres -d postgres
