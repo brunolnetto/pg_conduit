@@ -208,7 +208,7 @@ expect_value "versions: geração, versão pai e runs de cada versão" "v1.0.0:0
 
 section "conduit.diagnose"
 expect_value "JSON com uma chave por seção" \
-    "alerts,anomalies,audit_trail,concurrency,contracts,dag,dag_name,diff,generated_at,health,health_history,lineage,mermaid,reliability,report,run_profile,task_performance,throughput,version_impact,version_performance" \
+    "alerts,anomalies,audit_trail,concurrency,contracts,dag,dag_name,diff,generated_at,health,health_history,lineage,mermaid,node,reliability,report,run_profile,task_performance,throughput,version_impact,version_performance" \
     "SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_object_keys(conduit.diagnose('dg_orch')) k"
 expect_true "cada seção traz as linhas da função de origem" \
     "SELECT d->'report' = (SELECT jsonb_agg(to_jsonb(x)) FROM conduit.report('dg_orch') x)

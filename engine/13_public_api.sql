@@ -19,12 +19,28 @@
 
 CREATE SCHEMA IF NOT EXISTS conduit;
 
+-- Réplicas (#74): num hot standby as rotinas que escrevem falhariam no meio do caminho
+-- com o erro genérico de transação somente leitura. Esta guarda, no início de cada uma,
+-- falha antes com uma mensagem clara. As de leitura (runs, report, diagnose...) rodam
+-- normalmente na réplica. dag_engine.test_as_replica = on simula uma réplica (testes).
+CREATE OR REPLACE FUNCTION dag_engine.fn_assert_primary(p_routine TEXT)
+RETURNS VOID LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF pg_is_in_recovery() OR current_setting('dag_engine.test_as_replica', true) = 'on' THEN
+        RAISE EXCEPTION 'pg_conduit: este nó é uma réplica (somente leitura); execute % no primário', p_routine
+            USING ERRCODE = 'read_only_sql_transaction',
+                  HINT = 'Consultas (conduit.runs, conduit.report, conduit.diagnose...) funcionam na réplica.';
+    END IF;
+END;
+$$;
+
 -- ------------------------------------------------------------------------------
 -- Ações
 -- ------------------------------------------------------------------------------
 CREATE OR REPLACE PROCEDURE conduit.deploy(spec JSONB, summary TEXT DEFAULT NULL)
 LANGUAGE plpgsql AS $$
 BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.deploy');
     CALL dag_engine.proc_deploy_dag(spec, summary);
 END;
 $$;
@@ -37,6 +53,7 @@ CREATE OR REPLACE PROCEDURE conduit.run(
 )
 LANGUAGE plpgsql AS $$
 BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.run');
     CALL dag_engine.proc_run_dag(dag_name, run_date, show_progress, 'INCREMENTAL', raise_on_failure);
 END;
 $$;
@@ -50,6 +67,7 @@ CREATE OR REPLACE PROCEDURE conduit.catchup(
 )
 LANGUAGE plpgsql AS $$
 BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.catchup');
     CALL dag_engine.proc_catchup(dag_name, date_from, date_to, show_progress, version_id);
 END;
 $$;
@@ -57,6 +75,7 @@ $$;
 CREATE OR REPLACE PROCEDURE conduit.clear_run(dag_name TEXT, run_date DATE, show_progress BOOLEAN DEFAULT FALSE)
 LANGUAGE plpgsql AS $$
 BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.clear_run');
     CALL dag_engine.proc_clear_run(dag_name, run_date, show_progress);
 END;
 $$;
@@ -64,6 +83,7 @@ $$;
 CREATE OR REPLACE PROCEDURE conduit.reset_dag(dag_name TEXT, show_progress BOOLEAN DEFAULT FALSE)
 LANGUAGE plpgsql AS $$
 BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.reset_dag');
     CALL dag_engine.proc_reset_dag(dag_name, show_progress);
 END;
 $$;
@@ -88,6 +108,7 @@ DECLARE
     v_conn     TEXT := 'conduit_trigger_' || pg_backend_pid();
     v_err      TEXT;
 BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.trigger_dag');
     IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions v WHERE v.dag_name = v_dag AND v.is_active) THEN
         RAISE EXCEPTION 'DAG "%" não encontrado', v_dag USING HINT = 'Consulte conduit.dags.';
     END IF;
@@ -799,7 +820,10 @@ $$;
 
 -- Avalia as condições de alerta agora (o que o job dag_alert_check faz a cada 5 min)
 CREATE OR REPLACE FUNCTION conduit.check_alerts()
-RETURNS INT LANGUAGE sql AS $$ SELECT dag_engine.fn_check_alerts() $$;
+RETURNS INT LANGUAGE sql AS $$
+    SELECT dag_engine.fn_assert_primary('conduit.check_alerts');
+    SELECT dag_engine.fn_check_alerts();
+$$;
 
 -- Agendamentos: o job de cada DAG com schedule e o de alertas. Sem pg_cron, os
 -- schedules aparecem com scheduled = false (o motor não agenda sem ele).
@@ -959,6 +983,12 @@ BEGIN
     SELECT jsonb_build_object(
         'dag_name',            v_dag,
         'generated_at',        now(),
+        -- Nó que respondeu (#74): numa réplica, os dados têm a defasagem de replicação
+        'node',                jsonb_build_object(
+                                   'is_replica',     pg_is_in_recovery(),
+                                   'last_replay_at', CASE WHEN pg_is_in_recovery() THEN pg_last_xact_replay_timestamp() END,
+                                   'replay_lag_s',   CASE WHEN pg_is_in_recovery() THEN
+                                       round(extract(epoch FROM now() - pg_last_xact_replay_timestamp())::NUMERIC, 1) END),
         'dag',                 (SELECT to_jsonb(d) FROM conduit.dags d WHERE d.dag_name = v_dag),
         'report',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.report(v_dag) x),
         'run_profile',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.run_profile(v_dag) x),
@@ -1016,6 +1046,10 @@ BEGIN
 
     v_out := format(E'# Diagnóstico de `%s`\n\nGerado em %s.\n',
                     diagnose.dag_name, to_char((v_doc->>'generated_at')::TIMESTAMPTZ, 'YYYY-MM-DD HH24:MI:SS TZ'));
+    IF (v_doc#>>'{node,is_replica}')::BOOLEAN THEN
+        v_out := v_out || format(E'\nGerado numa réplica: dados com %s s de defasagem de replicação.\n',
+                                 COALESCE(v_doc#>>'{node,replay_lag_s}', '?'));
+    END IF;
     FOR s IN SELECT * FROM dag_engine.fn_diagnose_sections() ORDER BY ord LOOP
         v_out := v_out || format(E'\n## %s\n\n', s.title);
         IF s.section = 'mermaid' THEN
@@ -1172,6 +1206,7 @@ DECLARE
     v_moved TEXT[] := '{}';   -- schema.tabela cuja camada mudou
     v_dags  TEXT;
 BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.set_layer');
     IF v_layer IS NULL OR v_layer NOT IN ('Bronze', 'Silver', 'Gold', 'Semantic') THEN
         RAISE EXCEPTION 'camada "%" inválida: use Bronze, Silver, Gold ou Semantic', set_layer.layer;
     END IF;
@@ -1212,6 +1247,7 @@ RETURNS INT LANGUAGE plpgsql AS $$
 DECLARE
     v_n INT;
 BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.unset_layer');
     DELETE FROM dag_engine.table_layer_registry r
     USING pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE c.oid = ANY(tables) AND r.table_schema = n.nspname AND r.table_name = c.relname;

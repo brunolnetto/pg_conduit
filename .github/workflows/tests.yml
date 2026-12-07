@@ -40,6 +40,17 @@ jobs:
           grep -B1 -A8 "❌" validation_log.txt | head -n 200
           tail -n 60 validation_log.txt
 
+  # Primário + hot standby (#74): na réplica, escrita falha com a mensagem do
+  # pg_conduit, leitura funciona e conduit.diagnose informa a defasagem.
+  replica:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Primary + standby
+        run: PG_IMAGE=postgres:16 ./ci/topologies/replica.sh
+
   # Extensão (#50): make install, a suíte inteira contra CREATE EXTENSION (com DROP
   # EXTENSION no fim), upgrade de versão anterior + pg_dump/restore, e o pacote do PGXN
   # (pgxn-bundle) instalado com o cliente pgxn num banco limpo.
