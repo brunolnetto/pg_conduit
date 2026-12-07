@@ -137,6 +137,14 @@ expect_true "wall = primeiro início → último fim; trabalho = soma das duraç
      FROM conduit.task_performance('dg_tp') p, conduit.runs r JOIN dag_engine.task_instances ti USING (run_id)
      WHERE p.version = 'v1.2.0' AND r.dag_name = 'dg_tp' AND r.run_date = '2024-04-04'
      GROUP BY p.avg_wall_ms, p.avg_work_ms"
+# rpt_version_impact arredonda para 2 casas e task_performance para 1: comparar com
+# round(x, 1) arredonda duas vezes (12,349 → 12,35 → 12,4 contra 12,3); tolera essa diferença
+expect_true "rpt_version_impact: effective_exec_ms é o wall da task lógica, como task_performance (#62)" \
+    "SELECT bool_and(abs(i.effective_exec_ms - p.avg_wall_ms) < 0.06 AND abs(i.avg_work_ms - p.avg_work_ms) < 0.06)
+            AND count(*) = 2 AND max(i.chunk_count) = 2
+     FROM dag_semantic.rpt_version_impact i
+     JOIN conduit.task_performance('dg_tp') p ON p.task_name = i.task_name AND p.version = i.version_tag
+     WHERE i.dag_name = 'dg_tp'"
 expect_value "orquestrador: só as tasks dele (a de um filho é a chamada trigger)" "dg_orch" \
     "$(only_dags "conduit.task_performance('dg_orch')")"
 expect_error "conduit.task_performance('dg_nada')" 'DAG "dg_nada" não encontrado' "SELECT * FROM conduit.task_performance('dg_nada')"

@@ -290,9 +290,14 @@ ORDER BY mr.dag_name, mr.mes_referencia DESC;
 -- ============================================================
 -- SEMANTIC 4: Version Impact — impacto de cada deploy (rollup por logical task)
 -- ============================================================
--- Grain: 1 linha por (logical_task_name, version_tag).
--- Chunks são colapsados para a task pai: wall time = chunk mais lento (MAX).
--- avg_exec_ms = AVG(duration_ms) puro — sem envolvimento de queue_wait_ms.
+-- Grain: 1 linha por (logical_task_name, version_tag). Só runs INCREMENTAL, como o
+-- resto da camada semântica: um backfill tem outro volume e misturaria o sinal de
+-- regressão (conduit.task_performance conta todas as runs). Chunks colapsados na task pai:
+--   avg_exec_ms       = média de duração do chunk mais lento (execução pura, sem fila);
+--   effective_exec_ms = wall médio da task lógica por run, do primeiro início ao último
+--                       fim dos chunks (o que a run espera); só runs em que todos os
+--                       pedaços terminaram em SUCCESS (#62);
+--   avg_work_ms       = soma média das durações dos pedaços (o trabalho total).
 DROP VIEW IF EXISTS dag_semantic.rpt_version_impact;
 CREATE OR REPLACE VIEW dag_semantic.rpt_version_impact AS
 WITH version_stats AS (
@@ -302,6 +307,7 @@ WITH version_stats AS (
         f.task_name,
         regexp_replace(f.task_name, '_chunk_\d+$', '')                  AS logical_task_name,
         f.task_name ~ '_chunk_\d+$'                                     AS is_chunk,
+        dv.version_id,
         dv.version_tag,
         dv.deployed_at,
         dv.change_summary,
@@ -322,16 +328,35 @@ WITH version_stats AS (
     JOIN dag_engine.dag_runs dr     ON dr.run_id    = f.run_id
     JOIN dag_engine.dag_versions dv ON dv.version_id = dr.version_id
     WHERE f.run_type = 'INCREMENTAL'
-    GROUP BY dr.dag_name, f.task_name, dv.version_tag, dv.deployed_at, dv.change_summary
+    GROUP BY dr.dag_name, f.task_name, dv.version_id, dv.version_tag, dv.deployed_at, dv.change_summary
+),
+per_run AS (
+    -- Grain: run × task lógica — wall e trabalho dos pedaços daquela run
+    SELECT
+        dr.dag_name,
+        dr.version_id,
+        regexp_replace(f.task_name, '_chunk_\d+$', '')                 AS logical_task_name,
+        BOOL_AND(f.final_status = 'SUCCESS')                            AS ok,
+        EXTRACT(EPOCH FROM (MAX(f.end_ts) - MIN(f.start_ts))) * 1000    AS wall_ms,
+        SUM(f.duration_ms)                                              AS work_ms
+    FROM dag_medallion.fato_task_exec f
+    JOIN dag_engine.dag_runs dr ON dr.run_id = f.run_id
+    WHERE f.run_type = 'INCREMENTAL'
+    GROUP BY dr.run_id, dr.dag_name, dr.version_id, regexp_replace(f.task_name, '_chunk_\d+$', '')
+),
+wall_stats AS (
+    SELECT dag_name, version_id, logical_task_name,
+           ROUND((AVG(wall_ms) FILTER (WHERE ok))::NUMERIC, 2)          AS avg_wall_ms,
+           ROUND((AVG(work_ms) FILTER (WHERE ok))::NUMERIC, 2)          AS avg_work_ms
+    FROM per_run
+    GROUP BY dag_name, version_id, logical_task_name
 ),
 rolled_up AS (
     -- Grain: logical_task_name × version — chunks colapsados para a task pai
-    -- Wall time do grupo = MAX(avg_exec_ms) = chunk mais lento (gargalo real)
-    -- effective_exec_ms = wall time ÷ chunk_count (latência percebida em paralelo)
     SELECT
-        dag_name,
-        logical_task_name,
-        version_tag,
+        vs.dag_name,
+        vs.logical_task_name,
+        vs.version_tag,
         MAX(deployed_at)                                               AS deployed_at,
         MAX(change_summary)                                            AS change_summary,
         BOOL_OR(is_chunk)                                              AS is_chunk,
@@ -340,16 +365,14 @@ rolled_up AS (
         SUM(ok_execs)                                                  AS ok_execs,
         ROUND(100.0 * SUM(ok_execs) / NULLIF(SUM(total_execs), 0), 2) AS success_rate,
         MAX(avg_exec_ms)                                               AS avg_exec_ms,
-        -- effective_exec_ms: wall time ajustado por paralelismo (÷ número de chunks)
-        CASE
-            WHEN BOOL_OR(is_chunk)
-            THEN ROUND(MAX(avg_exec_ms) / NULLIF(COUNT(DISTINCT task_name), 1), 2)
-            ELSE MAX(avg_exec_ms)
-        END                                                            AS effective_exec_ms,
+        MAX(ws.avg_wall_ms)                                            AS effective_exec_ms,
+        MAX(ws.avg_work_ms)                                            AS avg_work_ms,
         ROUND(AVG(avg_queue_wait_ms), 2)                               AS avg_queue_wait_ms,
         MAX(p95_ms)                                                    AS p95_ms
-    FROM version_stats
-    GROUP BY dag_name, logical_task_name, version_tag
+    FROM version_stats vs
+    LEFT JOIN wall_stats ws ON ws.dag_name = vs.dag_name AND ws.version_id = vs.version_id
+                           AND ws.logical_task_name = vs.logical_task_name
+    GROUP BY vs.dag_name, vs.logical_task_name, vs.version_id, vs.version_tag
 ),
 compared AS (
     SELECT *,
@@ -385,7 +408,7 @@ SELECT
     avg_exec_ms,
     prev_avg_exec_ms,
     ROUND(avg_exec_ms - COALESCE(prev_avg_exec_ms, avg_exec_ms), 2)    AS avg_exec_ms_delta,
-    -- effective_exec_ms = latência percebida ajustada por paralelismo (÷ chunk_count)
+    -- effective_exec_ms = wall médio da task lógica (o que a run espera por ela)
     effective_exec_ms,
     prev_effective_exec_ms,
     ROUND(effective_exec_ms - COALESCE(prev_effective_exec_ms, effective_exec_ms), 2)
@@ -397,7 +420,8 @@ SELECT
     p95_ms,
     prev_p95_ms,
     ROUND(p95_ms - COALESCE(prev_p95_ms, p95_ms), 2)                   AS p95_ms_delta,
-    -- Veredicto baseado em effective_exec_ms (latência percebida, ajustada por paralelismo)
+    avg_work_ms,
+    -- Veredicto baseado em effective_exec_ms (wall da task lógica)
     CASE
         WHEN prev_effective_exec_ms IS NULL
                                                                         THEN '🆕 Primeira Versão'

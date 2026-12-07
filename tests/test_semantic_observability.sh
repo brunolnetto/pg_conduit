@@ -123,7 +123,10 @@ WITH ctl AS (
     UPDATE dag_engine.task_instances ti SET duration_ms = ctl.ms
     FROM ctl WHERE ti.run_id = ctl.run_id AND ti.task_name = ctl.task_name
 )
-UPDATE dag_medallion.fato_task_exec f SET duration_ms = ctl.ms
+-- Na fato, end_ts acompanha a duração: o wall da task lógica em rpt_version_impact vem dos
+-- timestamps (task_instances fica com os reais: a linha do tempo de fila depende deles)
+UPDATE dag_medallion.fato_task_exec f
+SET duration_ms = ctl.ms, end_ts = f.start_ts + ctl.ms * INTERVAL '1 millisecond'
 FROM ctl WHERE f.run_id = ctl.run_id AND f.task_name = ctl.task_name
 SQL
 )"
