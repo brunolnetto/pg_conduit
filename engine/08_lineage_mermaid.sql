@@ -25,7 +25,39 @@ BEGIN
 END;
 $$;
 
+-- fn_lineage_candidates: tabelas que o texto de uma rotina lê e escreve, pela leitura
+-- do texto (sem conferir se existem). fn_table_lineage confere no catálogo certo: o
+-- deste banco ou, numa rotina de executor remoto (#77), o do executor.
+CREATE OR REPLACE FUNCTION dag_engine.fn_lineage_candidates(p_body TEXT)
+RETURNS TABLE (direction TEXT, table_schema TEXT, table_name TEXT)
+LANGUAGE sql IMMUTABLE AS $$
+    -- WRITE: INSERT INTO, UPDATE, DELETE FROM, TRUNCATE
+    SELECT DISTINCT 'WRITE'::TEXT,
+        CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 1) ELSE 'public' END,
+        CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 2) ELSE m[1]     END
+    FROM regexp_matches(p_body,
+        '(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)',
+        'gi') AS m
+    UNION ALL
+    -- READ: FROM, JOIN
+    SELECT DISTINCT 'READ'::TEXT,
+        CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 1) ELSE 'public' END,
+        CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 2) ELSE m[1]     END
+    FROM regexp_matches(p_body,
+        '(?:FROM|JOIN)\s+([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)',
+        'gi') AS m
+    WHERE m[1] NOT ILIKE 'pg_%'
+      AND lower(m[1]) NOT IN (
+          'public', 'information_schema', 'lateral', 'unnest',
+          'jsonb_array_elements', 'jsonb_array_elements_text',
+          'generate_series', 'regexp_matches', 'unnest'
+      );
+$$;
+
 -- Mapeia linhagem e classifica direção (READ/WRITE) com validação contra pg_class
+-- Rotina de executor remoto (#77), "executor:schema.rotina": o texto e as tabelas vêm
+-- do catálogo do executor, e o schema sai como "executor:schema" (as tabelas de lá não
+-- se confundem com as daqui). Executor fora do ar: NOTICE e linhagem vazia.
 -- conduit.table_layers (engine/13) lê fn_table_lineage: sai antes e é recriada lá
 DROP VIEW IF EXISTS conduit.table_layers;
 DROP FUNCTION IF EXISTS dag_engine.fn_table_lineage(TEXT);
@@ -34,8 +66,44 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_table_lineage(
 ) RETURNS TABLE (direction TEXT, table_schema TEXT, table_name TEXT)
 LANGUAGE plpgsql AS $$
 DECLARE
-    v_body TEXT;
+    v_body     TEXT;
+    v_executor TEXT;
+    v_proc     TEXT;
+    v_cands    TEXT[];
+    v_found    TEXT[];
 BEGIN
+    IF p_proc_name ~ '^[a-z_][a-z0-9_]*:' THEN
+        v_executor := split_part(p_proc_name, ':', 1);
+        v_proc     := substr(p_proc_name, length(v_executor) + 2);
+        BEGIN
+            SELECT string_agg(r->>'def', E'\n') INTO v_body
+            FROM jsonb_array_elements(dag_engine.fn_remote_routine(v_executor, v_proc)) r;
+            IF v_body IS NOT NULL THEN
+                SELECT array_agg(DISTINCT c.table_schema || '.' || c.table_name) INTO v_cands
+                FROM dag_engine.fn_lineage_candidates(v_body) c;
+                SELECT string_to_array(r.found, ',') INTO v_found
+                FROM dblink(dag_engine.fn_executor_dsn(v_executor), format(
+                    $q$SELECT COALESCE(string_agg(n.nspname || '.' || c.relname, ','), '')
+                       FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                       WHERE c.relkind IN ('r', 'p', 'v', 'm')
+                         AND n.nspname || '.' || c.relname = ANY (%L::TEXT[])$q$,
+                    COALESCE(v_cands, '{}'))) AS r(found TEXT);
+            END IF;
+        EXCEPTION WHEN OTHERS THEN
+            RAISE NOTICE 'fn_table_lineage: não foi possível ler "%" no executor "%": %', v_proc, v_executor, SQLERRM;
+            RETURN;
+        END;
+        IF v_body IS NULL THEN
+            RAISE NOTICE 'fn_table_lineage: "%" não encontrada no executor "%".', v_proc, v_executor;
+            RETURN;
+        END IF;
+        RETURN QUERY
+        SELECT c.direction, v_executor || ':' || c.table_schema, c.table_name
+        FROM dag_engine.fn_lineage_candidates(v_body) c
+        WHERE c.table_schema || '.' || c.table_name = ANY (v_found);
+        RETURN;
+    END IF;
+
     -- to_regproc: NULL para rotina inexistente ou nome ambíguo (sobrecarga)
     SELECT pg_get_functiondef(oid) INTO v_body
     FROM pg_proc WHERE oid = to_regproc(p_proc_name);
@@ -45,49 +113,14 @@ BEGIN
         RETURN;
     END IF;
 
-    -- WRITE: INSERT INTO, UPDATE, DELETE FROM, TRUNCATE
     RETURN QUERY
-    WITH candidates AS (
-        SELECT DISTINCT
-            CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 1) ELSE 'public' END AS s,
-            CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 2) ELSE m[1]     END AS t
-        FROM regexp_matches(v_body,
-            '(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)',
-            'gi') AS m
-    )
-    SELECT 'WRITE'::TEXT, c.s, c.t
-    FROM candidates c
+    SELECT c.direction, c.table_schema, c.table_name
+    FROM dag_engine.fn_lineage_candidates(v_body) c
     WHERE EXISTS (
         SELECT 1 FROM pg_class pc
         JOIN pg_namespace pn ON pn.oid = pc.relnamespace
-        WHERE pn.nspname = c.s
-          AND pc.relname = c.t
-          AND pc.relkind IN ('r','p','v','m')
-    );
-
-    -- READ: FROM, JOIN
-    RETURN QUERY
-    WITH candidates AS (
-        SELECT DISTINCT
-            CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 1) ELSE 'public' END AS s,
-            CASE WHEN m[1] LIKE '%.%' THEN split_part(m[1], '.', 2) ELSE m[1]     END AS t
-        FROM regexp_matches(v_body,
-            '(?:FROM|JOIN)\s+([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)',
-            'gi') AS m
-        WHERE m[1] NOT ILIKE 'pg_%'
-          AND lower(m[1]) NOT IN (
-              'public', 'information_schema', 'lateral', 'unnest',
-              'jsonb_array_elements', 'jsonb_array_elements_text',
-              'generate_series', 'regexp_matches', 'unnest'
-          )
-    )
-    SELECT 'READ'::TEXT, c.s, c.t
-    FROM candidates c
-    WHERE EXISTS (
-        SELECT 1 FROM pg_class pc
-        JOIN pg_namespace pn ON pn.oid = pc.relnamespace
-        WHERE pn.nspname = c.s
-          AND pc.relname = c.t
+        WHERE pn.nspname = c.table_schema
+          AND pc.relname = c.table_name
           AND pc.relkind IN ('r','p','v','m')
     );
 END;
@@ -132,7 +165,8 @@ RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
 BEGIN
     RETURN (
         SELECT COALESCE(jsonb_object_agg(elem->>'task_name',
-                   COALESCE(elem->>'layer', dag_engine.fn_resolve_task_layer(elem->>'call_fn'), 'ORCHESTRATION')),
+                   COALESCE(elem->>'layer', dag_engine.fn_resolve_task_layer(
+                       dag_engine.fn_task_ref(elem->>'call_fn', elem->>'executor')), 'ORCHESTRATION')),
                '{}'::JSONB)
         FROM dag_engine.fn_normalize_spec(p_spec) AS n(spec),
              jsonb_array_elements(COALESCE(n.spec->'tasks', n.spec)) AS elem);
@@ -150,12 +184,12 @@ DROP VIEW IF EXISTS dag_engine.vw_topological_sort CASCADE;
 CREATE OR REPLACE VIEW dag_engine.vw_topological_sort AS
 WITH RECURSIVE topo_sort AS (
     SELECT task_name, dag_name, call_fn, call_args, procedure_call,
-           dependencies, layer, 0 AS execution_level
+           dependencies, layer, executor, 0 AS execution_level
     FROM dag_engine.tasks
     WHERE array_length(dependencies, 1) IS NULL OR array_length(dependencies, 1) = 0
     UNION ALL
     SELECT t.task_name, t.dag_name, t.call_fn, t.call_args, t.procedure_call,
-           t.dependencies, t.layer, ts.execution_level + 1
+           t.dependencies, t.layer, t.executor, ts.execution_level + 1
     FROM dag_engine.tasks t
     JOIN topo_sort ts ON ts.dag_name IS NOT DISTINCT FROM t.dag_name   -- dependências são do mesmo DAG
                      AND ts.task_name = ANY(t.dependencies)
@@ -171,11 +205,12 @@ SELECT
     -- Override manual no spec tem precedência; fallback via WRITE target
     COALESCE(
         layer,
-        dag_engine.fn_resolve_task_layer(call_fn)
+        dag_engine.fn_resolve_task_layer(dag_engine.fn_task_ref(call_fn, executor))
     ) AS layer,
-    MAX(execution_level) AS topological_layer
+    MAX(execution_level) AS topological_layer,
+    executor   -- executor remoto (#77)
 FROM topo_sort
-GROUP BY task_name, dag_name, call_fn, call_args, procedure_call, dependencies, layer
+GROUP BY task_name, dag_name, call_fn, call_args, procedure_call, dependencies, layer, executor
 ORDER BY dag_name, topological_layer, task_name;
 
 -- ============================================================
@@ -321,7 +356,7 @@ BEGIN
         SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') INTO v_topo FROM (
         SELECT v.task_name, v.topological_layer,
                COALESCE(v.layer, 'ORCHESTRATION'),
-               v.call_fn,
+               dag_engine.fn_task_ref(v.call_fn, v.executor),
                v.procedure_call, v.dependencies
         FROM dag_engine.vw_topological_sort v
         WHERE v.dag_name = p_dag_name
@@ -330,7 +365,7 @@ BEGIN
         SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') INTO v_topo FROM (
         WITH RECURSIVE spec_tasks AS (
             SELECT elem->>'task_name'      AS task_name,
-                   elem->>'call_fn'        AS call_fn,
+                   dag_engine.fn_task_ref(elem->>'call_fn', elem->>'executor') AS call_fn,
                    elem->>'procedure_call' AS proc_call,
                    elem->>'layer'          AS spec_layer,
                    ARRAY(SELECT jsonb_array_elements_text(elem->'dependencies')) AS deps
@@ -388,7 +423,7 @@ BEGIN
         SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') INTO v_lin FROM (
         SELECT t.task_name, tl.direction,
                tl.table_schema || '.' || tl.table_name,
-               replace(tl.table_schema || '_' || tl.table_name, '.', '_'),
+               translate(tl.table_schema || '_' || tl.table_name, '.:', '__'),
                t.sem_layer
         FROM jsonb_to_recordset(v_topo) AS t(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[])
         CROSS JOIN LATERAL dag_engine.fn_table_lineage(COALESCE(
@@ -432,7 +467,7 @@ BEGIN
         SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') INTO v_role FROM (
         SELECT tl.table_schema,
                tl.table_schema || '.' || tl.table_name                     AS fqn,
-               replace(tl.table_schema || '_' || tl.table_name, '.', '_')  AS nid,
+               translate(tl.table_schema || '_' || tl.table_name, '.:', '__')  AS nid,
                CASE WHEN bool_or(tl.direction = 'WRITE') THEN 'TGT' ELSE 'SRC' END AS role
         FROM jsonb_to_recordset(v_topo) AS tp(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[])
         CROSS JOIN LATERAL dag_engine.fn_table_lineage(tp.call_fn) tl
@@ -441,7 +476,7 @@ BEGIN
 
         -- Subgraphs de fontes agrupadas por schema
         FOR v_layer_rec IN
-            SELECT DISTINCT table_schema, 'SRC_' || upper(table_schema) AS sg_id
+            SELECT DISTINCT table_schema, 'SRC_' || translate(upper(table_schema), ':', '_') AS sg_id
             FROM jsonb_to_recordset(v_role) AS _dag_mermaid_role(table_schema TEXT, fqn TEXT, nid TEXT, role TEXT) WHERE role = 'SRC'
             ORDER BY table_schema
         LOOP
@@ -462,7 +497,7 @@ BEGIN
 
         -- Subgraphs de destinos agrupados por schema
         FOR v_layer_rec IN
-            SELECT DISTINCT table_schema, 'TGT_' || upper(table_schema) AS sg_id
+            SELECT DISTINCT table_schema, 'TGT_' || translate(upper(table_schema), ':', '_') AS sg_id
             FROM jsonb_to_recordset(v_role) AS _dag_mermaid_role(table_schema TEXT, fqn TEXT, nid TEXT, role TEXT) WHERE role = 'TGT'
             ORDER BY table_schema
         LOOP
@@ -485,7 +520,7 @@ BEGIN
         v_lines := array_append(v_lines, '    %% Lineage edges');
         FOR v_lin_rec IN
             SELECT DISTINCT
-                replace(tl.table_schema || '_' || tl.table_name, '.', '_') AS tbl_nid,
+                translate(tl.table_schema || '_' || tl.table_name, '.:', '__') AS tbl_nid,
                 replace(replace(tp.task_name, '-', '_'), '.', '_')          AS task_nid,
                 tl.direction
             FROM jsonb_to_recordset(v_topo) AS tp(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[])
@@ -547,6 +582,12 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_task_lineage(p_call_fn TEXT)
 RETURNS TABLE (direction TEXT, table_schema TEXT, table_name TEXT)
 LANGUAGE plpgsql STABLE AS $$
 BEGIN
+    IF p_call_fn ~ '^[a-z_][a-z0-9_]*:' THEN
+        -- Rotina de executor remoto (#77): a linhagem lida no catálogo de lá
+        RETURN QUERY SELECT tl.direction, tl.table_schema, tl.table_name
+                     FROM dag_engine.fn_table_lineage(p_call_fn) tl;
+        RETURN;
+    END IF;
     IF p_call_fn IS NULL OR split_part(p_call_fn, '.', 1) IN ('conduit', 'dag_engine')
        OR to_regproc(p_call_fn) IS NULL THEN
         RETURN;
@@ -601,7 +642,7 @@ LANGUAGE sql STABLE AS $$
     spec AS (SELECT dag_engine.fn_normalize_spec(p_spec) AS s),
     t AS (
         SELECT x->>'task_name' AS tn,
-               x->>'call_fn'   AS fn,
+               dag_engine.fn_task_ref(x->>'call_fn', x->>'executor') AS fn,
                CASE WHEN x->>'call_fn' = 'conduit.trigger_dag' THEN x->'call_args'->0->>'literal' END AS child,
                ARRAY(SELECT jsonb_array_elements_text(x->'dependencies')) AS deps
         FROM spec, jsonb_array_elements(COALESCE(spec.s->'tasks', spec.s)) x
@@ -618,7 +659,7 @@ LANGUAGE sql STABLE AS $$
     fns AS (
         SELECT tn, fn, NULL::TEXT AS via FROM t WHERE child IS NULL
         UNION
-        SELECT s.tn, dt.call_fn, s.dag
+        SELECT s.tn, dag_engine.fn_task_ref(dt.call_fn, dt.executor), s.dag
         FROM sub s JOIN dag_engine.tasks dt ON dt.dag_name = s.dag
         WHERE dt.call_fn <> 'conduit.trigger_dag'
     ),

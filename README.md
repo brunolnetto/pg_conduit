@@ -262,6 +262,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Resume (or fail) runs left `RUNNING` by a failover | `CALL conduit.recover_runs(mode => 'requeue' \| 'fail')`, see [Recovering runs after a failover](#recovering-runs-after-a-failover) |
 | Set the layer of tables (diagrams; a task takes the layer of the table it writes) | `SELECT conduit.set_layer('Gold', 'sales.daily', ...)`, `conduit.unset_layer(...)` |
 | Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
+| Run a task on another PostgreSQL server | `SELECT conduit.set_executor(name, dsn)`, `conduit.install_executor(name)`, then `"executor": "<name>"` in the task; `conduit.unset_executor(name)`, see [Remote executors](#remote-executors) |
 | Report rows processed, from inside a task | `PERFORM conduit.report_rows(n)` |
 | Run date, from inside a task (error outside a run) | `conduit.run_date()` |
 | Previous scheduled date, from inside a task | `conduit.prev_run_date(d DEFAULT conduit.run_date())` |
@@ -273,6 +274,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.dags` | one row per DAG: active version, schedule, task count, last run |
 | `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id` |
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
+| `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
 | `conduit.coordinators` | one row per run in progress: the coordinator that owns it (node `system_identifier`, timeline, pid), lease expiry, time remaining and `expired` ([details](#coordinator-lease-and-fencing)) |
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
@@ -338,6 +340,7 @@ SELECT * FROM conduit.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 | `tasks[].trigger` | name of a DAG to run for the same date (DAG of DAGs), instead of `call_fn`/`call_args`. Shorthand for `"call_fn": "conduit.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1"]`; cannot be combined with `call_fn`, `call_args` or `chunk_config` |
 | `tasks[].call_args` | when omitted, resolved from the routine's arity: `["$1"]` (the run date) if it accepts one argument, `[]` if it accepts only zero (a `WARNING` flags a single non-date parameter). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
 | `tasks[].dependencies` | names of tasks of the same DAG |
+| `tasks[].executor` | name of a remote executor (`conduit.set_executor`): the routine runs on that server, see [Remote executors](#remote-executors). Not valid with `trigger` |
 | `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
 | `tasks[].layer` | layer shown in the diagrams (`conduit.mermaid`, `vw_topological_sort`). Precedence: `layer` → the layer of the table the task writes (`conduit.set_layer`) → `ORCHESTRATION`. The active version follows the current table layers; each deploy also stores the layers in force, so the diagram of an older version (`conduit.mermaid(dag, version_id)`) does not change when a table is reclassified later. `Bronze`/`Silver`/`Gold`/`Semantic` are matched case-insensitively; other values are kept as written. Set it only to override the registry. `medallion_layer` is a deprecated synonym (accepted with a `WARNING`; both with different values is an error) |
 | `tasks[].chunk_config` | `{"buckets" (2–64, default 4), "method": "hash" \| "range" (default)}`: the task runs as N parallel chunks. The routine filters its own rows with `conduit.in_chunk(<column>)` (`hash`) or `<timestamp> <@ conduit.chunk_window()` (`range`), see [Chunking](#chunking). The older form still works: `$chunk_filter` (needs `"column"`) or `$range_start`/`$range_end` in `call_args` |
@@ -989,6 +992,53 @@ setting your database uses. A test (`tests/test_execution.sh`) fails if the func
 the setting.
 
 ---
+
+## Remote executors
+
+A task can run on another PostgreSQL server, the **executor**, while pg_conduit and all of
+its state stay on this database, the **coordinator**. The executor needs only the task's
+routine and a role the coordinator can connect as; it does not need pg_conduit. CI runs
+this topology on every pull request (`ci/topologies/executors.sh`: two containers).
+
+```sql
+SELECT conduit.set_executor('warehouse', 'host=wh.internal port=5432 dbname=dw user=conduit');
+SELECT conduit.install_executor('warehouse');   -- optional, see below
+
+CALL conduit.deploy('{"name": "nightly", "tasks": [
+  {"task_name": "extract", "call_fn": "staging.extract"},
+  {"task_name": "build",   "call_fn": "dw.build_facts", "executor": "warehouse",
+   "dependencies": ["extract"], "max_retries": 2}]}');
+```
+
+- **Execution.** The coordinator opens a connection to the executor from the run's
+  worker pool (`dag_pool_<run_id>_<n>@<executor>`, shown as the task's `worker`), sends
+  the call asynchronously and records the outcome itself: status, retries,
+  `UPSTREAM_FAILED`, duration and volume all live on the coordinator. The executor decides
+  `CALL` or `SELECT` from its own catalog.
+- **`conduit.install_executor(name)`** installs `conduit_executor.run_task` on the
+  executor. It applies the run's context to the session before calling the routine, so
+  the routine can use `conduit.run_date()`, `conduit.run_id()`, `conduit.dag_name()`,
+  `conduit.in_chunk()`, `conduit.chunk_window()` and `conduit.report_rows()` (on an
+  executor without pg_conduit it also creates these functions). Without it, remote tasks
+  still run: the routine gets its arguments, and a function that returns an integer
+  reports it as the volume.
+- **Deploy.** The routine is checked in the executor's catalog: a missing routine or a
+  wrong arity is an error. If the executor does not answer, the deploy goes on with a
+  `WARNING` and the run fails while it stays down. Arguments are evaluated on the
+  executor, so they are not prepared on the coordinator. When `call_args` is omitted, the
+  coordinator's catalog can't resolve the arity: a remote routine gets `["$1"]`; declare
+  `"call_args": []` for one that takes no argument.
+- **Failures.** An error in the remote routine is the task's error (the remote message).
+  An executor that can't be reached fails the attempt with `executor "<name>"
+  indisponível: ...`; retries apply, and there is no fallback to local execution.
+- **Lineage.** The executor's routines and tables are read from its catalog and shown as
+  `<executor>:schema.table`, so `conduit.lineage_check` and `conduit.mermaid` see remote
+  reads and writes without mixing them with local tables of the same name.
+- **Versions.** Changing a task's executor is a MINOR change (`EXECUTOR_CHANGED`).
+  `conduit.unset_executor` refuses an executor that an active version uses.
+- **Security.** The DSN is stored in `dag_engine.executors` as written; prefer a
+  `.pgpass` file or a role with only the privileges the tasks need. `conduit.executors`
+  masks passwords.
 
 ## Citus
 

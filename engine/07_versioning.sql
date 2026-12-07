@@ -217,7 +217,8 @@ BEGIN
                 (elem->>'retry_delay_seconds')::INT               AS retry_delay,
                 (elem->>'sla_ms_override')::BIGINT               AS sla_ms,
                 elem->>'layer'                                    AS layer,
-                elem->'chunk_config'                              AS chunk_cfg
+                elem->'chunk_config'                              AS chunk_cfg,
+                elem->>'executor'                                 AS executor
             FROM jsonb_array_elements(
                 COALESCE(v_active_spec->'tasks', v_active_spec)
             ) AS elem
@@ -234,7 +235,8 @@ BEGIN
                 (elem->>'retry_delay_seconds')::INT               AS retry_delay,
                 (elem->>'sla_ms_override')::BIGINT               AS sla_ms,
                 elem->>'layer'                                    AS layer,
-                elem->'chunk_config'                              AS chunk_cfg
+                elem->'chunk_config'                              AS chunk_cfg,
+                elem->>'executor'                                 AS executor
             FROM jsonb_array_elements(
                 COALESCE(p_new_spec->'tasks', p_new_spec)
             ) AS elem
@@ -265,6 +267,12 @@ BEGIN
                || ' → ' || COALESCE(v2.chunk_cfg::TEXT,'null')
         FROM v1 JOIN v2 USING (task_name)
         WHERE v1.chunk_cfg::TEXT IS DISTINCT FROM v2.chunk_cfg::TEXT
+        UNION ALL
+        -- Executor remoto (#77): a task passa a rodar noutro servidor; a rotina e o
+        -- contrato com o DAG são os mesmos
+        SELECT 'MINOR', 'EXECUTOR_CHANGED', v1.task_name,
+               'executor: ' || COALESCE(v1.executor,'local') || ' → ' || COALESCE(v2.executor,'local')
+        FROM v1 JOIN v2 USING (task_name) WHERE v1.executor IS DISTINCT FROM v2.executor
         UNION ALL
         SELECT 'PATCH', 'RETRY_CHANGED', v1.task_name,
                'max_retries: ' || v1.max_retries || ' → ' || v2.max_retries

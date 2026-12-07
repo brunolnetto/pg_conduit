@@ -236,17 +236,23 @@ RETURNS INT LANGUAGE sql STABLE AS $$
     SELECT NULLIF(current_setting('conduit.current_run_id', true), '')::INT;
 $$;
 
+-- dag_name e run_date leem primeiro as configurações que o motor define na sessão da
+-- task (fn_task_context): assim funcionam também num executor remoto (#77), que não tem
+-- dag_runs.
 CREATE OR REPLACE FUNCTION conduit.dag_name()
 RETURNS TEXT LANGUAGE sql STABLE AS $$
-    SELECT r.dag_name::TEXT FROM dag_engine.dag_runs r WHERE r.run_id = conduit.run_id();
+    SELECT COALESCE(NULLIF(current_setting('conduit.current_dag_name', true), ''),
+                    (SELECT r.dag_name::TEXT FROM dag_engine.dag_runs r WHERE r.run_id = conduit.run_id()));
 $$;
 
 CREATE OR REPLACE FUNCTION conduit.run_date()
 RETURNS DATE LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    v_date DATE;
+    v_date DATE := NULLIF(current_setting('conduit.current_run_date', true), '')::DATE;
 BEGIN
-    SELECT r.run_date INTO v_date FROM dag_engine.dag_runs r WHERE r.run_id = conduit.run_id();
+    IF v_date IS NULL THEN
+        SELECT r.run_date INTO v_date FROM dag_engine.dag_runs r WHERE r.run_id = conduit.run_id();
+    END IF;
     IF v_date IS NULL THEN
         RAISE EXCEPTION 'conduit.run_date() chamada fora de uma run'
             USING HINT = 'Só existe dentro de uma task executada pelo pg_conduit; fora dela, passe a data como parâmetro.';
@@ -371,6 +377,8 @@ RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
     FROM unnest(p_pairs) p;
 $$;
 
+-- executor (#77) entrou no fim: a assinatura antiga sai para não haver duas sobrecargas
+DROP FUNCTION IF EXISTS conduit.task(TEXT, TEXT, JSONB, TEXT[], INT, INT, BIGINT, TEXT, JSONB);
 CREATE OR REPLACE FUNCTION conduit.task(
     task_name           TEXT,
     call_fn             TEXT,
@@ -380,7 +388,8 @@ CREATE OR REPLACE FUNCTION conduit.task(
     retry_delay_seconds INT     DEFAULT NULL,
     sla_ms_override     BIGINT  DEFAULT NULL,
     layer               TEXT    DEFAULT NULL,
-    chunk_config        JSONB   DEFAULT NULL
+    chunk_config        JSONB   DEFAULT NULL,
+    executor            TEXT    DEFAULT NULL
 ) RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
     SELECT dag_engine.fn_manifest_object(ARRAY[
         jsonb_build_array('task_name', task.task_name),
@@ -391,7 +400,8 @@ CREATE OR REPLACE FUNCTION conduit.task(
         jsonb_build_array('retry_delay_seconds', task.retry_delay_seconds),
         jsonb_build_array('sla_ms_override', task.sla_ms_override),
         jsonb_build_array('layer', task.layer),
-        jsonb_build_array('chunk_config', task.chunk_config)]);
+        jsonb_build_array('chunk_config', task.chunk_config),
+        jsonb_build_array('executor', task.executor)]);
 $$;
 
 -- Task que dispara outro DAG para a mesma data (atalho "trigger" do manifest)
@@ -537,6 +547,154 @@ SELECT
     l.expires_at <= clock_timestamp()::TIMESTAMP                         AS expired
 FROM dag_engine.coordinator_lease l
 JOIN dag_engine.dag_runs r ON r.run_id = l.run_id;
+
+-- ------------------------------------------------------------------------------
+-- Executores remotos (#77): tasks com "executor" rodam noutro servidor PostgreSQL.
+-- O coordenador (este banco) guarda todo o estado; o executor só tem as rotinas.
+-- ------------------------------------------------------------------------------
+-- Executores registrados, com a senha do DSN mascarada
+CREATE OR REPLACE VIEW conduit.executors AS
+SELECT
+    e.name,
+    regexp_replace(regexp_replace(e.dsn,
+        '(password\s*=\s*)(''[^'']*''|\S+)', '\1***', 'gi'),
+        '(://[^:/@]+:)[^@]+@', '\1***@')  AS dsn,
+    e.created_at,
+    e.updated_at
+FROM dag_engine.executors e;
+
+CREATE OR REPLACE FUNCTION conduit.set_executor(name TEXT, dsn TEXT)
+RETURNS VOID LANGUAGE plpgsql AS $$
+#variable_conflict use_variable
+BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.set_executor');
+    IF name IS NULL OR name !~ '^[a-z_][a-z0-9_]*$' THEN
+        RAISE EXCEPTION 'nome de executor inválido: "%"', name
+            USING HINT = 'Use letras minúsculas, dígitos e _, começando por letra ou _.';
+    END IF;
+    IF dsn IS NULL OR btrim(dsn) = '' THEN
+        RAISE EXCEPTION 'o DSN do executor "%" está vazio', name;
+    END IF;
+    INSERT INTO dag_engine.executors AS e (name, dsn) VALUES (name, dsn)
+    ON CONFLICT ON CONSTRAINT executors_pkey
+    DO UPDATE SET dsn = EXCLUDED.dsn, updated_at = clock_timestamp();
+END;
+$$;
+
+-- Remove um executor que nenhuma versão ativa usa. Devolve FALSE se ele não existia.
+CREATE OR REPLACE FUNCTION conduit.unset_executor(name TEXT)
+RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+#variable_conflict use_variable
+DECLARE
+    v_dags TEXT;
+BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.unset_executor');
+    SELECT string_agg(DISTINCT v.dag_name, ', ') INTO v_dags
+    FROM dag_engine.dag_versions v,
+         jsonb_array_elements(COALESCE(v.spec->'tasks', v.spec)) t
+    WHERE v.is_active AND t->>'executor' = name;
+    IF v_dags IS NOT NULL THEN
+        RAISE EXCEPTION 'executor "%" está em uso (DAGs: %)', name, v_dags
+            USING HINT = 'Faça o deploy desses DAGs sem o executor (ou com outro) antes de removê-lo.';
+    END IF;
+    DELETE FROM dag_engine.executors e WHERE e.name = name;
+    RETURN FOUND;
+END;
+$$;
+
+-- fn_executor_script: o que conduit.install_executor cria no executor.
+--   conduit_executor.run_task(call_fn, args, context): aplica o contexto da run
+--   (fn_task_context) na sessão, chama a rotina (CALL ou SELECT, pelo catálogo de lá) e
+--   devolve {"rows": n} — o volume de conduit.report_rows ou o retorno inteiro da função.
+--   Com p_context (o executor não é um nó pg_conduit): o schema conduit com as funções
+--   de contexto que uma rotina pode chamar — run_id, dag_name e run_date (lidas da
+--   sessão), report_rows, in_chunk, chunk_modulus, chunk_slot e chunk_window (as daqui).
+CREATE OR REPLACE FUNCTION dag_engine.fn_executor_script(p_context BOOLEAN)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_script TEXT;
+BEGIN
+    v_script := $s$
+SET LOCAL check_function_bodies = off;
+CREATE SCHEMA IF NOT EXISTS conduit_executor;
+CREATE OR REPLACE FUNCTION conduit_executor.run_task(p_call_fn TEXT, p_args TEXT, p_context JSONB)
+RETURNS TEXT LANGUAGE plpgsql AS $f$
+DECLARE
+    v_kind     "char";
+    v_ret_type TEXT;
+    v_ret      TEXT;
+BEGIN
+    PERFORM set_config(c.key, c.value, true) FROM jsonb_each_text(p_context) c;
+    SELECT p.prokind INTO v_kind FROM pg_catalog.pg_proc p
+    WHERE p.proname = split_part(p_call_fn, '.', 2)
+      AND p.pronamespace = to_regnamespace(split_part(p_call_fn, '.', 1))
+    ORDER BY p.oid LIMIT 1;
+    IF v_kind IS NULL THEN
+        RAISE EXCEPTION 'call_fn "%" não existe neste executor', p_call_fn;
+    END IF;
+    IF v_kind = 'p' THEN
+        EXECUTE format('CALL %s(%s)', p_call_fn, p_args);
+    ELSE
+        EXECUTE format('SELECT pg_typeof(r)::TEXT, r::TEXT FROM (SELECT %s(%s)) AS q(r)', p_call_fn, p_args)
+        INTO v_ret_type, v_ret;
+    END IF;
+    RETURN json_build_object('rows', COALESCE(
+        NULLIF(current_setting('conduit.rows_processed', true), '')::BIGINT,
+        CASE WHEN v_ret_type IN ('smallint', 'integer', 'bigint') THEN v_ret::BIGINT END))::TEXT;
+END;
+$f$;
+$s$;
+    IF p_context THEN
+        v_script := v_script || $s$
+CREATE SCHEMA IF NOT EXISTS conduit;
+CREATE OR REPLACE FUNCTION conduit.run_id()
+RETURNS INT LANGUAGE sql STABLE AS $f$
+    SELECT NULLIF(current_setting('conduit.current_run_id', true), '')::INT;
+$f$;
+CREATE OR REPLACE FUNCTION conduit.dag_name()
+RETURNS TEXT LANGUAGE sql STABLE AS $f$
+    SELECT NULLIF(current_setting('conduit.current_dag_name', true), '');
+$f$;
+CREATE OR REPLACE FUNCTION conduit.run_date()
+RETURNS DATE LANGUAGE plpgsql STABLE AS $f$
+DECLARE
+    v_date DATE := NULLIF(current_setting('conduit.current_run_date', true), '')::DATE;
+BEGIN
+    IF v_date IS NULL THEN
+        RAISE EXCEPTION 'conduit.run_date() chamada fora de uma run';
+    END IF;
+    RETURN v_date;
+END;
+$f$;
+$s$ || (
+            SELECT string_agg(pg_get_functiondef(p.oid) || ';', E'\n' ORDER BY p.proname)
+            FROM pg_catalog.pg_proc p
+            WHERE p.pronamespace = 'conduit'::regnamespace
+              AND p.proname IN ('report_rows', 'in_chunk', 'chunk_modulus', 'chunk_slot', 'chunk_window'));
+    END IF;
+    RETURN v_script;
+END;
+$$;
+
+-- Instala no executor o que torna a execução completa (fn_executor_script). Sem ela,
+-- tasks remotas rodam do mesmo jeito, mas sem as funções de contexto e com volume só
+-- pelo retorno da função. Idempotente; precisa de CREATE no banco do executor.
+CREATE OR REPLACE FUNCTION conduit.install_executor(name TEXT)
+RETURNS TEXT LANGUAGE plpgsql AS $$
+#variable_conflict use_variable
+DECLARE
+    v_dsn    TEXT := dag_engine.fn_executor_dsn(name);
+    v_engine BOOLEAN;
+BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.install_executor');
+    SELECT r.engine INTO v_engine
+    FROM dblink(v_dsn, 'SELECT to_regnamespace(''dag_engine'') IS NOT NULL') AS r(engine BOOLEAN);
+    PERFORM dblink_exec(v_dsn, 'BEGIN;' || dag_engine.fn_executor_script(NOT v_engine) || 'COMMIT;');
+    RETURN format('executor "%s": conduit_executor.run_task instalada%s', name,
+                  CASE WHEN v_engine THEN ' (o executor já tem o pg_conduit: funções de contexto dele)'
+                       ELSE ', com as funções de contexto (conduit.run_date, conduit.in_chunk...)' END);
+END;
+$$;
 
 CREATE OR REPLACE VIEW conduit.versions AS
 SELECT
@@ -1201,8 +1359,9 @@ COMMENT ON SCHEMA dag_semantic IS
 COMMENT ON FUNCTION conduit.dag(TEXT, JSONB[], TEXT, TEXT, BOOLEAN, TEXT, JSONB[]) IS
     'Monta o manifest de um DAG (o JSON de conduit.deploy) a partir de conduit.task, conduit.trigger e conduit.contract. '
     'Emite só as chaves passadas; a validação acontece no deploy. O mesmo DAG em JSON é a mesma versão.';
-COMMENT ON FUNCTION conduit.task(TEXT, TEXT, JSONB, TEXT[], INT, INT, BIGINT, TEXT, JSONB) IS
-    'Uma task do manifest: task_name, call_fn e as chaves opcionais (depends_on = dependencies, retries = max_retries).';
+COMMENT ON FUNCTION conduit.task(TEXT, TEXT, JSONB, TEXT[], INT, INT, BIGINT, TEXT, JSONB, TEXT) IS
+    'Uma task do manifest: task_name, call_fn e as chaves opcionais (depends_on = dependencies, retries = max_retries, '
+    'executor = servidor remoto registrado com conduit.set_executor).';
 COMMENT ON FUNCTION conduit.trigger(TEXT, TEXT, TEXT[], INT, INT, BIGINT, TEXT) IS
     'Uma task que dispara outro DAG para a mesma data (chave "trigger" do manifest).';
 COMMENT ON FUNCTION conduit.contract(TEXT, TEXT, TEXT, TEXT, JSONB, TEXT[], JSONB, JSONB, JSONB, JSONB, BOOLEAN, TEXT, TEXT[]) IS
@@ -1422,6 +1581,16 @@ COMMENT ON VIEW conduit.dags IS
 COMMENT ON VIEW conduit.runs IS
     'Um registro por run: status, versão, duração, contagem de tasks por estado, primeiro erro e, '
     'para runs disparadas por conduit.trigger_dag, a run do orquestrador (parent_run_id).';
+COMMENT ON VIEW conduit.executors IS
+    'Executores remotos registrados (#77): nome e DSN (senha mascarada). Tasks com "executor" rodam neles.';
+COMMENT ON FUNCTION conduit.set_executor(TEXT, TEXT) IS
+    'Registra (ou troca o DSN de) um executor remoto: um servidor PostgreSQL onde tasks com "executor": "<nome>" rodam. '
+    'O DSN é de libpq (host=... dbname=... user=...).';
+COMMENT ON FUNCTION conduit.unset_executor(TEXT) IS
+    'Remove um executor remoto; recusa se a versão ativa de algum DAG o usa. FALSE se ele não existia.';
+COMMENT ON FUNCTION conduit.install_executor(TEXT) IS
+    'Instala no executor conduit_executor.run_task e, se ele não é um nó pg_conduit, as funções de contexto '
+    '(conduit.run_date, conduit.in_chunk, conduit.report_rows...). Idempotente.';
 COMMENT ON VIEW conduit.coordinators IS
     'Lease de coordenador por run em andamento (#75): nó (system_identifier), timeline e pid de quem '
     'coordena, prazo e tempo restante. expired = coordenador morto ou travado; o lease pode ser assumido.';
