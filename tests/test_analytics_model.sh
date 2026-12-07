@@ -46,7 +46,7 @@ expect_match "conduit.audit_trail mostra o erro de cada tentativa" \
 
 # ------------------------------------------------------------------------------
 section "Silver: fato_task_exec por tentativa"
-expect_value "uma linha por tentativa, só a última é a final" "1|RETRY|f,2|RETRY|f,3|SUCCESS|t" \
+expect_value "uma linha por tentativa, só a última é a final" "1|RETRY|false,2|RETRY|false,3|SUCCESS|true" \
     "SELECT string_agg(attempt || '|' || final_status || '|' || is_final_attempt, ',' ORDER BY attempt)
      FROM dag_medallion.fato_task_exec WHERE run_id = $(run_of an_retry 2022-05-01) AND task_name = 'an_flaky'"
 expect_match "as tentativas intermediárias têm o próprio erro" '^falha transitória 1 de 2' \
@@ -55,7 +55,7 @@ expect_match "as tentativas intermediárias têm o próprio erro" '^falha transi
 expect_true "toda tentativa tem duração, início e fim" \
     "SELECT bool_and(duration_ms >= 0 AND end_ts >= start_ts) FROM dag_medallion.fato_task_exec
      WHERE run_id = $(run_of an_retry 2022-05-01) AND task_name = 'an_flaky'"
-expect_value "task sem retry: uma linha" "1|1|t" \
+expect_value "task sem retry: uma linha" "1|1|true" \
     "SELECT count(*) || '|' || max(attempt) || '|' || bool_and(is_final_attempt) FROM dag_medallion.fato_task_exec
      WHERE run_id = $(run_of an_retry 2022-05-01) AND task_name = 'an_after'"
 expect_ok "proc_upsert_fato_task_exec reexecutado" "CALL dag_medallion.proc_upsert_fato_task_exec($(value "SELECT $(run_of an_retry 2022-05-01)"))"
@@ -67,10 +67,10 @@ expect_value "os relatórios contam a execução, não a tentativa" "1|100.00" \
 deploy "$(spec an_chunk '[{"task_name":"an_c","call_fn":"t.with_filter","call_args":["$1","$chunk_filter"],
     "chunk_config":{"column":"id","method":"hash","buckets":2}}]')"
 expect_ok "run com chunks" "CALL conduit.run('an_chunk', '2022-05-01')"
-expect_value "chunk: task lógica, índice e marca na fato" "an_c_chunk_0|an_c|t|0,an_c_chunk_1|an_c|t|1" \
+expect_value "chunk: task lógica, índice e marca na fato" "an_c_chunk_0|an_c|true|0,an_c_chunk_1|an_c|true|1" \
     "SELECT string_agg(task_name || '|' || logical_task_name || '|' || is_chunk || '|' || chunk_index, ',' ORDER BY task_name)
      FROM dag_medallion.fato_task_exec WHERE dag_name = 'an_chunk'"
-expect_value "task sem chunk: a lógica é ela mesma" "an_after|f|" \
+expect_value "task sem chunk: a lógica é ela mesma" "an_after|false|" \
     "SELECT logical_task_name || '|' || is_chunk || '|' || COALESCE(chunk_index::TEXT, '')
      FROM dag_medallion.fato_task_exec WHERE dag_name = 'an_retry' AND task_name = 'an_after'"
 
@@ -106,11 +106,11 @@ expect_ok "janelas por GUC na run do dia 4" "CALL conduit.run('an_cube', '2022-0
 reset_db_guc dag_engine.analytics_window_days
 reset_db_guc dag_engine.analytics_window_runs
 expect_value "uma linha por run × task × tentativa" "8" "SELECT count(*) FROM dag_medallion.gold_execution_cube WHERE dag_name = 'an_cube'"
-expect_value "dimensões desnormalizadas" "an_cube|v1.0.0|INCREMENTAL|3|2022-06-01|0|true|true|an_x|false" \
+expect_value "dimensões desnormalizadas" "an_cube|v1.0.0|INCREMENTAL|3|2022-06-01|0|t|t|an_x|f" \
     "SELECT concat_ws('|', dag_name, version_tag, run_type, day_of_week, month, topological_layer, is_root, is_leaf,
                       logical_task_name, is_chunk)
      FROM dag_medallion.gold_execution_cube WHERE dag_name = 'an_cube' AND task_name = 'an_x' AND run_date = '2022-06-01'"
-expect_value "medidas da execução: resultado e classe de erro" "FAILED|UNKNOWN|t" \
+expect_value "medidas da execução: resultado e classe de erro" "FAILED|UNKNOWN|true" \
     "SELECT outcome || '|' || error_class || '|' || is_final_attempt
      FROM dag_medallion.gold_execution_cube WHERE dag_name = 'an_cube' AND task_name = 'an_x' AND run_date = '2022-06-02'"
 expect_value "janela por execuções: acumulada até aquela run (padrão 20)" \
@@ -154,7 +154,7 @@ deploy "$(spec an_orq '[{"task_name":"go","trigger":"an_kid"}]')"
 expect_ok "run do orquestrador" "CALL conduit.run('an_orq', '2022-07-01')"
 expect_value "com a família do orquestrador, dag_name em cada linha" "an_kid:k1:SUCCESS,an_orq:go:SUCCESS" \
     "SELECT string_agg(dag_name || ':' || task_name || ':' || outcome, ',' ORDER BY dag_name) FROM conduit.executions('an_orq')"
-expect_value "tentativas e janelas na saída" "3|t" \
+expect_value "tentativas e janelas na saída" "3|true" \
     "SELECT count(*) || '|' || bool_or(is_final_attempt) FROM conduit.executions('an_retry') WHERE task_name = 'an_flaky'"
 
 # ------------------------------------------------------------------------------

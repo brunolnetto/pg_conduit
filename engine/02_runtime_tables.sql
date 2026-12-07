@@ -95,18 +95,31 @@ CREATE TABLE IF NOT EXISTS dag_engine.state_transitions (
     new_state VARCHAR(20),
     transition_ts TIMESTAMP DEFAULT clock_timestamp()
 );
+-- Tentativas (#67): a tentativa a que a transição se refere e, na saída de RUNNING para
+-- PENDING (retry) ou FAILED, o erro daquela tentativa. Antes o erro de uma tentativa
+-- intermediária se perdia: a seguinte sobrescrevia task_instances.error_text.
+ALTER TABLE dag_engine.state_transitions
+    ADD COLUMN IF NOT EXISTS attempt    INT,
+    ADD COLUMN IF NOT EXISTS error_text TEXT;
+CREATE INDEX IF NOT EXISTS idx_state_transitions_run_task
+    ON dag_engine.state_transitions (run_id, task_name, transition_ts);
 
 -- Trigger Function para registrar qualquer mudança de STATE das tarefas
 CREATE OR REPLACE FUNCTION dag_engine.log_task_state_transition()
 RETURNS TRIGGER AS $$
 BEGIN
     IF (TG_OP = 'INSERT') OR (NEW.status IS DISTINCT FROM OLD.status) THEN
-        INSERT INTO dag_engine.state_transitions (run_id, task_name, old_state, new_state)
+        -- Ao sair de RUNNING, a tentativa é a que terminou (no retry, NEW.attempt já é a
+        -- próxima); o erro perde o prefixo que o retry põe em task_instances.error_text.
+        INSERT INTO dag_engine.state_transitions (run_id, task_name, old_state, new_state, attempt, error_text)
         VALUES (
             NEW.run_id,
             NEW.task_name,
             CASE WHEN TG_OP = 'INSERT' THEN 'NONE' ELSE OLD.status END,
-            NEW.status
+            NEW.status,
+            CASE WHEN TG_OP = 'UPDATE' AND OLD.status = 'RUNNING' THEN OLD.attempt ELSE NEW.attempt END,
+            CASE WHEN TG_OP = 'UPDATE' AND OLD.status = 'RUNNING' AND NEW.status IN ('PENDING', 'FAILED')
+                 THEN regexp_replace(NEW.error_text, '^Retry \| Último erro: ', '') END
         );
         
         -- Canal existente: eventos MLOps assíncronos em tempo real

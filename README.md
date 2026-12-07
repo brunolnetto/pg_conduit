@@ -43,8 +43,8 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 2. **`dag_medallion`**  
    Observability model:
    - **Bronze**: raw execution/state snapshots
-   - **Silver**: normalized dimensions/facts (`dim_task`, `dim_run`, `fato_task_exec`)
-   - **Gold**: SLA, critical-path, and health-oriented analytics
+   - **Silver**: normalized dimensions/facts (`dim_task` per version, `dim_run`, `fato_task_exec` per attempt)
+   - **Gold**: the execution cube (`gold_execution_cube`) and SLA, critical-path, and health-oriented analytics
 
 3. **`dag_semantic`**  
    Reporting/consumption layer for operational and management views.
@@ -285,11 +285,12 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
 | `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations) |
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
+| `conduit.executions(dag_name)` | the execution cube: one row per run × task × attempt, with version, date, topology, chunk, outcome, duration, queue wait, volume, SLA and metrics accumulated up to that run, see [Execution cube](#execution-cube) |
 | `conduit.table_layers` | tables with a registered layer or touched by active tasks: layer (NULL = not registered), tasks that write and read each one |
 | `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
 | `conduit.version_impact(dag_name)` | per task and version, against the previous one: success rate, logical-task wall, p95, queue wait and an impact signal (INCREMENTAL runs only) |
 | `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition |
-| `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, on the final failure, the error |
+| `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, when an attempt fails (retry or final failure), its error |
 | `conduit.throughput(dag_name)` | per day: tasks, success rate, wall, average parallelism, tasks per wall hour, 7-day average and day-over-day change |
 | `conduit.reliability(dag_name)` | weekly (against the previous 4 weeks) and monthly (× SLA) reliability, INCREMENTAL runs only |
 | `conduit.health_history(dag_name)` | streaks of healthy/degraded days per task and version, with a 32-day bitmap on the current streak |
@@ -304,8 +305,42 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
 `task_performance`, `diff_versions(dag_name)`, `version_impact`, `concurrency`, `audit_trail`, `throughput`, `reliability`,
-`health_history`, `anomalies`, `alerts`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
+`health_history`, `anomalies`, `alerts`, `executions`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
 triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
+
+### Execution cube
+
+`conduit.executions(dag_name)` reads `dag_medallion.gold_execution_cube`, which the telemetry
+step of every run (backfills included) loads for that run. It is the table to point a BI
+tool at:
+
+- **Grain: run × task × attempt.** A retried task has one row per attempt: the earlier
+  ones with `outcome = 'RETRY'`, their own duration and their own error; the last one with
+  `is_final_attempt`. Filter `is_final_attempt` to count executions, as the reports do.
+- **Dimensions, denormalized:** DAG, version, `run_date`, `day_of_week`, `month`, run type,
+  the task's topological layer, root/leaf **in the version of that run**, chunk
+  (`logical_task_name`, `chunk_index`) and error class.
+- **Measures of that execution:** outcome, duration, queue wait, volume, and SLA: the
+  version's `sla_ms_override`, otherwise the p95 of the previous successful executions in
+  the executions window (`sla_target_ms`, `sla_breached`).
+- **Metrics accumulated up to that run**, in two windows: `days_*` over the executions of
+  the last N days up to `run_date` (`dag_engine.analytics_window_days`, default 30) and
+  `runs_*` over the last N executions up to that one (`dag_engine.analytics_window_runs`,
+  default 20). Each has executions, success rate, retry rate, p50 and p95 (successful
+  executions). A historical row does not change as history grows; the current figures
+  are in `conduit.health`.
+
+```sql
+-- success rate of each task over its last 20 executions, as it was on each day
+SELECT run_date, task_name, runs_executions, runs_success_rate, runs_p95_ms
+FROM conduit.executions('daily') WHERE is_final_attempt ORDER BY task_name, run_date;
+```
+
+Underneath, `dag_engine.state_transitions` records the attempt of each transition and, when
+an attempt fails, its error; `fato_task_exec` has one row per attempt, and `dim_task` one
+row per version × task, so an old execution keeps the topology it ran with.
+`dag_semantic.vw_master` and `dag_semantic.dashboard_config` were removed: the cube replaces
+the first, and nothing read the second.
 
 ### Manifest
 
@@ -672,7 +707,7 @@ that version's topology (functions, arguments, dependencies, chunks, retries) in
   read during execution.
 - A task is identified by `(dag_name, task_name)`: two DAGs can both have a `load` task.
   Dependencies always refer to tasks of the same DAG, and the telemetry keeps them apart:
-  `dim_task`, `fato_task_exec`, `alert_log` and the gold/semantic views carry `dag_name`, and
+  `dim_task`, `fato_task_exec`, `gold_execution_cube`, `alert_log` and the gold/semantic views carry `dag_name`, and
   their baselines (p95 SLA, z-scores, health score, version regression) are per DAG and task.
   Group or join those views by `dag_name, task_name`, not by `task_name` alone.
 

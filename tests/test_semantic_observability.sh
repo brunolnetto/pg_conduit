@@ -368,8 +368,8 @@ expect_value "conduit.executions: as tentativas que falharam de so_flaky, em D2 
 expect_value "conduit.executions: falhas, vítimas e versão por data" "2|2|17|8" \
     "SELECT COUNT(*) FILTER (WHERE outcome = 'FAILED' AND task_name = 'so_load'),
             COUNT(*) FILTER (WHERE is_upstream_victim AND task_name = 'so_report'),
-            COUNT(DISTINCT run_date) FILTER (WHERE version_tag = '$V1'),
-            COUNT(DISTINCT run_date) FILTER (WHERE version_tag = '$V2' AND run_date >= DATE '$D17')
+            COUNT(DISTINCT run_date) FILTER (WHERE version = '$V1'),
+            COUNT(DISTINCT run_date) FILTER (WHERE version = '$V2' AND run_date >= DATE '$D17')
      FROM conduit.executions('so_main') WHERE dag_name = 'so_main'"
 expect_value "conduit.executions: topologia (raiz, folha, camada) de so_report em D24" "t|t|3" \
     "SELECT (SELECT bool_and(is_root) FROM conduit.executions('so_main') WHERE task_name = 'so_extract'),

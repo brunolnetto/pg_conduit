@@ -29,6 +29,7 @@ WITH base AS (
         f.dag_name                                                       -- task_name é único só no DAG (#28)
     FROM dag_medallion.fato_task_exec f
     JOIN dag_medallion.dim_task dt ON dt.task_sk = f.task_sk
+    WHERE f.is_final_attempt                                             -- execuções, não tentativas
     GROUP BY f.dag_name, f.task_name
 ),
 scored AS (
@@ -78,7 +79,9 @@ sla_final AS (
         dt.task_name,
         COALESCE(t.sla_ms_override, sc.sla_p95_ms) AS sla_limit_ms,
         CASE WHEN t.sla_ms_override IS NOT NULL THEN TRUE ELSE FALSE END AS is_manual
-    FROM dag_medallion.dim_task dt
+    -- dim_task tem uma linha por versão: uma por task basta aqui
+    FROM (SELECT DISTINCT ON (dag_name, task_name) * FROM dag_medallion.dim_task
+          ORDER BY dag_name, task_name, version_id DESC NULLS LAST) dt
     LEFT JOIN dag_engine.tasks t ON t.dag_name IS NOT DISTINCT FROM dt.dag_name AND t.task_name = dt.task_name
     LEFT JOIN sla_calc sc ON sc.dag_name IS NOT DISTINCT FROM dt.dag_name AND sc.task_name = dt.task_name
 )
@@ -494,23 +497,165 @@ DROP PROCEDURE IF EXISTS dag_medallion.proc_ensure_partition(DATE);
 DROP TABLE IF EXISTS dag_medallion.fato_task_exec_partitioned CASCADE;   -- leva as partições
 
 -- ============================================================
+-- GOLD: gold_execution_cube — o cubo de execução (#67)
+-- ============================================================
+-- Uma linha por run × task × tentativa, com as dimensões desnormalizadas (DAG, versão,
+-- data e calendário, tipo de run, camada topológica, raiz/folha, chunk, classe de erro) e
+-- as medidas daquela execução (resultado, duração, fila, volume, SLA). Carregado por run
+-- em proc_run_medallion, também em BACKFILL. Sem colunas que dependem do momento da
+-- consulta: uma linha histórica não muda quando o histórico cresce.
+--
+-- Métricas acumuladas *até aquela run* (point-in-time), sobre as execuções finais da task:
+--   days_*: as dos últimos N dias até a run_date (dag_engine.analytics_window_days, 30);
+--   runs_*: as últimas N execuções até aquela, inclusive (dag_engine.analytics_window_runs, 20).
+-- Execuções, taxa de sucesso e de retry; p50 e p95 das que terminaram em SUCCESS.
+-- SLA: sla_ms_override da versão; sem ele, o p95 das execuções anteriores com sucesso na
+-- janela por execuções (sem histórico, sem alvo). sla_breached só vale para SUCCESS.
+CREATE TABLE IF NOT EXISTS dag_medallion.gold_execution_cube (
+    run_id              INT          NOT NULL,
+    task_name           VARCHAR(100) NOT NULL,
+    attempt             INT          NOT NULL,
+    dag_name            VARCHAR(100),
+    version_id          INT,
+    version_tag         VARCHAR(50),
+    run_date            DATE         NOT NULL,
+    run_type            VARCHAR(20),
+    day_of_week         INT,           -- 0 = domingo
+    month               DATE,
+    logical_task_name   VARCHAR(100),
+    is_chunk            BOOLEAN,
+    chunk_index         INT,
+    topological_layer   INT,
+    is_root             BOOLEAN,
+    is_leaf             BOOLEAN,
+    outcome             VARCHAR(20),   -- SUCCESS, FAILED, RETRY, UPSTREAM_FAILED, SKIPPED
+    is_final_attempt    BOOLEAN,
+    had_retry           BOOLEAN,
+    is_upstream_victim  BOOLEAN,
+    error_class         VARCHAR(50),
+    error_text          TEXT,
+    start_ts            TIMESTAMP,
+    end_ts              TIMESTAMP,
+    duration_ms         NUMERIC,
+    queue_wait_ms       NUMERIC,
+    rows_processed      BIGINT,
+    sla_target_ms       NUMERIC,
+    sla_breached        BOOLEAN,
+    window_days         INT,
+    days_executions     INT,
+    days_success_rate   NUMERIC,
+    days_retry_rate     NUMERIC,
+    days_p50_ms         NUMERIC,
+    days_p95_ms         NUMERIC,
+    window_runs         INT,
+    runs_executions     INT,
+    runs_success_rate   NUMERIC,
+    runs_retry_rate     NUMERIC,
+    runs_p50_ms         NUMERIC,
+    runs_p95_ms         NUMERIC,
+    loaded_at           TIMESTAMP DEFAULT clock_timestamp(),
+    PRIMARY KEY (run_id, task_name, attempt)
+);
+CREATE INDEX IF NOT EXISTS idx_gold_execution_cube_dag_date ON dag_medallion.gold_execution_cube (dag_name, run_date);
+
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_execution_cube(p_run_id INT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_days INT := GREATEST(COALESCE(NULLIF(current_setting('dag_engine.analytics_window_days', true), '')::INT, 30), 1);
+    v_runs INT := GREATEST(COALESCE(NULLIF(current_setting('dag_engine.analytics_window_runs', true), '')::INT, 20), 1);
+BEGIN
+    DELETE FROM dag_medallion.gold_execution_cube WHERE run_id = p_run_id;
+
+    INSERT INTO dag_medallion.gold_execution_cube (
+        run_id, task_name, attempt, dag_name, version_id, version_tag, run_date, run_type,
+        day_of_week, month, logical_task_name, is_chunk, chunk_index, topological_layer, is_root, is_leaf,
+        outcome, is_final_attempt, had_retry, is_upstream_victim, error_class, error_text,
+        start_ts, end_ts, duration_ms, queue_wait_ms, rows_processed, sla_target_ms, sla_breached,
+        window_days, days_executions, days_success_rate, days_retry_rate, days_p50_ms, days_p95_ms,
+        window_runs, runs_executions, runs_success_rate, runs_retry_rate, runs_p50_ms, runs_p95_ms
+    )
+    WITH cur AS (
+        SELECT DISTINCT f.dag_name, f.task_name, f.run_date
+        FROM dag_medallion.fato_task_exec f WHERE f.run_id = p_run_id
+    ),
+    hist AS (
+        -- execuções finais da task até esta run, da mais recente (n = 1 é a desta run)
+        SELECT c.task_name, h.final_status, h.had_retry, h.duration_ms,
+               h.run_date > c.run_date - v_days                                         AS in_days,
+               row_number() OVER (PARTITION BY c.task_name ORDER BY h.run_date DESC, h.run_id DESC) AS n
+        FROM cur c
+        JOIN dag_medallion.fato_task_exec h
+          ON h.dag_name IS NOT DISTINCT FROM c.dag_name AND h.task_name = c.task_name AND h.is_final_attempt
+         AND (h.run_date < c.run_date OR (h.run_date = c.run_date AND h.run_id <= p_run_id))
+    ),
+    win AS (
+        SELECT task_name,
+               count(*) FILTER (WHERE in_days)                                                    AS d_n,
+               round(100.0 * count(*) FILTER (WHERE in_days AND final_status = 'SUCCESS')
+                     / NULLIF(count(*) FILTER (WHERE in_days), 0), 2)                            AS d_ok,
+               round(100.0 * count(*) FILTER (WHERE in_days AND had_retry)
+                     / NULLIF(count(*) FILTER (WHERE in_days), 0), 2)                            AS d_retry,
+               round((percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
+                      FILTER (WHERE in_days AND final_status = 'SUCCESS'))::NUMERIC, 2)          AS d_p50,
+               round((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                      FILTER (WHERE in_days AND final_status = 'SUCCESS'))::NUMERIC, 2)          AS d_p95,
+               count(*) FILTER (WHERE n <= v_runs)                                                AS r_n,
+               round(100.0 * count(*) FILTER (WHERE n <= v_runs AND final_status = 'SUCCESS')
+                     / NULLIF(count(*) FILTER (WHERE n <= v_runs), 0), 2)                        AS r_ok,
+               round(100.0 * count(*) FILTER (WHERE n <= v_runs AND had_retry)
+                     / NULLIF(count(*) FILTER (WHERE n <= v_runs), 0), 2)                        AS r_retry,
+               round((percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
+                      FILTER (WHERE n <= v_runs AND final_status = 'SUCCESS'))::NUMERIC, 2)      AS r_p50,
+               round((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                      FILTER (WHERE n <= v_runs AND final_status = 'SUCCESS'))::NUMERIC, 2)      AS r_p95,
+               round((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                      FILTER (WHERE n BETWEEN 2 AND v_runs + 1 AND final_status = 'SUCCESS'))::NUMERIC, 2) AS prev_p95
+        FROM hist
+        GROUP BY task_name
+    )
+    SELECT
+        f.run_id, f.task_name, f.attempt, f.dag_name, dr.version_id, dv.version_tag, f.run_date, f.run_type,
+        EXTRACT(DOW FROM f.run_date)::INT, date_trunc('month', f.run_date)::DATE,
+        f.logical_task_name, f.is_chunk, f.chunk_index, dt.topological_layer, dt.is_root, dt.is_leaf,
+        f.final_status, f.is_final_attempt, f.had_retry, f.is_upstream_victim, ec.error_class_name, f.error_text,
+        f.start_ts, f.end_ts, f.duration_ms, f.queue_wait_ms, f.rows_processed,
+        COALESCE(dt.sla_ms_override::NUMERIC, w.prev_p95),
+        CASE WHEN f.final_status = 'SUCCESS' AND COALESCE(dt.sla_ms_override::NUMERIC, w.prev_p95) IS NOT NULL
+             THEN f.duration_ms > COALESCE(dt.sla_ms_override::NUMERIC, w.prev_p95) END,
+        v_days, w.d_n, w.d_ok, w.d_retry, w.d_p50, w.d_p95,
+        v_runs, w.r_n, w.r_ok, w.r_retry, w.r_p50, w.r_p95
+    FROM dag_medallion.fato_task_exec f
+    JOIN dag_engine.dag_runs dr                ON dr.run_id = f.run_id
+    LEFT JOIN dag_engine.dag_versions dv       ON dv.version_id = dr.version_id
+    LEFT JOIN dag_medallion.dim_task dt        ON dt.task_sk = f.task_sk
+    LEFT JOIN dag_medallion.dim_error_class ec ON ec.error_class_sk = f.error_class_sk
+    LEFT JOIN win w                            ON w.task_name = f.task_name
+    WHERE f.run_id = p_run_id;
+END;
+$$;
+
+-- ============================================================
 -- O META-DAG PROCESSOR (Chamado Autônomo pelo Motor Principal da DAG)
 -- ============================================================
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_run_medallion(p_run_id INT)
 LANGUAGE plpgsql AS $$
 DECLARE
-    v_run_type TEXT;
+    v_run_type   TEXT;
+    v_version_id INT;
 BEGIN
-    SELECT run_type INTO v_run_type FROM dag_engine.dag_runs WHERE run_id = p_run_id;
+    SELECT run_type, version_id INTO v_run_type, v_version_id FROM dag_engine.dag_runs WHERE run_id = p_run_id;
 
     CALL dag_medallion.proc_ingest_bronze(p_run_id);
-    CALL dag_medallion.proc_upsert_dim_task();
+    IF v_version_id IS NOT NULL THEN
+        CALL dag_medallion.proc_upsert_dim_task(v_version_id);    -- topologia da versão da run
+    END IF;
     CALL dag_medallion.proc_upsert_fato_task_exec(p_run_id);
+    CALL dag_medallion.proc_upsert_execution_cube(p_run_id);     -- cubo de execução (#67)
     CALL dag_medallion.proc_upsert_health_cumulative(p_run_id);  -- NOVO (DATINT)
     CALL dag_medallion.proc_upsert_health_array(p_run_id);       -- NOVO (DATINT)
     CALL dag_medallion.proc_upsert_dim_run(p_run_id);             -- dim_run Silver
 
-    -- Backfill: as partes globais (arestas, views gold sobre todo o histórico, dashboard)
+    -- Backfill: as partes globais (arestas, views gold sobre todo o histórico)
     -- são refeitas uma vez no fim do catchup (proc_refresh_global_telemetry), não a cada
     -- dia; o relatório de plantão não se aplica a dias históricos.
     IF v_run_type = 'BACKFILL' THEN
@@ -521,14 +666,13 @@ BEGIN
 END;
 $$;
 
--- Partes da telemetria que não dependem de uma run: arestas de dependência, views gold
--- materializadas e datas do dashboard. Chamada por proc_run_medallion (runs não-BACKFILL)
+-- Partes da telemetria que não dependem de uma run: arestas de dependência e views gold
+-- materializadas. Chamada por proc_run_medallion (runs não-BACKFILL)
 -- e uma vez no fim de proc_catchup.
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_refresh_global_telemetry()
 LANGUAGE plpgsql AS $$
 BEGIN
     CALL dag_medallion.proc_populate_dim_dependency_edge();       -- dim_dependency_edge Silver
     CALL dag_medallion.proc_refresh_gold_views();                -- refresh das mat views gold
-    CALL dag_semantic.proc_refresh_dashboard_config();           -- datas do dashboard
 END;
 $$;
