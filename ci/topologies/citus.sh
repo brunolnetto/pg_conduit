@@ -112,7 +112,7 @@ check_eq "venda_dia é distribuída" "h" "$($Q -c "SELECT partmethod FROM pg_dis
 echo "▶ runs"
 for d in 2024-05-01 2024-05-02; do
     $P -q -c "CALL conduit.run('cs_dag', '$d', raise_on_failure => false)" >/dev/null 2>&1 || true
-    $Q -c "SELECT '     ' || task_name || ' [' || status || ']: ' || error_text FROM conduit.run_status('cs_dag', '$d')
+    $Q -c "SELECT '     ' || task_name || ' [' || status || ']: ' || COALESCE(error, '') FROM conduit.run_status('cs_dag', '$d')
            WHERE status NOT IN ('SUCCESS')"
 done
 check_eq "runs em SUCCESS" "SUCCESS,SUCCESS" "$($Q -c "SELECT string_agg(status, ',' ORDER BY run_date) FROM conduit.runs WHERE dag_name = 'cs_dag'")"
