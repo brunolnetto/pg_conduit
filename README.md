@@ -916,6 +916,27 @@ the setting.
 
 ---
 
+## Citus
+
+Install pg_conduit on the **coordinator**. Orchestration (state, workers, schedules)
+stays there; the work of each task is distributed by Citus, because the task routines
+run their SQL against distributed and reference tables. CI runs this topology on every
+pull request (`ci/topologies/citus.sh`: coordinator + 2 workers), covering idempotent
+`DELETE`/`INSERT` per run date, data contracts, lineage and layers on distributed tables.
+
+- **Chunking `range`** works as is: `conduit.chunk_window()` takes no column, so Citus
+  evaluates it on the coordinator and sends a constant to the workers.
+- **Chunking `hash`**: Citus rejects `conduit.in_chunk(column)` in a distributed query
+  (a STABLE function called with a column). Write the same predicate in the routine,
+  with the session-dependent part in functions that take no column:
+  ```sql
+  WHERE (hashtext(cliente_id::text) & 2147483647) % conduit.chunk_modulus() = conduit.chunk_slot()
+  ```
+  The deploy accepts this form as the chunk filter. Chunk by the distribution column, so
+  each chunk's rows stay colocated. Unlike `in_chunk`, a NULL value falls in no chunk.
+- Citus already parallelizes a distributed statement across workers; chunking adds
+  parallelism on top only when one task's statement is the bottleneck.
+
 ## Important Caveats
 
 - `conduit.run` and `conduit.catchup` `COMMIT` between steps, so they cannot run inside a

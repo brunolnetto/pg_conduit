@@ -83,6 +83,10 @@ BEGIN
         PERFORM set_config('conduit.chunk_index', i::TEXT, true);
         PERFORM set_config('conduit.chunk_hash_index', i::TEXT, true);
         IF conduit.in_chunk(v) THEN v_out := v_out || i::TEXT; END IF;
+        -- a forma escrita (Citus) escolhe o mesmo chunk
+        IF v IS NOT NULL AND conduit.in_chunk(v) IS DISTINCT FROM ((hashtext(v::text) & 2147483647) % conduit.chunk_modulus() = conduit.chunk_slot()) THEN
+            RAISE EXCEPTION 'chunk_modulus/chunk_slot divergem de in_chunk para %', v;
+        END IF;
     END LOOP;
     RETURN array_to_string(v_out, ',');
 END $$;

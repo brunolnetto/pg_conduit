@@ -246,6 +246,26 @@ RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
          = greatest(0, nullif(current_setting('conduit.chunk_hash_index', true), '')::INT);
 $$;
 
+-- chunk_modulus / chunk_slot (#78): o predicado de in_chunk escrito na própria rotina,
+--   WHERE (hashtext(<coluna>::text) & 2147483647) % conduit.chunk_modulus() = conduit.chunk_slot()
+-- para o Citus, que recusa função STABLE chamada com coluna (in_chunk(coluna)) numa
+-- consulta distribuída: estas não recebem coluna, o Citus as avalia no coordenador e
+-- envia constantes aos workers. Fora de um chunk hash: módulo 1 e slot 0 (tudo passa).
+-- Diferença de in_chunk: valor NULL não cai em nenhum chunk (hashtext(NULL) é NULL).
+CREATE OR REPLACE FUNCTION conduit.chunk_modulus()
+RETURNS INT LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN greatest(1, nullif(current_setting('conduit.chunk_hash_buckets', true), '')::INT);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION conduit.chunk_slot()
+RETURNS INT LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN greatest(0, nullif(current_setting('conduit.chunk_hash_index', true), '')::INT);
+END;
+$$;
+
 -- chunk_window: janela semiaberta [início, fim) do chunk "range" dentro do dia da run
 -- (o dia dividido em buckets faixas contíguas); fora de um chunk range, o dia inteiro
 -- de conduit.run_date() (fora de uma run: ERROR, como run_date()).
@@ -1146,6 +1166,10 @@ COMMENT ON FUNCTION conduit.prev_run_date(DATE) IS
 COMMENT ON FUNCTION conduit.in_chunk(anyelement) IS
     'Chamada de dentro de uma task com chunk_config method "hash": true se value pertence ao chunk '
     'corrente ((hashtext(value::text) & 2147483647) % buckets = index; NULL cai no chunk 0). Fora de um chunk hash: true.';
+COMMENT ON FUNCTION conduit.chunk_modulus() IS
+    'Chunk hash corrente: número de buckets (1 fora de um chunk hash). Para escrever o predicado de in_chunk na rotina (Citus).';
+COMMENT ON FUNCTION conduit.chunk_slot() IS
+    'Chunk hash corrente: índice do bucket (0 fora de um chunk hash). Uso: (hashtext(col::text) & 2147483647) % conduit.chunk_modulus() = conduit.chunk_slot().';
 COMMENT ON FUNCTION conduit.chunk_window() IS
     'Chamada de dentro de uma task com chunk_config method "range": janela semiaberta [início, fim) '
     'do chunk corrente no dia da run. Fora de um chunk range: o dia inteiro de conduit.run_date().';

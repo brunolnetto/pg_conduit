@@ -71,10 +71,13 @@ FROM generate_series(1, 4000) g;
 CREATE PROCEDURE cs.agregar(p DATE) LANGUAGE plpgsql AS $$
 DECLARE v_n BIGINT;
 BEGIN
-    DELETE FROM cs.venda_dia WHERE dia = p AND conduit.in_chunk(cliente_id);
+    -- No Citus o predicado de in_chunk vai escrito: só funções sem coluna da sessão
+    DELETE FROM cs.venda_dia WHERE dia = p
+        AND (hashtext(cliente_id::text) & 2147483647) % conduit.chunk_modulus() = conduit.chunk_slot();
     INSERT INTO cs.venda_dia (dia, cliente_id, total, vendas)
     SELECT p, cliente_id, sum(valor), count(*) FROM cs.venda_limpa
-    WHERE vendido_em >= p AND vendido_em < p + 1 AND conduit.in_chunk(cliente_id)
+    WHERE vendido_em >= p AND vendido_em < p + 1
+      AND (hashtext(cliente_id::text) & 2147483647) % conduit.chunk_modulus() = conduit.chunk_slot()
     GROUP BY cliente_id;
     GET DIAGNOSTICS v_n = ROW_COUNT;
     PERFORM conduit.report_rows(v_n);
