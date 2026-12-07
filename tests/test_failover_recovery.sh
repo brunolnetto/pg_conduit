@@ -70,8 +70,11 @@ expect_value "b está na tentativa 2" "2" \
 expect_value "a transição RUNNING → PENDING de b está na trilha de auditoria" "1" \
     "SELECT count(*) FROM dag_engine.state_transitions WHERE run_id = $(RUN 2024-07-01)
      AND task_name = 'b' AND old_state = 'RUNNING' AND new_state = 'PENDING'"
-expect_value "alerta FAILOVER_RECOVERY com o modo" "FAILOVER_RECOVERY|requeue" \
-    "SELECT alert_type || '|' || (payload->>'mode') FROM conduit.alerts('fr_dag') WHERE run_date = '2024-07-01'"
+expect_value "alerta FAILOVER_RECOVERY com o modo e o motivo" "FAILOVER_RECOVERY|requeue|true" \
+    "SELECT alert_type || '|' || (payload->>'mode') || '|' || (payload->>'reason' LIKE '%não existe%')
+     FROM dag_engine.alert_log WHERE dag_name = 'fr_dag' AND run_date = '2024-07-01'"
+expect_value "e aparece em conduit.alerts" "FAILOVER_RECOVERY" \
+    "SELECT alert_type FROM conduit.alerts('fr_dag') WHERE run_date = '2024-07-01'"
 expect_value "nada mais órfão" "0" "SELECT count(*) FROM dag_engine.fn_orphaned_runs()"
 
 # ------------------------------------------------------------------------------

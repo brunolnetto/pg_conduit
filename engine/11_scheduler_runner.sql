@@ -410,6 +410,114 @@ BEGIN
 END;
 $$;
 
+-- 9.10e Runs órfãs e recuperação após failover (#73)
+-- Num failover as sessões do primário antigo morrem com ele, e as runs que estavam em
+-- andamento chegam RUNNING ao primário novo sem ninguém que as avance. Uma run RUNNING
+-- é órfã quando:
+--   - não tem lease (nunca teve, ou o coordenador o perdeu sem dono novo);
+--   - o lease é de outra timeline (o coordenador era do primário anterior);
+--   - o lease é deste nó e o pid do coordenador não existe mais (a sessão morreu);
+--   - o lease venceu (coordenador de outro nó que parou de renová-lo).
+CREATE OR REPLACE FUNCTION dag_engine.fn_orphaned_runs()
+RETURNS TABLE (run_id INT, dag_name TEXT, run_date DATE, run_type TEXT,
+               system_identifier BIGINT, timeline INT, pid INT, reason TEXT)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_me RECORD := dag_engine.fn_node_identity();
+BEGIN
+    RETURN QUERY
+    SELECT x.* FROM (
+        SELECT r.run_id, r.dag_name::TEXT, r.run_date, r.run_type::TEXT,
+               COALESCE(l.system_identifier, r.coordinator_system_identifier),
+               COALESCE(l.timeline, r.coordinator_timeline),
+               COALESCE(l.pid, r.coordinator_pid),
+               CASE
+                   WHEN l.run_id IS NULL THEN 'a run não tem lease de coordenador'
+                   WHEN l.timeline IS DISTINCT FROM v_me.timeline THEN
+                       format('o coordenador era da timeline %s; o nó está na timeline %s',
+                              COALESCE(l.timeline::TEXT, '?'), COALESCE(v_me.timeline::TEXT, '?'))
+                   WHEN l.system_identifier IS NOT DISTINCT FROM v_me.system_identifier
+                        AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.pid = l.pid) THEN
+                       format('o coordenador (pid %s) não existe mais neste nó', l.pid)
+                   WHEN l.expires_at <= clock_timestamp()::TIMESTAMP THEN
+                       format('o lease venceu em %s', l.expires_at)
+               END AS reason
+        FROM dag_engine.dag_runs r
+        LEFT JOIN dag_engine.coordinator_lease l ON l.run_id = r.run_id
+        WHERE r.status = 'RUNNING'
+    ) x
+    WHERE x.reason IS NOT NULL
+    ORDER BY x.run_date, x.run_id;
+END;
+$$;
+
+-- fn_recover_run: assume uma run órfã nesta sessão e a prepara (não faz COMMIT).
+--   requeue: as tasks RUNNING voltam a PENDING com tentativa nova; as SUCCESS ficam
+--            (o contrato de task exige idempotência por data). O chamador
+--            (proc_run_dag) retoma o loop.
+--   fail:    as tasks RUNNING viram FAILED com o erro de failover, as PENDING
+--            UPSTREAM_FAILED, e a run fecha FAILED.
+-- Os workers da run que ainda existam neste nó são terminados (o resultado deles não
+-- seria coletado), e a recuperação vira um alerta FAILOVER_RECOVERY.
+CREATE OR REPLACE FUNCTION dag_engine.fn_recover_run(p_run_id INT, p_mode TEXT, p_reason TEXT)
+RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    v_run     RECORD;
+    v_old     RECORD;
+    v_payload JSONB;
+BEGIN
+    SELECT * INTO v_run FROM dag_engine.dag_runs WHERE run_id = p_run_id;
+    SELECT * INTO v_old FROM dag_engine.coordinator_lease WHERE run_id = p_run_id;
+    PERFORM dag_engine.fn_lease_acquire(p_run_id, TRUE);
+
+    BEGIN
+        PERFORM pg_terminate_backend(a.pid) FROM pg_stat_activity a
+        WHERE a.pid <> pg_backend_pid()
+          AND a.query LIKE 'SELECT dag_engine.fn_bgw_task(' || p_run_id || ', %';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    -- Conexões do coordenador morto: os nomes não existem nesta sessão
+    DELETE FROM dag_engine.async_workers WHERE run_id = p_run_id;
+
+    IF p_mode = 'requeue' THEN
+        UPDATE dag_engine.task_instances
+        SET status         = 'PENDING',
+            attempt        = attempt + 1,
+            retry_after_ts = NULL,
+            worker_conn    = NULL,
+            error_text     = 'Failover | ' || p_reason
+        WHERE run_id = p_run_id AND status = 'RUNNING';
+    ELSE
+        UPDATE dag_engine.task_instances
+        SET status      = 'FAILED',
+            end_ts      = clock_timestamp(),
+            worker_conn = NULL,
+            error_text  = 'Run interrompida por failover: ' || p_reason,
+            duration_ms = EXTRACT(EPOCH FROM (clock_timestamp() - start_ts)) * 1000
+        WHERE run_id = p_run_id AND status = 'RUNNING';
+        UPDATE dag_engine.task_instances
+        SET status = 'UPSTREAM_FAILED', end_ts = clock_timestamp(),
+            error_text = 'Run encerrada por failover'
+        WHERE run_id = p_run_id AND status = 'PENDING';
+        UPDATE dag_engine.dag_runs SET status = 'FAILED', end_ts = clock_timestamp() WHERE run_id = p_run_id;
+        DELETE FROM dag_engine.coordinator_lease WHERE run_id = p_run_id;
+    END IF;
+
+    v_payload := jsonb_build_object(
+        'alert_type', 'FAILOVER_RECOVERY', 'run_id', p_run_id, 'dag_name', v_run.dag_name,
+        'run_date', v_run.run_date, 'mode', p_mode, 'reason', p_reason,
+        'previous_coordinator', jsonb_build_object(
+            'system_identifier', COALESCE(v_old.system_identifier, v_run.coordinator_system_identifier),
+            'timeline', COALESCE(v_old.timeline, v_run.coordinator_timeline),
+            'pid', COALESCE(v_old.pid, v_run.coordinator_pid)),
+        'ts', clock_timestamp());
+    INSERT INTO dag_engine.alert_log (alert_type, dag_name, run_date, payload)
+    VALUES ('FAILOVER_RECOVERY', v_run.dag_name, v_run.run_date, v_payload);
+    PERFORM pg_notify('dag_alerts', v_payload::TEXT);
+    RAISE NOTICE '♻️  Run % de "%" em % recuperada (%): %', p_run_id, v_run.dag_name, v_run.run_date, p_mode, p_reason;
+END;
+$$;
+
 -- 9.11 proc_run_dag: substituição final — async dispatch + versionamento combinados
 -- Loop de 4 fases: COLETA workers que terminaram → aguarda se ainda em voo →
 -- DESPACHA tasks elegíveis → avalia estado final (deadlock/success/fail).
@@ -455,6 +563,9 @@ DECLARE
     v_spec          JSONB;
     v_renewed       BOOLEAN;
     v_hint          TEXT;
+    v_me            RECORD;
+    v_resume        BOOLEAN := FALSE;
+    v_reason        TEXT;
 BEGIN
     PERFORM dag_engine.fn_assert_not_in_transaction('proc_run_dag');
     -- Pool de uma run que abortou com erro nesta sessão: não serve a ninguém
@@ -480,30 +591,70 @@ BEGIN
         RAISE NOTICE '🚀 Iniciando DAG Async [%] para: %', p_dag_name, p_data;
     END IF;
 
+    v_me := dag_engine.fn_node_identity();
     BEGIN
         -- conduit.parent_run_id: definido por conduit.trigger_dag na sessão que roda o
         -- filho, para a run já nascer ligada ao orquestrador (conduit.prev_run_date de
         -- um filho sem schedule usa o do orquestrador)
-        INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id, parent_run_id)
+        INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id, parent_run_id,
+                                         coordinator_system_identifier, coordinator_timeline,
+                                         coordinator_addr, coordinator_pid)
         VALUES (p_dag_name, p_data, p_run_type, v_version_id,
-                NULLIF(current_setting('conduit.parent_run_id', true), '')::INT)
+                NULLIF(current_setting('conduit.parent_run_id', true), '')::INT,
+                v_me.system_identifier, v_me.timeline, inet_server_addr(), pg_backend_pid())
         RETURNING run_id INTO v_run_id;
     EXCEPTION WHEN unique_violation THEN
-        RAISE EXCEPTION 'Run já existe para "%" em %.', p_dag_name, p_data
-            USING HINT = format('Para reprocessar: CALL dag_engine.proc_clear_run(%L, %L);', p_dag_name, p_data);
+        v_resume := TRUE;
     END;
-    -- Esta sessão é a coordenadora da run (#75)
-    PERFORM dag_engine.fn_lease_acquire(v_run_id);
 
-    -- Topologia da run: o spec da versão carimbada, fixado nas instâncias
-    INSERT INTO dag_engine.task_instances (
-        run_id, task_name, call_fn, call_args, dependencies, chunk_config,
-        max_retries, retry_delay_seconds, task_order, is_chunk, chunk_index, parent_task)
-    SELECT v_run_id, r.task_name, r.call_fn, r.call_args, r.dependencies, r.chunk_config,
-           r.max_retries, r.retry_delay_seconds, r.task_order,
-           r.chunk_index IS NOT NULL, r.chunk_index, r.parent_task
-    FROM dag_engine.fn_spec_task_rows(v_spec) r
-    ORDER BY r.task_order;
+    IF v_resume THEN
+        -- A run do dia já existe (#73). RUNNING sem coordenador vivo: é a órfã de um
+        -- failover, retomada aqui (requeue). RUNNING com coordenador vivo, ou já
+        -- terminada: recusa, como antes.
+        SELECT r.run_id, r.status INTO v_run_id, v_status
+        FROM dag_engine.dag_runs r WHERE r.dag_name = p_dag_name AND r.run_date = p_data;
+        IF v_status = 'RUNNING' THEN
+            SELECT o.reason INTO v_reason FROM dag_engine.fn_orphaned_runs() o WHERE o.run_id = v_run_id;
+            IF v_reason IS NULL THEN
+                RAISE EXCEPTION 'Run de "%" já está RUNNING em %, coordenada por %', p_dag_name, p_data,
+                    COALESCE((SELECT format('nó %s, timeline %s, pid %s (lease até %s)',
+                                            COALESCE(c.system_identifier::TEXT, '?'), COALESCE(c.timeline::TEXT, '?'),
+                                            c.pid, c.expires_at)
+                              FROM conduit.coordinators c WHERE c.run_id = v_run_id), 'outro coordenador')
+                    USING ERRCODE = 'lock_not_available',
+                          HINT = 'Outra sessão está executando esta run: espere-a terminar (conduit.coordinators).';
+            END IF;
+            PERFORM dag_engine.fn_recover_run(v_run_id, 'requeue', v_reason);
+            -- A run retomada continua na versão que a criou
+            SELECT v.version_id, v.spec INTO v_version_id, v_spec
+            FROM dag_engine.dag_runs r JOIN dag_engine.dag_versions v ON v.version_id = r.version_id
+            WHERE r.run_id = v_run_id;
+            UPDATE dag_engine.dag_runs
+            SET coordinator_system_identifier = v_me.system_identifier, coordinator_timeline = v_me.timeline,
+                coordinator_addr = inet_server_addr(), coordinator_pid = pg_backend_pid()
+            WHERE run_id = v_run_id;
+        ELSE
+            RAISE EXCEPTION 'Run já existe para "%" em %.', p_dag_name, p_data
+                USING HINT = format('Para reprocessar: CALL dag_engine.proc_clear_run(%L, %L);', p_dag_name, p_data);
+        END IF;
+    ELSE
+        -- Esta sessão é a coordenadora da run (#75)
+        PERFORM dag_engine.fn_lease_acquire(v_run_id);
+    END IF;
+
+    -- Topologia da run: o spec da versão carimbada, fixado nas instâncias. Numa run
+    -- retomada elas já existem, a menos que tenham se perdido no failover
+    -- (task_instances é UNLOGGED: não é replicada); aí são reconstruídas, PENDING.
+    IF NOT EXISTS (SELECT 1 FROM dag_engine.task_instances WHERE run_id = v_run_id) THEN
+        INSERT INTO dag_engine.task_instances (
+            run_id, task_name, call_fn, call_args, dependencies, chunk_config,
+            max_retries, retry_delay_seconds, task_order, is_chunk, chunk_index, parent_task)
+        SELECT v_run_id, r.task_name, r.call_fn, r.call_args, r.dependencies, r.chunk_config,
+               r.max_retries, r.retry_delay_seconds, r.task_order,
+               r.chunk_index IS NOT NULL, r.chunk_index, r.parent_task
+        FROM dag_engine.fn_spec_task_rows(v_spec) r
+        ORDER BY r.task_order;
+    END IF;
     PERFORM dag_engine.fn_relax_commit();
     COMMIT;
 
