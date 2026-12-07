@@ -641,6 +641,12 @@ BEGIN
 
     CALL dag_engine.proc_load_dag_spec(p_spec);
 
+    -- Camadas em vigor no deploy (#69): o Mermaid desta versão, depois que ela deixar de
+    -- ser a ativa, não muda quando uma tabela for reclassificada (conduit.set_layer)
+    UPDATE dag_engine.dag_versions
+    SET resolved_layers = dag_engine.fn_spec_layers(p_spec)
+    WHERE version_id = v_new_version_id;
+
     RAISE NOTICE '✅ DAG "%" deployada como "%" (bump: %) — Version ID: % (parent: %)',
         v_dag_name,
         v_suggestion.suggested_tag,
