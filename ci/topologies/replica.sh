@@ -3,7 +3,9 @@
 # Topologia primário + hot standby (#74): instala o motor e executa um DAG no
 # primário, cria a réplica com pg_basebackup -R e confere, na réplica, que as rotinas
 # que escrevem falham com a mensagem do pg_conduit, que as leituras funcionam e que
-# conduit.diagnose informa a defasagem. Requer docker e psql no host.
+# conduit.diagnose informa a defasagem. Por fim, um failover real no meio de uma run
+# (#73): o primário cai, a réplica é promovida e conduit.recover_runs conclui a run.
+# Requer docker e psql no host.
 #   PG_IMAGE=postgres:16 ./ci/topologies/replica.sh
 # ==============================================================================
 set -euo pipefail
@@ -69,5 +71,44 @@ check "diagnose markdown avisa a réplica" "Gerado numa réplica" "$($P_STB -c "
 
 check "mermaid (sem tabelas temporárias)" "graph LR" "$($P_STB -c "SELECT conduit.mermaid('rp_dag')" 2>&1)"
 check "mermaid com linhagem" "rp_out" "$($P_STB -c "SELECT dag_engine.fn_dag_to_mermaid('rp_dag', NULL, false, true, false)" 2>&1)"
+
+# ------------------------------------------------------------------------------
+# Failover real (#73): o primário cai no meio de uma run, a réplica é promovida e a
+# run, que chega RUNNING de uma timeline anterior (e sem task_instances, que é
+# UNLOGGED), é retomada por conduit.recover_runs no primário novo.
+# ------------------------------------------------------------------------------
+echo "▶ failover no meio de uma run (#73)"
+$P_PRI -q >/dev/null <<'SQL'
+CREATE TABLE rp.fast (x INT);   -- criada no primário novo: a task longa passa a ser curta
+CREATE TABLE rp.done (d DATE PRIMARY KEY);
+CREATE PROCEDURE rp.step(p DATE) LANGUAGE sql AS $$ DELETE FROM rp.done WHERE d = p; INSERT INTO rp.done VALUES (p) $$;
+CREATE PROCEDURE rp.nap(p DATE) LANGUAGE sql AS $$
+    SELECT pg_sleep(CASE WHEN EXISTS (SELECT 1 FROM rp.fast) THEN 0 ELSE 60 END) $$;
+CALL conduit.deploy('{"name": "rp_long", "tasks": [{"task_name": "first", "call_fn": "rp.step"},
+                     {"task_name": "nap", "call_fn": "rp.nap", "dependencies": ["first"]}]}');
+SQL
+$P_PRI -q -c "CALL conduit.run('rp_long', '2024-05-10')" >/dev/null 2>&1 &
+BG=$!
+seen=""
+for _ in $(seq 1 60); do
+    seen=$($P_STB -c "SELECT r.status FROM dag_engine.dag_runs r JOIN dag_engine.coordinator_lease l USING (run_id)
+                      WHERE r.dag_name = 'rp_long'" 2>/dev/null || true)
+    [[ "$seen" == RUNNING && "$($P_STB -c "SELECT count(*) FROM rp.done" 2>/dev/null)" == 1 ]] && break
+    sleep 1
+done
+check_eq "a réplica recebeu a run RUNNING com o lease" "RUNNING" "$seen"
+docker kill $PRI >/dev/null
+wait $BG 2>/dev/null || true
+$P_STB -c "SELECT pg_promote()" >/dev/null
+for _ in $(seq 1 30); do [[ "$($P_STB -c 'SELECT pg_is_in_recovery()')" == f ]] && break; sleep 1; done
+check_eq "a réplica foi promovida" "f" "$($P_STB -c 'SELECT pg_is_in_recovery()')"
+check "a run é órfã: o coordenador era da timeline anterior" "o coordenador era da timeline 1; o nó está na timeline 2" \
+    "$($P_STB -c "SELECT reason FROM dag_engine.fn_orphaned_runs() WHERE dag_name = 'rp_long'" 2>&1)"
+$P_STB -c "INSERT INTO rp.fast VALUES (1)" >/dev/null
+check_eq "conduit.recover_runs no primário novo conclui a run" "SUCCESS|2" \
+    "$($P_STB -v ON_ERROR_STOP=1 -c "CALL conduit.recover_runs()" >/dev/null 2>&1;
+       $P_STB -c "SELECT status || '|' || tasks_succeeded FROM conduit.runs WHERE dag_name = 'rp_long'" 2>&1)"
+check_eq "o alerta FAILOVER_RECOVERY ficou registrado" "1" \
+    "$($P_STB -c "SELECT count(*) FROM dag_engine.alert_log WHERE alert_type = 'FAILOVER_RECOVERY' AND dag_name = 'rp_long'" 2>&1)"
 
 [[ $fails -eq 0 ]] && echo "✅ topologia réplica ok" || { echo "❌ $fails falha(s)"; exit 1; }
