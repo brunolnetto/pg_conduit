@@ -458,6 +458,26 @@ LEFT JOIN dag_engine.dag_versions v   ON v.version_id = r.version_id
 LEFT JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
 GROUP BY r.run_id, v.version_tag;
 
+-- Leases de coordenador (#75): quem coordena cada run em andamento (nó, timeline, pid)
+-- e quanto falta para o lease vencer. A run fechada libera o lease; um lease vencido
+-- (expired) é de um coordenador que morreu ou travou, e pode ser assumido.
+CREATE OR REPLACE VIEW conduit.coordinators AS
+SELECT
+    l.run_id,
+    r.dag_name,
+    r.run_date,
+    r.status                                                             AS run_status,
+    l.system_identifier,
+    l.timeline,
+    l.pid,
+    l.acquired_at,
+    l.renewed_at,
+    l.expires_at,
+    GREATEST(l.expires_at - clock_timestamp()::TIMESTAMP, INTERVAL '0')  AS remaining,
+    l.expires_at <= clock_timestamp()::TIMESTAMP                         AS expired
+FROM dag_engine.coordinator_lease l
+JOIN dag_engine.dag_runs r ON r.run_id = l.run_id;
+
 CREATE OR REPLACE VIEW conduit.versions AS
 SELECT
     dag_name,
@@ -1335,6 +1355,9 @@ COMMENT ON VIEW conduit.dags IS
 COMMENT ON VIEW conduit.runs IS
     'Um registro por run: status, versão, duração, contagem de tasks por estado, primeiro erro e, '
     'para runs disparadas por conduit.trigger_dag, a run do orquestrador (parent_run_id).';
+COMMENT ON VIEW conduit.coordinators IS
+    'Lease de coordenador por run em andamento (#75): nó (system_identifier), timeline e pid de quem '
+    'coordena, prazo e tempo restante. expired = coordenador morto ou travado; o lease pode ser assumido.';
 COMMENT ON VIEW conduit.versions IS
     'Histórico de versões de todos os DAGs, com o spec publicado e a versão pai.';
 

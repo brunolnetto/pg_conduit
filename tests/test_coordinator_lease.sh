@@ -41,6 +41,9 @@ expect_true "o dono é o coordenador (outro pid, não o do worker), com prazo no
     "SELECT pid IS NOT NULL AND pid <> 0 AND remaining > INTERVAL '0' FROM t_cl.seen LIMIT 1"
 expect_true "a timeline e o system_identifier do nó estão gravados" \
     "SELECT timeline IS NOT NULL AND system_identifier IS NOT NULL FROM t_cl.seen LIMIT 1"
+expect_true "fn_node_identity no nó real (sem GUC de teste): timeline do WAL corrente" \
+    "SELECT timeline >= 1 FROM dag_engine.fn_node_identity()"
+expect_value "TTL padrão do lease" "00:00:30" "SELECT dag_engine.fn_lease_ttl()"
 expect_value "lease liberado ao fim da run" "0" \
     "SELECT count(*) FROM conduit.coordinators WHERE dag_name = 'cl_dag'"
 
@@ -60,7 +63,7 @@ expect_value "o dono continua o primeiro" "111" \
 expect_true "lease vencido pode ser assumido por outro coordenador" \
     "UPDATE dag_engine.coordinator_lease SET expires_at = clock_timestamp() - INTERVAL '1 second' WHERE run_id = $RUN;
      SET dag_engine.test_system_identifier = '222'; SELECT dag_engine.fn_lease_acquire($RUN)"
-expect_value "o dono agora é o segundo, com lease válido" "222|f" \
+expect_value "o dono agora é o segundo, com lease válido" "222|false" \
     "SELECT system_identifier || '|' || expired FROM conduit.coordinators WHERE run_id = $RUN"
 
 # ------------------------------------------------------------------------------

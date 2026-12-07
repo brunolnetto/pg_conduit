@@ -272,6 +272,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.dags` | one row per DAG: active version, schedule, task count, last run |
 | `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id` |
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
+| `conduit.coordinators` | one row per run in progress: the coordinator that owns it (node `system_identifier`, timeline, pid), lease expiry, time remaining and `expired` ([details](#coordinator-lease-and-fencing)) |
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
 | `conduit.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
@@ -900,6 +901,37 @@ cancelled: its task becomes `FAILED` and its dependents `UPSTREAM_FAILED`.
 ```sql
 ALTER DATABASE conduit SET dag_engine.worker_timeout = '2 hours';
 ```
+
+### Coordinator lease and fencing
+
+The locks that keep a task from running twice (`FOR UPDATE SKIP LOCKED` and advisory
+locks) are local to one instance. Two nodes that both believe they are the primary
+(split-brain after a badly fenced failover) don't share them. So each run also has an
+owner with a deadline, the **coordinator lease** (`dag_engine.coordinator_lease`, shown by
+`conduit.coordinators`):
+
+- The session that runs `conduit.run` takes the lease when it creates the run, recording
+  the node (`system_identifier`), its **timeline** and its pid.
+- On every pass of its loop, before collecting or dispatching anything, the coordinator
+  checks that the lease is still its own and renews it when less than half of
+  `dag_engine.lease_ttl` (default `30 seconds`) is left.
+- A coordinator that **lost the lease** (another one took it over) cancels its own
+  workers and stops with `pg_conduit: este coordenador perdeu o lease da run ...`,
+  without touching the run, which now belongs to the other coordinator.
+- **Fencing by timeline:** a promotion starts a new timeline. A coordinator that sees the
+  node's timeline differ from the one it started on stops with
+  `a timeline mudou de N para M (promoção ou failover)`.
+- A lease is released when the run ends. An `expired` lease belongs to a coordinator that
+  died or hung, and can be taken over. Another coordinator trying to take a live lease
+  fails with `o lease da run ... pertence a outro coordenador`.
+
+```sql
+ALTER DATABASE conduit SET dag_engine.lease_ttl = '1 minute';
+SELECT run_id, dag_name, system_identifier, timeline, pid, remaining, expired FROM conduit.coordinators;
+```
+
+A task running in the synchronous fallback (no dblink) blocks the coordinator's loop, so
+the lease is not renewed while it runs: keep `lease_ttl` above the longest task there.
 
 ### Fixed cost per run and JIT
 
