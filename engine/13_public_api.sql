@@ -1286,7 +1286,11 @@ $$;
 -- uma tabela sem camada aparece como ORCHESTRATION no Mermaid
 CREATE OR REPLACE VIEW conduit.table_layers AS
 WITH lineage AS (
-    SELECT t.dag_name, t.task_name, l.direction, l.table_schema, l.table_name
+    -- Chunks aparecem como a task lógica (agregar, não agregar_chunk_0..3)
+    SELECT DISTINCT t.dag_name,
+           CASE WHEN t.chunk_config IS NOT NULL THEN regexp_replace(t.task_name, '_chunk_[0-9]+$', '')
+                ELSE t.task_name END AS task_name,
+           l.direction, l.table_schema, l.table_name
     FROM dag_engine.tasks t
     CROSS JOIN LATERAL dag_engine.fn_table_lineage(t.call_fn) l
     WHERE t.call_fn IS NOT NULL
