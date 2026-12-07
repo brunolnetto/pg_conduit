@@ -550,7 +550,9 @@ SNAPV1=$(vid vl_snap v1.0.0)
 expect_value "o deploy grava as camadas resolvidas" '{"vl_snap_b": "Bronze"}' \
     "SELECT resolved_layers FROM dag_engine.dag_versions WHERE version_id = $SNAPV1"
 sql "$(deploy_sql "$(spec vl_snap "$SNAP_T" '"description": "v2"')")" >/dev/null
-sql "SET client_min_messages = warning; SELECT conduit.set_layer('Silver', 't_versioning.raw')" >/dev/null
+out=$(sql "SELECT conduit.set_layer('Silver', 't_versioning.raw')" 2>&1)
+if grep -q 'diagrama da versão ativa muda em: .*vl_snap' <<<"$out"; then pass "set_layer avisa os DAGs ativos cujo diagrama muda"
+else fail "set_layer avisa os DAGs ativos cujo diagrama muda" "$out"; fi
 expect_value "reclassificar muda a versão ativa, não a anterior" "Silver|Bronze" \
     "SELECT (CASE WHEN dag_engine.fn_dag_to_mermaid('vl_snap', NULL, false, true, false) LIKE '%ART_Silver%' THEN 'Silver' END)
          || '|' || (CASE WHEN dag_engine.fn_dag_to_mermaid('vl_snap', $SNAPV1, false, true, false) LIKE '%ART_Bronze%' THEN 'Bronze' END)"
