@@ -48,7 +48,7 @@ if [[ "$IS_SUPER" == "t" ]]; then
     tdb -c "ALTER DATABASE $TEST_DB SET track_functions = 'all'" >/dev/null
 fi
 
-INSTALL="${INSTALL:-script}"
+export INSTALL="${INSTALL:-script}"   # os testes de remotos (#79) instalam o motor num 2º banco
 case "$INSTALL" in
     script)    load_engine() { expand_sql "$PROJECT_ROOT/pg_conduit.sql" | tdb; } ;;
     extension) load_engine() { tdb -c "CREATE EXTENSION pg_conduit CASCADE"; } ;;

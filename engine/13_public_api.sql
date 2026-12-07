@@ -156,7 +156,10 @@ END $$;
 -- COMMIT interno de conduit.run não é permitido), espera o fim e falha se ele falhar.
 -- Run filha já em SUCCESS no dia é reaproveitada; FAILED/DEADLOCK é refeita.
 -- A run filha herda o run_type da run do orquestrador e guarda parent_run_id.
-CREATE OR REPLACE PROCEDURE conduit.trigger_dag(dag_name TEXT, run_date DATE)
+-- Trigger entre clusters (#79): com remote, o DAG roda noutra instalação do pg_conduit
+-- (conduit.set_remote), por dag_engine.fn_trigger_remote.
+DROP PROCEDURE IF EXISTS conduit.trigger_dag(TEXT, DATE);
+CREATE OR REPLACE PROCEDURE conduit.trigger_dag(dag_name TEXT, run_date DATE, remote TEXT DEFAULT NULL)
 LANGUAGE plpgsql AS $$
 DECLARE
     v_dag      TEXT := trigger_dag.dag_name;
@@ -169,6 +172,10 @@ DECLARE
     v_err      TEXT;
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.trigger_dag');
+    IF trigger_dag.remote IS NOT NULL THEN
+        PERFORM dag_engine.fn_trigger_remote(trigger_dag.remote, v_dag, v_date);
+        RETURN;
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_versions v WHERE v.dag_name = v_dag AND v.is_active) THEN
         RAISE EXCEPTION 'DAG "%" não encontrado', v_dag USING HINT = 'Consulte conduit.dags.';
     END IF;
@@ -405,6 +412,8 @@ CREATE OR REPLACE FUNCTION conduit.task(
 $$;
 
 -- Task que dispara outro DAG para a mesma data (atalho "trigger" do manifest)
+-- remote (#79) entrou no fim: a assinatura antiga sai para não haver duas sobrecargas
+DROP FUNCTION IF EXISTS conduit.trigger(TEXT, TEXT, TEXT[], INT, INT, BIGINT, TEXT);
 CREATE OR REPLACE FUNCTION conduit.trigger(
     task_name           TEXT,
     dag                 TEXT,
@@ -412,7 +421,8 @@ CREATE OR REPLACE FUNCTION conduit.trigger(
     retries             INT     DEFAULT NULL,
     retry_delay_seconds INT     DEFAULT NULL,
     sla_ms_override     BIGINT  DEFAULT NULL,
-    layer               TEXT    DEFAULT NULL
+    layer               TEXT    DEFAULT NULL,
+    remote              TEXT    DEFAULT NULL
 ) RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
     SELECT dag_engine.fn_manifest_object(ARRAY[
         jsonb_build_array('task_name', trigger.task_name),
@@ -421,7 +431,8 @@ CREATE OR REPLACE FUNCTION conduit.trigger(
         jsonb_build_array('max_retries', trigger.retries),
         jsonb_build_array('retry_delay_seconds', trigger.retry_delay_seconds),
         jsonb_build_array('sla_ms_override', trigger.sla_ms_override),
-        jsonb_build_array('layer', trigger.layer)]);
+        jsonb_build_array('layer', trigger.layer),
+        jsonb_build_array('remote', trigger.remote)]);
 $$;
 
 CREATE OR REPLACE FUNCTION conduit.contract(
@@ -696,6 +707,267 @@ BEGIN
 END;
 $$;
 
+-- ------------------------------------------------------------------------------
+-- Orquestração entre clusters (#79): remotos são outras instalações do pg_conduit.
+-- {"trigger": "dag", "remote": "<nome>"} roda o DAG lá; o vínculo fica em
+-- dag_engine.remote_child_runs, e conduit.federated_runs reúne as runs dos clusters.
+-- ------------------------------------------------------------------------------
+CREATE OR REPLACE VIEW conduit.remotes AS
+SELECT
+    r.name,
+    regexp_replace(regexp_replace(r.dsn,
+        '(password\s*=\s*)(''[^'']*''|\S+)', '\1***', 'gi'),
+        '(://[^:/@]+:)[^@]+@', '\1***@')  AS dsn,
+    r.pg_conduit_version,
+    r.created_at,
+    r.updated_at
+FROM dag_engine.remotes r;
+
+-- fn_remote_dsn: DSN de um remoto registrado
+CREATE OR REPLACE FUNCTION dag_engine.fn_remote_dsn(p_remote TEXT)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_dsn TEXT;
+BEGIN
+    SELECT r.dsn INTO v_dsn FROM dag_engine.remotes r WHERE r.name = p_remote;
+    IF v_dsn IS NULL THEN
+        RAISE EXCEPTION 'remoto "%" não está registrado', p_remote
+            USING HINT = 'Registre-o com conduit.set_remote(name, dsn); veja conduit.remotes.';
+    END IF;
+    RETURN v_dsn;
+END;
+$$;
+
+-- Registra um remoto: ele precisa responder, ter o pg_conduit (conduit.runs e
+-- dag_engine.proc_run_dag) e, quando os dois lados são extensão, a mesma versão maior.
+CREATE OR REPLACE FUNCTION conduit.set_remote(name TEXT, dsn TEXT)
+RETURNS VOID LANGUAGE plpgsql AS $$
+#variable_conflict use_variable
+DECLARE
+    v_ok     BOOLEAN;
+    v_remote TEXT;
+    v_local  TEXT := (SELECT e.extversion FROM pg_extension e WHERE e.extname = 'pg_conduit');
+BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.set_remote');
+    IF name IS NULL OR name !~ '^[a-z_][a-z0-9_]*$' THEN
+        RAISE EXCEPTION 'nome de remoto inválido: "%"', name
+            USING HINT = 'Use letras minúsculas, dígitos e _, começando por letra ou _.';
+    END IF;
+    BEGIN
+        SELECT r.ok, r.ver INTO v_ok, v_remote
+        FROM dblink(dsn, $q$SELECT to_regclass('conduit.runs') IS NOT NULL
+                                   AND to_regprocedure('dag_engine.proc_run_dag(text,date,boolean,character varying,boolean,integer)') IS NOT NULL,
+                                   (SELECT extversion FROM pg_extension WHERE extname = 'pg_conduit')$q$)
+             AS r(ok BOOLEAN, ver TEXT);
+    EXCEPTION WHEN OTHERS THEN
+        RAISE EXCEPTION 'remoto "%" inacessível: %', name, SQLERRM
+            USING HINT = 'Confira o DSN e se o servidor aceita conexões deste (pg_hba.conf).';
+    END;
+    IF NOT v_ok THEN
+        RAISE EXCEPTION 'remoto "%" não tem o pg_conduit (conduit.runs, dag_engine.proc_run_dag)', name
+            USING HINT = 'Instale o pg_conduit no banco do remoto (CREATE EXTENSION pg_conduit CASCADE).';
+    END IF;
+    IF v_local IS NOT NULL AND v_remote IS NOT NULL
+       AND split_part(v_local, '.', 1) <> split_part(v_remote, '.', 1) THEN
+        RAISE EXCEPTION 'remoto "%" roda o pg_conduit %, incompatível com o % deste cluster', name, v_remote, v_local
+            USING HINT = 'Os dois lados precisam da mesma versão maior.';
+    END IF;
+    INSERT INTO dag_engine.remotes AS r (name, dsn, pg_conduit_version) VALUES (name, dsn, v_remote)
+    ON CONFLICT ON CONSTRAINT remotes_pkey
+    DO UPDATE SET dsn = EXCLUDED.dsn, pg_conduit_version = EXCLUDED.pg_conduit_version, updated_at = clock_timestamp();
+END;
+$$;
+
+-- Remove um remoto que nenhuma versão ativa dispara. Devolve FALSE se ele não existia.
+CREATE OR REPLACE FUNCTION conduit.unset_remote(name TEXT)
+RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+#variable_conflict use_variable
+DECLARE
+    v_dags TEXT;
+BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.unset_remote');
+    SELECT string_agg(DISTINCT v.dag_name, ', ') INTO v_dags
+    FROM dag_engine.dag_versions v,
+         jsonb_array_elements(COALESCE(v.spec->'tasks', v.spec)) t
+    WHERE v.is_active
+      AND (t->>'remote' = name OR (t->>'call_fn' = 'conduit.trigger_dag' AND t->'call_args'->2->>'literal' = name));
+    IF v_dags IS NOT NULL THEN
+        RAISE EXCEPTION 'remoto "%" está em uso (DAGs: %)', name, v_dags
+            USING HINT = 'Faça o deploy desses DAGs sem o disparo remoto antes de removê-lo.';
+    END IF;
+    DELETE FROM dag_engine.remotes r WHERE r.name = name;
+    RETURN FOUND;
+END;
+$$;
+
+-- fn_record_remote_child: grava (ou atualiza) o vínculo de uma task com a run remota
+CREATE OR REPLACE FUNCTION dag_engine.fn_record_remote_child(
+    p_parent_run_id INT, p_task_name TEXT, p_remote TEXT, p_dag_name TEXT, p_run_date DATE,
+    p_remote_run_id INT, p_status TEXT, p_error TEXT
+) RETURNS VOID LANGUAGE sql AS $$
+    INSERT INTO dag_engine.remote_child_runs AS c
+        (parent_run_id, task_name, remote, dag_name, run_date, remote_run_id, status, first_error, finished_at)
+    VALUES (p_parent_run_id, p_task_name, p_remote, p_dag_name, p_run_date, p_remote_run_id, p_status, p_error,
+            CASE WHEN p_status <> 'RUNNING' THEN clock_timestamp() END)
+    ON CONFLICT (parent_run_id, task_name) DO UPDATE SET
+        remote = EXCLUDED.remote, dag_name = EXCLUDED.dag_name, run_date = EXCLUDED.run_date,
+        remote_run_id = EXCLUDED.remote_run_id, status = EXCLUDED.status, first_error = EXCLUDED.first_error,
+        started_at = CASE WHEN EXCLUDED.status = 'RUNNING' THEN clock_timestamp() ELSE c.started_at END,
+        finished_at = EXCLUDED.finished_at;
+$$;
+
+-- fn_note_remote_child: fn_record_remote_child por uma conexão própria a este banco, para
+-- o registro sobreviver ao rollback da tentativa que falha. Fora de uma run: nada.
+CREATE OR REPLACE FUNCTION dag_engine.fn_note_remote_child(
+    p_parent_run_id INT, p_task_name TEXT, p_remote TEXT, p_dag_name TEXT, p_run_date DATE,
+    p_remote_run_id INT, p_status TEXT, p_error TEXT
+) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+    IF p_parent_run_id IS NULL OR p_task_name IS NULL THEN RETURN; END IF;
+    PERFORM 1 FROM dblink(dag_engine.fn_worker_dsn(), format(
+        'SELECT 1 FROM (SELECT dag_engine.fn_record_remote_child(%s, %L, %L, %L, %L, %s, %L, %L)) s',
+        p_parent_run_id, p_task_name, p_remote, p_dag_name, p_run_date,
+        COALESCE(p_remote_run_id::TEXT, 'NULL'), p_status, p_error)) AS r(ok INT);
+END;
+$$;
+
+-- fn_trigger_remote: conduit.trigger_dag com remote. No remoto, como num disparo local:
+-- run já em SUCCESS no dia é reaproveitada, RUNNING é recusada, FAILED/DEADLOCK é refeita;
+-- a run nasce com o run_type do orquestrador. Espera o fim, lê o status e o primeiro
+-- erro da run remota e falha se ela não terminou em SUCCESS.
+CREATE OR REPLACE FUNCTION dag_engine.fn_trigger_remote(p_remote TEXT, p_dag TEXT, p_date DATE)
+RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    v_parent   INT  := NULLIF(current_setting('conduit.current_run_id', true), '')::INT;
+    v_task     TEXT := NULLIF(current_setting('conduit.current_task', true), '');
+    v_dsn      TEXT := dag_engine.fn_remote_dsn(p_remote);
+    v_conn     TEXT := 'conduit_remote_' || pg_backend_pid();
+    v_run_type TEXT;
+    v_run_id   INT;
+    v_status   TEXT;
+    v_first    TEXT;
+    v_err      TEXT;
+    v_reused   BOOLEAN := FALSE;
+BEGIN
+    SELECT r.run_type INTO v_run_type FROM dag_engine.dag_runs r WHERE r.run_id = v_parent;
+    BEGIN
+        PERFORM dblink_connect(v_conn, v_dsn);
+    EXCEPTION WHEN OTHERS THEN
+        v_err := format('remoto "%s" inacessível: %s', p_remote, SQLERRM);
+        PERFORM dag_engine.fn_note_remote_child(v_parent, v_task, p_remote, p_dag, p_date, NULL, 'UNREACHABLE', v_err);
+        RAISE EXCEPTION '%', v_err USING HINT = 'Confira o remoto em conduit.remotes e conduit.federated_runs.';
+    END;
+
+    BEGIN
+        SELECT r.run_id, r.status INTO v_run_id, v_status
+        FROM dblink(v_conn, format('SELECT run_id, status::TEXT FROM conduit.runs WHERE dag_name = %L AND run_date = %L',
+                                   p_dag, p_date)) AS r(run_id INT, status TEXT);
+        IF v_status = 'SUCCESS' THEN
+            v_reused := TRUE;
+        ELSIF v_status = 'RUNNING' THEN
+            RAISE EXCEPTION 'DAG "%" já está RUNNING no remoto "%" em %', p_dag, p_remote, p_date;
+        ELSE
+            IF v_run_id IS NOT NULL THEN
+                PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_clear_run(%L, %L, FALSE)', p_dag, p_date));
+            END IF;
+            PERFORM dag_engine.fn_note_remote_child(v_parent, v_task, p_remote, p_dag, p_date, NULL, 'RUNNING', NULL);
+            PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_run_dag(%L, %L, FALSE, %L, FALSE)',
+                                               p_dag, p_date, COALESCE(v_run_type, 'INCREMENTAL')));
+        END IF;
+        SELECT r.run_id, r.status, r.first_error INTO v_run_id, v_status, v_first
+        FROM dblink(v_conn, format('SELECT run_id, status::TEXT, first_error FROM conduit.runs WHERE dag_name = %L AND run_date = %L',
+                                   p_dag, p_date)) AS r(run_id INT, status TEXT, first_error TEXT);
+    EXCEPTION WHEN OTHERS THEN
+        v_err := SQLERRM;
+    END;
+    BEGIN PERFORM dblink_disconnect(v_conn); EXCEPTION WHEN OTHERS THEN NULL; END;
+
+    IF v_err IS NOT NULL THEN
+        PERFORM dag_engine.fn_note_remote_child(v_parent, v_task, p_remote, p_dag, p_date, v_run_id, 'FAILED', v_err);
+        RAISE EXCEPTION 'Falha ao disparar o DAG "%" no remoto "%" em %: %', p_dag, p_remote, p_date, v_err;
+    END IF;
+    PERFORM dag_engine.fn_note_remote_child(v_parent, v_task, p_remote, p_dag, p_date, v_run_id,
+                                            COALESCE(v_status, 'sem run'), v_first);
+    IF v_reused THEN
+        RAISE NOTICE '⏭️  DAG "%" já concluído no remoto "%" em %: run reaproveitada.', p_dag, p_remote, p_date;
+    ELSIF v_status IS DISTINCT FROM 'SUCCESS' THEN
+        RAISE EXCEPTION 'DAG "%" no remoto "%" terminou % em %: %', p_dag, p_remote, COALESCE(v_status, 'sem run'),
+            p_date, COALESCE(v_first, 'sem erro registrado')
+            USING HINT = format('No remoto: SELECT * FROM conduit.run_status(%L, %L);', p_dag, p_date);
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE VIEW conduit.remote_runs AS
+SELECT
+    c.parent_run_id,
+    r.dag_name::TEXT  AS parent_dag_name,
+    r.run_date        AS parent_run_date,
+    c.task_name::TEXT AS task_name,
+    c.remote,
+    c.dag_name,
+    c.run_date,
+    c.remote_run_id,
+    c.status,
+    c.first_error,
+    c.started_at,
+    c.finished_at
+FROM dag_engine.remote_child_runs c
+JOIN dag_engine.dag_runs r ON r.run_id = c.parent_run_id;
+
+-- fn_remote_diagnose: conduit.diagnose(dag) lido no remoto; {"error": ...} se não responde
+CREATE OR REPLACE FUNCTION dag_engine.fn_remote_diagnose(p_remote TEXT, p_dag TEXT)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_doc TEXT;
+BEGIN
+    SELECT r.doc INTO v_doc
+    FROM dblink(dag_engine.fn_remote_dsn(p_remote), format('SELECT conduit.diagnose(%L)::TEXT', p_dag)) AS r(doc TEXT);
+    RETURN v_doc::JSONB;
+EXCEPTION WHEN OTHERS THEN
+    RETURN jsonb_build_object('error', SQLERRM);
+END;
+$$;
+
+-- fn_federated_runs: conduit.runs deste cluster e de cada remoto, com a coluna cluster
+-- (este: GUC dag_engine.cluster_name, padrão 'local'). Remoto que não responde: uma
+-- linha com status UNREACHABLE e o erro em first_error.
+CREATE OR REPLACE FUNCTION dag_engine.fn_federated_runs()
+RETURNS TABLE (cluster TEXT, run_id INT, dag_name TEXT, run_date DATE, run_type TEXT, status TEXT, version TEXT,
+               started_at TIMESTAMP, finished_at TIMESTAMP, duration_ms BIGINT, tasks_total BIGINT,
+               tasks_failed BIGINT, first_error TEXT, parent_run_id INT)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_rem RECORD;
+BEGIN
+    RETURN QUERY
+    SELECT COALESCE(NULLIF(current_setting('dag_engine.cluster_name', true), ''), 'local'),
+           r.run_id, r.dag_name::TEXT, r.run_date, r.run_type::TEXT, r.status::TEXT, r.version::TEXT,
+           r.started_at, r.finished_at, r.duration_ms, r.tasks_total, r.tasks_failed, r.first_error, r.parent_run_id
+    FROM conduit.runs r;
+    FOR v_rem IN SELECT x.name, x.dsn FROM dag_engine.remotes x ORDER BY x.name LOOP
+        BEGIN
+            RETURN QUERY
+            SELECT v_rem.name, q.*
+            FROM dblink(v_rem.dsn,
+                 'SELECT run_id, dag_name::TEXT, run_date, run_type::TEXT, status::TEXT, version::TEXT, started_at,
+                         finished_at, duration_ms, tasks_total, tasks_failed, first_error, parent_run_id
+                  FROM conduit.runs')
+                 AS q(run_id INT, dag_name TEXT, run_date DATE, run_type TEXT, status TEXT, version TEXT,
+                      started_at TIMESTAMP, finished_at TIMESTAMP, duration_ms BIGINT, tasks_total BIGINT,
+                      tasks_failed BIGINT, first_error TEXT, parent_run_id INT);
+        EXCEPTION WHEN OTHERS THEN
+            RETURN QUERY
+            SELECT v_rem.name, NULL::INT, NULL::TEXT, NULL::DATE, NULL::TEXT, 'UNREACHABLE'::TEXT, NULL::TEXT,
+                   NULL::TIMESTAMP, NULL::TIMESTAMP, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, SQLERRM, NULL::INT;
+        END;
+    END LOOP;
+END;
+$$;
+
+CREATE OR REPLACE VIEW conduit.federated_runs AS
+SELECT * FROM dag_engine.fn_federated_runs();
+
 CREATE OR REPLACE VIEW conduit.versions AS
 SELECT
     dag_name,
@@ -819,6 +1091,7 @@ BEGIN
         SELECT (t.call_args->0->>'literal')::TEXT, f.depth + 1, f.path || (t.call_args->0->>'literal')::TEXT
         FROM fam f JOIN dag_engine.tasks t ON t.dag_name = f.dag
         WHERE t.call_fn = 'conduit.trigger_dag'
+          AND t.call_args->2->>'literal' IS NULL   -- disparo remoto (#79): outro cluster
           AND NOT (t.call_args->0->>'literal') = ANY (f.path)
     )
     SELECT fam.dag, min(fam.depth)::INT FROM fam GROUP BY fam.dag;
@@ -1260,7 +1533,9 @@ BEGIN
         (15, 'health_history',      'Histórico de saúde por task',              'conduit.health_history(text)', NULL),
         (16, 'anomalies',           'Anomalias de duração e volume, e incidentes', 'conduit.anomalies(text)', NULL),
         (17, 'alerts',              'Alertas disparados',                       'conduit.alerts(text)', NULL),
-        (18, 'mermaid',             'Topologia',                                NULL, NULL)
+        (18, 'remote_dags',         'DAGs disparados em outros clusters',       NULL,
+             ARRAY['parent_dag_name','task_name','remote','dag_name','run_date','status','remote_run_id','first_error']),
+        (19, 'mermaid',             'Topologia',                                NULL, NULL)
     ) s(ord, section, title, src, cols);
 END;
 $$;
@@ -1305,6 +1580,16 @@ BEGIN
         'health_history',      (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.health_history(v_dag) x),
         'anomalies',           (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.anomalies(v_dag) x),
         'alerts',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.alerts(v_dag) x),
+        -- DAGs disparados em outros clusters (#79), na última run de cada DAG da família,
+        -- com o diagnóstico do remoto ({"error": ...} se ele não responde)
+        'remote_dags',         (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.parent_dag_name, x.task_name), '[]')
+                                FROM (SELECT rr.parent_dag_name, rr.task_name, rr.remote, rr.dag_name, rr.run_date,
+                                             rr.status, rr.remote_run_id, rr.first_error,
+                                             dag_engine.fn_remote_diagnose(rr.remote, rr.dag_name) AS diagnose
+                                      FROM dag_engine.fn_dag_family(v_dag) f
+                                      JOIN conduit.remote_runs rr ON rr.parent_dag_name = f.dag_name
+                                      WHERE rr.parent_run_id = (SELECT max(r.run_id) FROM dag_engine.dag_runs r
+                                                                WHERE r.dag_name = f.dag_name)) x),
         'mermaid',             conduit.mermaid(v_dag))
     INTO v_doc;
     RETURN v_doc;
@@ -1393,7 +1678,7 @@ COMMENT ON FUNCTION conduit.dag(TEXT, JSONB[], TEXT, TEXT, BOOLEAN, TEXT, JSONB[
 COMMENT ON FUNCTION conduit.task(TEXT, TEXT, JSONB, TEXT[], INT, INT, BIGINT, TEXT, JSONB, TEXT) IS
     'Uma task do manifest: task_name, call_fn e as chaves opcionais (depends_on = dependencies, retries = max_retries, '
     'executor = servidor remoto registrado com conduit.set_executor).';
-COMMENT ON FUNCTION conduit.trigger(TEXT, TEXT, TEXT[], INT, INT, BIGINT, TEXT) IS
+COMMENT ON FUNCTION conduit.trigger(TEXT, TEXT, TEXT[], INT, INT, BIGINT, TEXT, TEXT) IS
     'Uma task que dispara outro DAG para a mesma data (chave "trigger" do manifest).';
 COMMENT ON FUNCTION conduit.contract(TEXT, TEXT, TEXT, TEXT, JSONB, TEXT[], JSONB, JSONB, JSONB, JSONB, BOOLEAN, TEXT, TEXT[]) IS
     'Um data contract do manifest (table_name = table, unique_key = unique; as regras de colunas seguem em JSON).';
@@ -1419,11 +1704,24 @@ COMMENT ON PROCEDURE conduit.clear_run(TEXT, DATE, BOOLEAN) IS
 COMMENT ON PROCEDURE conduit.reset_dag(TEXT, BOOLEAN) IS
     'Remove todo o estado de um DAG (runs, versões, tasks, telemetria, alertas, job pg_cron). '
     'Outros DAGs e as tabelas de negócio não são afetados.';
-COMMENT ON PROCEDURE conduit.trigger_dag(TEXT, DATE) IS
+COMMENT ON PROCEDURE conduit.trigger_dag(TEXT, DATE, TEXT) IS
     'DAG de DAGs: executa outro DAG na mesma data. No manifest: "trigger": "<dag>" '
     '(ou call_fn conduit.trigger_dag com call_args [{"literal": "<dag>"}, "$1"]). '
     'Espera o fim e falha se ele falhar; run filha já em SUCCESS é reaproveitada. '
-    'A run filha registra parent_run_id, e clear_run do orquestrador limpa também as runs filhas.';
+    'A run filha registra parent_run_id, e clear_run do orquestrador limpa também as runs filhas. '
+    'Com remote ("remote": "<nome>" no manifest), o DAG roda noutra instalação do pg_conduit (conduit.set_remote).';
+COMMENT ON VIEW conduit.remotes IS
+    'Outras instalações do pg_conduit registradas (#79): nome, DSN (senha mascarada) e versão do pg_conduit no registro.';
+COMMENT ON FUNCTION conduit.set_remote(TEXT, TEXT) IS
+    'Registra (ou troca o DSN de) outra instalação do pg_conduit, alvo de {"trigger": "<dag>", "remote": "<nome>"}. '
+    'Confere que ela responde, tem o pg_conduit e uma versão compatível.';
+COMMENT ON FUNCTION conduit.unset_remote(TEXT) IS
+    'Remove um remoto; recusa se a versão ativa de algum DAG o dispara. FALSE se ele não existia.';
+COMMENT ON VIEW conduit.remote_runs IS
+    'Runs disparadas em outros clusters (#79): a task do orquestrador, o remoto, o DAG, a run remota (remote_run_id), status e erro.';
+COMMENT ON VIEW conduit.federated_runs IS
+    'conduit.runs deste cluster (cluster = dag_engine.cluster_name, padrão local) e de cada remoto registrado; '
+    'remoto que não responde aparece com status UNREACHABLE e o erro em first_error.';
 COMMENT ON FUNCTION conduit.validate_spec(JSONB) IS
     'Dry-run: valida um manifest sem gravar nada. Retorna sem erro se conduit.deploy aceitaria o spec.';
 COMMENT ON FUNCTION conduit.run_status(TEXT, DATE) IS

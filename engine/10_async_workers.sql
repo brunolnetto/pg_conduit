@@ -62,6 +62,34 @@ CREATE TABLE IF NOT EXISTS dag_engine.executors (
 );
 -- (dag_engine.tasks.executor e task_instances.executor: engine/01 e engine/02)
 
+-- 9.3.0.1 Remotos (#79): outras instalações do pg_conduit, alvo de {"trigger": "dag",
+-- "remote": "<nome>"} e fonte de conduit.federated_runs. pg_conduit_version: extversion
+-- do remoto no registro (NULL se instalado por script).
+CREATE TABLE IF NOT EXISTS dag_engine.remotes (
+    name               TEXT PRIMARY KEY CHECK (name ~ '^[a-z_][a-z0-9_]*$'),
+    dsn                TEXT NOT NULL,
+    pg_conduit_version TEXT,
+    created_at         TIMESTAMP NOT NULL DEFAULT clock_timestamp(),
+    updated_at         TIMESTAMP NOT NULL DEFAULT clock_timestamp()
+);
+
+-- Runs disparadas em remotos (#79): o vínculo da task do orquestrador com a run filha
+-- no outro cluster (a forma remota de parent_run_id). Gravada por uma conexão própria
+-- (fn_note_remote_child): sobrevive ao rollback da tentativa que falha.
+CREATE TABLE IF NOT EXISTS dag_engine.remote_child_runs (
+    parent_run_id INT  NOT NULL REFERENCES dag_engine.dag_runs(run_id) ON DELETE CASCADE,
+    task_name     VARCHAR(100) NOT NULL,
+    remote        TEXT NOT NULL,
+    dag_name      TEXT NOT NULL,
+    run_date      DATE NOT NULL,
+    remote_run_id INT,
+    status        TEXT NOT NULL,
+    first_error   TEXT,
+    started_at    TIMESTAMP NOT NULL DEFAULT clock_timestamp(),
+    finished_at   TIMESTAMP,
+    PRIMARY KEY (parent_run_id, task_name)
+);
+
 -- 9.3.1 fn_relax_commit (#54): commits intermediários da run sem esperar o fsync.
 -- Cada task faz três commits (despacho, resultado no worker, coleta); com fsync de
 -- ~10 ms eles dominavam o custo de uma task curta. O commit que fecha a run (status

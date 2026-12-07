@@ -22,6 +22,8 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - [Public API (`conduit` schema)](#public-api-conduit-schema)
 - [Validation / Testing](#validation--testing)
 - [Async Execution Notes](#async-execution-notes)
+- [Remote executors](#remote-executors)
+- [Orchestration across clusters](#orchestration-across-clusters)
 - [Important Caveats](#important-caveats)
 - [Development Workflow](#development-workflow)
 - [License](#license)
@@ -263,6 +265,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Set the layer of tables (diagrams; a task takes the layer of the table it writes) | `SELECT conduit.set_layer('Gold', 'sales.daily', ...)`, `conduit.unset_layer(...)` |
 | Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
 | Run a task on another PostgreSQL server | `SELECT conduit.set_executor(name, dsn)`, `conduit.install_executor(name)`, then `"executor": "<name>"` in the task; `conduit.unset_executor(name)`, see [Remote executors](#remote-executors) |
+| Run a DAG on another pg_conduit cluster | `SELECT conduit.set_remote(name, dsn)`, then `"trigger": "<dag>", "remote": "<name>"` in the task; `conduit.unset_remote(name)`, see [Orchestration across clusters](#orchestration-across-clusters) |
 | Report rows processed, from inside a task | `PERFORM conduit.report_rows(n)` |
 | Run date, from inside a task (error outside a run) | `conduit.run_date()` |
 | Previous scheduled date, from inside a task | `conduit.prev_run_date(d DEFAULT conduit.run_date())` |
@@ -273,6 +276,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 |---|---|
 | `conduit.dags` | one row per DAG: active version, schedule, task count, last run |
 | `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id` |
+| `conduit.remotes`, `conduit.remote_runs`, `conduit.federated_runs` | registered remote clusters (DSN masked); the remote child run each task triggered; the runs of this cluster and of every remote in one view, see [Orchestration across clusters](#orchestration-across-clusters) |
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
 | `conduit.coordinators` | one row per run in progress: the coordinator that owns it (node `system_identifier`, timeline, pid), lease expiry, time remaining and `expired` ([details](#coordinator-lease-and-fencing)) |
@@ -287,7 +291,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
 | `conduit.executions(dag_name)` | the execution cube: one row per run × task × attempt, with version, date, topology, chunk, outcome, duration, queue wait, volume, SLA and metrics accumulated up to that run, see [Execution cube](#execution-cube) |
 | `conduit.table_layers` | tables with a registered layer or touched by active tasks: layer (NULL = not registered), tasks that write and read each one |
-| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
+| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
 | `conduit.version_impact(dag_name)` | per task and version, against the previous one: success rate, logical-task wall, p95, queue wait and an impact signal (INCREMENTAL runs only) |
 | `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition |
 | `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, when an attempt fails (retry or final failure), its error |
@@ -374,6 +378,7 @@ SELECT * FROM conduit.runs WHERE dag_name = 'daily_sales' ORDER BY run_date;
 | `tasks[].task_name`, `tasks[].call_fn` *(required; `call_fn` unless `trigger`)* | `call_fn` is `schema.routine` (procedure or function). `task_name` is unique within the DAG; other DAGs may reuse it (see [Versions and runs](#versions-and-runs)) |
 | `tasks[].trigger` | name of a DAG to run for the same date (DAG of DAGs), instead of `call_fn`/`call_args`. Shorthand for `"call_fn": "conduit.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1"]`; cannot be combined with `call_fn`, `call_args` or `chunk_config` |
 | `tasks[].call_args` | when omitted, resolved from the routine's arity: `["$1"]` (the run date) if it accepts one argument, `[]` if it accepts only zero (a `WARNING` flags a single non-date parameter). Each element is a JSON string = SQL expression, `{"literal": v}` = value quoted for you, `{"sql": "..."}` = explicit SQL, or a JSON number/boolean/null. Tokens: `$1`, `$chunk_filter`, `$range_start`, `$range_end` |
+| `tasks[].remote` | with `trigger`: the DAG runs on that remote cluster (`conduit.set_remote`) instead of this one, see [Orchestration across clusters](#orchestration-across-clusters) |
 | `tasks[].dependencies` | names of tasks of the same DAG |
 | `tasks[].executor` | name of a remote executor (`conduit.set_executor`): the routine runs on that server, see [Remote executors](#remote-executors). Not valid with `trigger` |
 | `tasks[].max_retries`, `retry_delay_seconds`, `sla_ms_override` | non-negative integers |
@@ -664,6 +669,8 @@ two creates no version.
   `parent_run_id`. `clear_run` on the orchestrator also clears the child runs it triggered.
 - Deploy rejects a child that does not exist, a DAG triggering itself and cycles across DAGs.
 - Only the orchestrator needs a `schedule`.
+- With `"remote": "<name>"` the child DAG runs on another cluster, see
+  [Orchestration across clusters](#orchestration-across-clusters).
 
 ### Operations
 
@@ -1074,6 +1081,48 @@ CALL conduit.deploy('{"name": "nightly", "tasks": [
 - **Security.** The DSN is stored in `dag_engine.executors` as written; prefer a
   `.pgpass` file or a role with only the privileges the tasks need. `conduit.executors`
   masks passwords.
+
+## Orchestration across clusters
+
+An orchestrator can trigger a DAG that lives on **another pg_conduit installation**, the
+**remote**: each cluster keeps its own DAGs, runs and state, and the orchestrator waits
+for the remote run like it waits for a local child. CI runs this topology on every pull
+request (`ci/topologies/clusters.sh`: two containers, each with pg_conduit).
+
+```sql
+SELECT conduit.set_remote('eu', 'host=pg-eu.internal port=5432 dbname=dw user=conduit');
+
+CALL conduit.deploy('{"name": "global_daily", "schedule": "0 3 * * *", "tasks": [
+  {"task_name": "local_sales", "trigger": "sales"},
+  {"task_name": "eu_sales",    "trigger": "sales", "remote": "eu"},
+  {"task_name": "consolidate", "call_fn": "dw.consolidate",
+   "dependencies": ["local_sales", "eu_sales"]}]}');
+```
+
+- **Registration.** `conduit.set_remote(name, dsn)` checks that the remote answers, has
+  pg_conduit and the same major version; `conduit.unset_remote(name)` refuses a remote
+  that an active version uses. Both run on the primary only.
+- **Deploy.** The remote must be registered and the child DAG must exist there; if the
+  remote does not answer, the deploy goes on with a `WARNING`. A remote child is not part
+  of the local DAG family (a local DAG with the same name is a different DAG), and cycle
+  detection stops at the cluster boundary.
+- **Execution.** `{"trigger": "<dag>", "remote": "<name>"}` is shorthand for
+  `"call_fn": "conduit.trigger_dag", "call_args": [{"literal": "<dag>"}, "$1",
+  {"literal": "<name>"}]`. The task connects to the remote and runs the child DAG there
+  for the same date, with the orchestrator's `run_type`: a remote run already `SUCCESS` is
+  reused, one still `RUNNING` is an error, any other is cleared and redone. The task fails
+  when the remote run fails, with the remote error (`DAG "<dag>" no remoto "<name>"
+  terminou FAILED em ...: <error>`), or when the remote can't be reached (`remoto
+  "<name>" inacessível: ...`); retries apply.
+- **Observability.** `conduit.remote_runs` links each task to the remote run it
+  triggered (`remote_run_id`, status, first error), and is kept even when the task fails.
+  `conduit.federated_runs` lists the runs of this cluster (`cluster` = the
+  `dag_engine.cluster_name` setting, default `local`) and of every remote; a remote that
+  does not answer shows one row with status `UNREACHABLE`. `conduit.diagnose` includes the
+  remote DAGs the orchestrator triggered, with the remote's own diagnosis, under
+  `remote_dags`, and `conduit.mermaid` draws them as `remote:dag` nodes.
+- **Security.** The DSN is stored in `dag_engine.remotes` as written; prefer a `.pgpass`
+  file and a role on the remote that can run its DAGs. `conduit.remotes` masks passwords.
 
 ## Citus
 
