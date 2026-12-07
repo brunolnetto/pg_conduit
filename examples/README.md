@@ -25,8 +25,8 @@ examples/<domínio>/
 │   ├── <dag>.sql        # consultas didáticas, só leitura
 │   ├── verificacoes.sql # assertions das quais a validação depende
 │   └── _all.sql
-├── tour/                # só varejo
-└── run_all.sql          # setup → procedures → dags → executar → analise
+├── tour/                # versioning e chunking do domínio (cada domínio tem o seu)
+└── run_all.sql          # setup → procedures → dags → executar → analise → tour
 ```
 
 | dbt | pg_conduit |
@@ -69,6 +69,30 @@ ele dispara. O padrão é JSON; em Markdown:
 ```bash
 psql -At -c "SELECT conduit.diagnose('varejo_diario', 'markdown')"
 ```
+
+## Tour pelos recursos do motor
+
+Cada `run_all.sql` termina com um tour, cumulativo sobre o estado deixado por
+`executar.sql` e só pela API pública. Os passos genéricos ficam em `examples/tour/` e
+valem para qualquer DAG (`\set dag <nome>` antes de incluí-los); `versioning` e
+`chunking` são ações de cada domínio, em `examples/<domínio>/tour/`:
+
+| Passo | O que mostra |
+|---|---|
+| `tour/observability.sql` | resumo de plantão, perfil da última run, saúde por task e trilha de auditoria |
+| `<domínio>/tour/versioning.sql` | um redeploy: versão calculada pelo motor, diff, a run refeita na versão nova, desempenho por versão e o Mermaid de cada versão |
+| `tour/operations.sql` | concorrência e fila da última run, throughput por dia, alertas e agendamentos no pg_cron |
+| `<domínio>/tour/chunking.sql` | uma task em 4 chunks, o mesmo dia medido antes e depois (wall e trabalho total) e a conferência de que cada linha foi gravada uma vez |
+| `tour/reliability.sql` | confiabilidade por semana e por mês, sequências de saúde por task e anomalias |
+
+| Domínio | Redeploy (`versioning`) | Chunking |
+|---|---|---|
+| `varejo` | task nova no fim do grafo: MINOR | `snapshot_clientes` e `acumular_atividade`, por cliente |
+| `saude` | data contract novo em `saude.alocacao_array`: MINOR e WARNING de contrato mais restrito | `derivar_fato_array`, por consulta |
+| `social` | `arestas_interesse` passa a esperar `arestas_leu`: dependência mudou, MAJOR | `arestas_leu`, por leitor |
+
+Os seeds são pequenos: as tasks levam de 10 a 200 ms, e o chunking aparece mais como
+custo (conexões e despacho) do que como ganho. É o que `conduit.task_performance` mostra.
 
 ## DAG de DAGs
 
@@ -117,9 +141,8 @@ Nos `dags/` deste diretório os manifests são escritos com as funções SQL
   vendas e a fato de atividade enxerguem os mesmos clientes no dia.
 - **Execução:** 2024-05-29, mudança no OLTP (SCD), 2024-05-30 e backfill até 2024-06-04 — uma semana,
   virando o mês (o array mensal recomeça em junho).
-- `tour/` mostra recursos do motor sobre esses DAGs pela API pública: diagnóstico,
-  redeploy com versionamento, alertas, chunking (o mesmo dia medido antes e depois: wall
-  e trabalho total) e camada semântica.
+- `tour/`: redeploy com versionamento (task nova no fim do grafo, MINOR) e chunking do
+  caminho crítico, medido no mesmo dia antes e depois (wall e trabalho total).
 
 ### `saude` — alocação de uma fato multi-valorada
 

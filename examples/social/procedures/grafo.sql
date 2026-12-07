@@ -123,12 +123,15 @@ $$;
 -- LEITURA → LEU (todas, inclusive as não recomendadas)
 CREATE OR REPLACE PROCEDURE social.proc_arestas_leu(p_data DATE DEFAULT NULL)
 LANGUAGE sql AS $$
-    DELETE FROM social.grafo_arestas WHERE tipo_relacao = 'LEU';
+    -- conduit.in_chunk(leitor): com chunk_config hash, cada chunk refaz só as arestas dos
+    -- seus leitores (linhas disjuntas); sem chunking é sempre verdadeiro
+    DELETE FROM social.grafo_arestas WHERE tipo_relacao = 'LEU' AND conduit.in_chunk(origem_id);
     WITH ins AS (
         INSERT INTO social.grafo_arestas (origem_id, destino_id, tipo_relacao, peso, propriedades)
         SELECT pessoa_id, 1000 + livro_id, 'LEU', nota / 5.0,
                JSONB_BUILD_OBJECT('nota', nota, 'data_leitura', data_leitura)
         FROM social.leitura
+        WHERE conduit.in_chunk(pessoa_id)
         RETURNING 1
     )
     SELECT conduit.report_rows(count(*)) FROM ins;

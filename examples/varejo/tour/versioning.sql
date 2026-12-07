@@ -1,23 +1,20 @@
 -- ==============================================================================
--- Domínio varejo — tour/02_versioning
+-- Domínio varejo — tour/versioning
 -- ==============================================================================
 -- Histórico de versões, redeploy com nova task (bump semver automático), diff da
 -- última versão, performance por versão e diagramas Mermaid, pela API pública.
 --
--- Pré-requisito: tour/01_observability.sql (os passos são cumulativos)
+-- Pré-requisito: executar.sql (os passos são cumulativos)
 -- ==============================================================================
 
 -- ==============================================================================
 -- VERSIONAMENTO
 -- ==============================================================================
 
--- Árvore genealógica do pipeline: geração, quando deployou, o que mudou, quantas runs acumulou
-SELECT dag_name, version_tree, deployed_at, change_summary, total_runs
-FROM dag_engine.vw_version_lineage;
-
--- Versões publicadas (o spec de cada uma fica em conduit.versions.spec)
-SELECT dag_name, version, is_active, deployed_at, schedule, change_summary
-FROM conduit.versions
+-- Versões publicadas: geração na árvore, versão pai, o que mudou e quantas runs cada uma
+-- executou (o spec de cada uma fica em conduit.versions.spec)
+SELECT dag_name, version, generation, parent_version, is_active, deployed_at, total_runs, change_summary
+FROM conduit.versions WHERE dag_name LIKE 'varejo\_%'
 ORDER BY dag_name, version_id;
 
 -- Redeploy com mudança: adiciona uma task de envio de relatório depois do gold.

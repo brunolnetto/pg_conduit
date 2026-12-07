@@ -10,9 +10,12 @@
 \ir executar.sql
 \ir analise/_all.sql
 
--- Tour pelos recursos do motor (cumulativo, sobre o estado deixado por executar.sql)
-\ir tour/01_observability.sql
-\ir tour/02_versioning.sql
-\ir tour/04_proactive_alerts.sql
-\ir tour/05_chunking.sql
-\ir tour/06_semantic_layer.sql
+-- Tour pelos recursos do motor, cumulativo sobre o estado deixado por executar.sql:
+-- os passos genéricos (examples/tour/) valem para qualquer DAG; versioning e chunking
+-- são ações deste domínio
+\set dag varejo_diario
+\ir ../tour/observability.sql
+\ir tour/versioning.sql
+\ir ../tour/operations.sql
+\ir tour/chunking.sql
+\ir ../tour/reliability.sql

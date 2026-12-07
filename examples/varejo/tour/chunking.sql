@@ -1,5 +1,5 @@
 -- ==============================================================================
--- Domínio varejo — tour/05_chunking
+-- Domínio varejo — tour/chunking
 -- ==============================================================================
 -- Chunking do caminho crítico, medido com justiça: o mesmo dia reprocessado antes e
 -- depois, nas mesmas condições, pela API pública.
@@ -11,7 +11,7 @@
 -- para pagar a conexão de cada chunk. As tasks deste exemplo levam ~100 ms: o wall muda
 -- pouco (para mais ou para menos) e o trabalho total dobra ou triplica, e o deploy avisa.
 --
--- Pré-requisito: tour/04_proactive_alerts.sql (os passos são cumulativos)
+-- Pré-requisito: tour/versioning.sql (os passos são cumulativos)
 -- ==============================================================================
 
 -- Linha de base: reprocessa o último dia sem chunking. Limpar a run do orquestrador
