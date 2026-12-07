@@ -2,8 +2,7 @@
 # ==============================================================================
 # Camada semântica e observabilidade proativa
 # ==============================================================================
-# Cobre engine/06_semantic.sql (views dag_semantic, proc_emit_reports,
-# proc_refresh_dashboard_config, dashboard_config), engine/12_proactive_observability.sql
+# Cobre engine/06_semantic.sql (views dag_semantic, proc_emit_reports), engine/12_proactive_observability.sql
 # (fn_check_alerts, alert_log, v_alert_log, v_queue_depth_timeline, v_throughput_metrics),
 # os helpers de engine/03_runner_helpers.sql (fn_prev_scheduled_date, v_task_health,
 # v_task_percentiles, fn_is_valid_schedule) e dag_engine.proc_register_cron_job.
@@ -127,7 +126,7 @@ WITH ctl AS (
 -- timestamps (task_instances fica com os reais: a linha do tempo de fila depende deles)
 UPDATE dag_medallion.fato_task_exec f
 SET duration_ms = ctl.ms, end_ts = f.start_ts + ctl.ms * INTERVAL '1 millisecond'
-FROM ctl WHERE f.run_id = ctl.run_id AND f.task_name = ctl.task_name
+FROM ctl WHERE f.run_id = ctl.run_id AND f.task_name = ctl.task_name AND f.is_final_attempt
 SQL
 )"
 expect_ok "materialized views recalculadas" "CALL dag_medallion.proc_refresh_gold_views()"
@@ -361,29 +360,21 @@ expect_value "vw_rows_throughput: dag/versão e só tasks que reportam volume" "
     "SELECT MAX(dag_name), MAX(version_tag) FILTER (WHERE run_date = DATE '$D20'), COUNT(DISTINCT task_name)
      FROM dag_semantic.vw_rows_throughput WHERE dag_name = 'so_main'"
 
-expect_value "vw_master: 1 linha por (run, task) de so_main" "175|25" \
-    "SELECT COUNT(*), COUNT(DISTINCT run_id) FROM dag_semantic.vw_master WHERE dag_name = 'so_main'"
-expect_value "vw_master: is_latest_run só nas 7 tasks de D24" "7|$D24" \
-    "SELECT COUNT(*), MAX(run_date) FROM dag_semantic.vw_master WHERE dag_name = 'so_main' AND is_latest_run"
-expect_value "vw_master: had_retry só em so_flaky nos dias D2 e D8" "so_flaky:$D2,so_flaky:$D8" \
-    "SELECT string_agg(task_name || ':' || run_date, ',' ORDER BY run_date) FROM dag_semantic.vw_master WHERE dag_name = 'so_main' AND had_retry"
-expect_value "vw_master: falhas, vítimas e versão por data" "2|2|17|8" \
-    "SELECT COUNT(*) FILTER (WHERE final_status = 'FAILED' AND task_name = 'so_load'),
+expect_value "conduit.executions: 1 linha final por (run, task) de so_main" "175|25" \
+    "SELECT COUNT(*), COUNT(DISTINCT run_id) FROM conduit.executions('so_main') WHERE dag_name = 'so_main' AND is_final_attempt"
+expect_value "conduit.executions: as tentativas que falharam de so_flaky, em D2 e D8" "so_flaky:$D2,so_flaky:$D8" \
+    "SELECT string_agg(task_name || ':' || run_date, ',' ORDER BY run_date) FROM conduit.executions('so_main')
+     WHERE dag_name = 'so_main' AND outcome = 'RETRY'"
+expect_value "conduit.executions: falhas, vítimas e versão por data" "2|2|17|8" \
+    "SELECT COUNT(*) FILTER (WHERE outcome = 'FAILED' AND task_name = 'so_load'),
             COUNT(*) FILTER (WHERE is_upstream_victim AND task_name = 'so_report'),
-            COUNT(DISTINCT run_date) FILTER (WHERE version_tag = '$V1'),
-            COUNT(DISTINCT run_date) FILTER (WHERE version_tag = '$V2' AND run_date >= DATE '$D17')
-     FROM dag_semantic.vw_master WHERE dag_name = 'so_main'"
-expect_value "vw_master: topologia (raiz, folha, camada) e SLA de so_report em D24" "t|t|3|🔴 SLA CRÍTICO (>2x)|0 2 * * *" \
-    "SELECT (SELECT bool_and(is_root) FROM dag_semantic.vw_master WHERE task_name = 'so_extract'),
-            is_leaf, topological_layer, sla_status, schedule
-     FROM dag_semantic.vw_master WHERE dag_name = 'so_main' AND task_name = 'so_report' AND run_date = DATE '$D24'"
-expect_true "vw_master: colunas derivadas de data coerentes" \
-    "SELECT bool_and(is_weekend = (EXTRACT(DOW FROM run_date) IN (0, 6))
-                     AND year_month = TO_CHAR(run_date, 'YYYY-MM')
-                     AND run_age_days = (SELECT MAX(run_date) FROM dag_engine.dag_runs) - run_date
-                     AND total_elapsed_ms >= duration_ms
-                     AND logical_task_name = task_name AND NOT is_chunk)
-     FROM dag_semantic.vw_master WHERE dag_name = 'so_main'"
+            COUNT(DISTINCT run_date) FILTER (WHERE version = '$V1'),
+            COUNT(DISTINCT run_date) FILTER (WHERE version = '$V2' AND run_date >= DATE '$D17')
+     FROM conduit.executions('so_main') WHERE dag_name = 'so_main'"
+expect_value "conduit.executions: topologia (raiz, folha, camada) de so_report em D24" "t|t|3" \
+    "SELECT (SELECT bool_and(is_root) FROM conduit.executions('so_main') WHERE task_name = 'so_extract'),
+            is_leaf, topological_layer
+     FROM conduit.executions('so_main') WHERE dag_name = 'so_main' AND task_name = 'so_report' AND run_date = DATE '$D24'"
 
 # ------------------------------------------------------------------------------
 section "dag_semantic.vw_health_calendar (bitmap de saúde, schedule de dias úteis)"
@@ -449,7 +440,7 @@ expect_value "v_alert_log: HEALTH_DEGRADED com label e score do payload" "🔴 C
 expect_value "v_alert_log: SLA_BREACH com status e breach_pct do payload" "$D24|🔴 SLA CRÍTICO (>2x)|t" \
     "SELECT run_date, sla_status, breach_pct > 100 FROM dag_engine.v_alert_log WHERE alert_type = 'SLA_BREACH' AND task_name = 'so_report'"
 # ------------------------------------------------------------------------------
-section "dag_semantic.proc_emit_reports / dashboard_config"
+section "dag_semantic.proc_emit_reports"
 LAST_RUN=$(value "SELECT run_id FROM dag_engine.dag_runs WHERE dag_name = 'so_main' AND run_date = DATE '$D24'")
 OLD_RUN=$(value "SELECT run_id FROM dag_engine.dag_runs WHERE dag_name = 'so_main' AND run_date = DATE '$D10'")
 out=$(sql_script <<SQL
@@ -467,20 +458,6 @@ if grep -qE "\"run_id\": $OLD_RUN, \"payload\": \[\]" <<<"$out"; then
     pass "proc_emit_reports de run antiga (fora do oncall) envia payload vazio"
 else fail "proc_emit_reports de run antiga (fora do oncall) envia payload vazio" "$out"; fi
 
-expect_value "dashboard_config: datas refletem dag_runs e parâmetros padrão presentes" "t|t|10|70|10" \
-    "SELECT (SELECT value FROM dag_semantic.dashboard_config WHERE key = 'latest_run_date') = (SELECT MAX(run_date)::TEXT FROM dag_engine.dag_runs),
-            (SELECT value FROM dag_semantic.dashboard_config WHERE key = 'oldest_run_date') = (SELECT MIN(run_date)::TEXT FROM dag_engine.dag_runs),
-            (SELECT value FROM dag_semantic.dashboard_config WHERE key = 'sla_min_runs'),
-            (SELECT value FROM dag_semantic.dashboard_config WHERE key = 'health_threshold'),
-            (SELECT value FROM dag_semantic.dashboard_config WHERE key = 'calibration_runs')"
-sql "UPDATE dag_semantic.dashboard_config SET value = 'x', updated_at = '2000-01-01' WHERE key IN ('latest_run_date', 'oldest_run_date', 'health_threshold')" >/dev/null
-expect_ok "proc_refresh_dashboard_config executa" "CALL dag_semantic.proc_refresh_dashboard_config()"
-expect_value "proc_refresh_dashboard_config recalcula só as datas (e o updated_at)" "t|t|x|t" \
-    "SELECT (SELECT value FROM dag_semantic.dashboard_config WHERE key = 'latest_run_date') = (SELECT MAX(run_date)::TEXT FROM dag_engine.dag_runs),
-            (SELECT value FROM dag_semantic.dashboard_config WHERE key = 'oldest_run_date') = (SELECT MIN(run_date)::TEXT FROM dag_engine.dag_runs),
-            (SELECT value FROM dag_semantic.dashboard_config WHERE key = 'health_threshold'),
-            (SELECT updated_at > '2000-01-01' FROM dag_semantic.dashboard_config WHERE key = 'latest_run_date')"
-sql "UPDATE dag_semantic.dashboard_config SET value = '70' WHERE key = 'health_threshold'" >/dev/null
 
 cleanup
 finish

@@ -84,6 +84,9 @@ CREATE TABLE IF NOT EXISTS dag_medallion.brnz_state_transitions_snap (
     new_state     VARCHAR(20),
     transition_ts TIMESTAMP
 );
+ALTER TABLE dag_medallion.brnz_state_transitions_snap
+    ADD COLUMN IF NOT EXISTS attempt    INT,
+    ADD COLUMN IF NOT EXISTS error_text TEXT;
 
 -- Procedure de ingestão Bronze (idempotente)
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_ingest_bronze(p_run_id INT)
@@ -98,15 +101,19 @@ BEGIN
     FROM dag_engine.task_instances WHERE run_id = p_run_id;
 
     INSERT INTO dag_medallion.brnz_state_transitions_snap
-        (transition_id, run_id, task_name, old_state, new_state, transition_ts)
-    SELECT transition_id, run_id, task_name, old_state, new_state, transition_ts
+        (transition_id, run_id, task_name, old_state, new_state, transition_ts, attempt, error_text)
+    SELECT transition_id, run_id, task_name, old_state, new_state, transition_ts, attempt, error_text
     FROM dag_engine.state_transitions WHERE run_id = p_run_id;
 END;
 $$;
 
 -- ============================================================
--- SILVER: dim_task (SCD1 — O Grafo Materializado como Dimensão)
+-- SILVER: dim_task — a topologia de cada versão como dimensão
 -- ============================================================
+-- Uma linha por versão × task (#67). Era SCD tipo 1 (uma linha por DAG e task,
+-- sobrescrita a cada deploy), e uma execução antiga apontava para a camada e as
+-- dependências da versão atual. A topologia de uma versão é imutável, então cada
+-- versão entra uma vez e a fato aponta para a linha da versão da run.
 CREATE TABLE IF NOT EXISTS dag_medallion.dim_task (
     task_sk              SERIAL PRIMARY KEY,
     task_name            VARCHAR(100) NOT NULL,
@@ -137,46 +144,77 @@ DO $$ BEGIN
         END IF;
         ALTER TABLE dag_medallion.dim_task DROP CONSTRAINT dim_task_task_name_key;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'dim_task_dag_name_task_name_key') THEN
-        ALTER TABLE dag_medallion.dim_task ADD CONSTRAINT dim_task_dag_name_task_name_key UNIQUE (dag_name, task_name);
+END $$;
+
+-- Versão (#67): a chave passa a ser (version_id, task_name). Linhas antigas, sem versão,
+-- são migradas depois de fn_spec_task_rows existir (10_async_workers).
+ALTER TABLE dag_medallion.dim_task
+    ADD COLUMN IF NOT EXISTS version_id      INT,
+    ADD COLUMN IF NOT EXISTS sla_ms_override BIGINT;
+ALTER TABLE dag_medallion.dim_task DROP CONSTRAINT IF EXISTS dim_task_dag_name_task_name_key;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'dim_task_version_id_task_name_key') THEN
+        ALTER TABLE dag_medallion.dim_task ADD CONSTRAINT dim_task_version_id_task_name_key UNIQUE (version_id, task_name);
     END IF;
 END $$;
 
-CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_dim_task()
+-- Grava a topologia das versões que ainda não estão na dimensão (p_version_id: só
+-- essa). A topologia vem do spec da versão (fn_spec_task_rows, com chunks e tasks-portão
+-- de contrato), não da tabela viva dag_engine.tasks. Uma versão cujo spec não se resolve
+-- mais (rotina removida, por exemplo) fica de fora com um WARNING, e as execuções dela
+-- ficam sem task_sk.
+DROP PROCEDURE IF EXISTS dag_medallion.proc_upsert_dim_task();
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_dim_task(p_version_id INT DEFAULT NULL)
 LANGUAGE plpgsql AS $$
+DECLARE
+    v RECORD;
 BEGIN
-    INSERT INTO dag_medallion.dim_task (
-        dag_name, task_name, procedure_call, dependencies, dependency_count,
-        topological_layer, max_retries, retry_delay_seconds, is_root, is_leaf
-    )
-    SELECT
-        t.dag_name,
-        t.task_name,
-        t.procedure_call,
-        t.dependencies,
-        COALESCE(array_length(t.dependencies, 1), 0),
-        ts.topological_layer,
-        t.max_retries,
-        t.retry_delay_seconds,
-        COALESCE(array_length(t.dependencies, 1), 0) = 0  AS is_root,
-        NOT EXISTS (
-            SELECT 1 FROM dag_engine.tasks t2
-            WHERE t2.dag_name IS NOT DISTINCT FROM t.dag_name
-              AND t.task_name = ANY(t2.dependencies)
-        ) AS is_leaf
-    FROM dag_engine.tasks t
-    LEFT JOIN dag_engine.vw_topological_sort ts
-           ON ts.dag_name IS NOT DISTINCT FROM t.dag_name AND ts.task_name = t.task_name
-    ON CONFLICT (dag_name, task_name) DO UPDATE SET
-        procedure_call      = EXCLUDED.procedure_call,
-        dependencies        = EXCLUDED.dependencies,
-        dependency_count    = EXCLUDED.dependency_count,
-        topological_layer   = EXCLUDED.topological_layer,
-        max_retries         = EXCLUDED.max_retries,
-        retry_delay_seconds = EXCLUDED.retry_delay_seconds,
-        is_root             = EXCLUDED.is_root,
-        is_leaf             = EXCLUDED.is_leaf,
-        updated_at          = clock_timestamp();
+    FOR v IN
+        SELECT dv.version_id, dv.dag_name, dv.spec FROM dag_engine.dag_versions dv
+        WHERE (p_version_id IS NULL OR dv.version_id = p_version_id)
+          AND NOT EXISTS (SELECT 1 FROM dag_medallion.dim_task d WHERE d.version_id = dv.version_id)
+        ORDER BY dv.version_id
+    LOOP
+        BEGIN
+            INSERT INTO dag_medallion.dim_task (
+                dag_name, version_id, task_name, procedure_call, dependencies, dependency_count,
+                topological_layer, max_retries, retry_delay_seconds, sla_ms_override, is_root, is_leaf
+            )
+            WITH RECURSIVE spec_rows AS (
+                SELECT r.* FROM dag_engine.fn_spec_task_rows(v.spec) r
+            ),
+            topo AS (
+                SELECT s.task_name, 0 AS lvl FROM spec_rows s
+                WHERE COALESCE(array_length(s.dependencies, 1), 0) = 0
+                UNION ALL
+                SELECT s.task_name, t.lvl + 1 FROM spec_rows s
+                JOIN topo t ON t.task_name = ANY(s.dependencies)
+                WHERE t.lvl < 100
+            )
+            SELECT
+                v.dag_name,
+                v.version_id,
+                s.task_name,
+                CASE WHEN s.call_fn IS NOT NULL THEN
+                    'CALL ' || s.call_fn || '(' ||
+                    COALESCE((SELECT string_agg(a #>> '{}', ', ' ORDER BY o)
+                              FROM jsonb_array_elements(COALESCE(s.call_args, '["$1"]'::JSONB)) WITH ORDINALITY AS x(a, o)), '')
+                    || ')'
+                END,
+                s.dependencies,
+                COALESCE(array_length(s.dependencies, 1), 0),
+                (SELECT max(t.lvl) FROM topo t WHERE t.task_name = s.task_name),
+                COALESCE(s.max_retries, 0),
+                COALESCE(s.retry_delay_seconds, 5),
+                s.sla_ms_override,
+                COALESCE(array_length(s.dependencies, 1), 0) = 0,
+                NOT EXISTS (SELECT 1 FROM spec_rows s2 WHERE s.task_name = ANY(s2.dependencies))
+            FROM spec_rows s
+            ON CONFLICT (version_id, task_name) DO NOTHING;
+        EXCEPTION WHEN OTHERS THEN
+            RAISE WARNING 'dim_task: a versão % de "%" ficou de fora: %', v.version_id, v.dag_name, SQLERRM;
+        END;
+    END LOOP;
 END;
 $$;
 
@@ -222,7 +260,7 @@ CREATE TABLE IF NOT EXISTS dag_medallion.fato_task_exec (
     error_text          TEXT,
     start_ts            TIMESTAMP,
     end_ts              TIMESTAMP,
-    UNIQUE (run_id, task_name)
+    UNIQUE (run_id, task_name, attempt)
 );
 
 -- DAG da execução (#28: task_name só é único dentro do DAG). Vem da run.
@@ -231,53 +269,106 @@ UPDATE dag_medallion.fato_task_exec f SET dag_name = dr.dag_name
 FROM dag_engine.dag_runs dr WHERE dr.run_id = f.run_id AND f.dag_name IS NULL;
 CREATE INDEX IF NOT EXISTS idx_fato_task_exec_dag_task ON dag_medallion.fato_task_exec (dag_name, task_name);
 
+-- Uma linha por tentativa (#67): run × task × tentativa, com is_final_attempt na última
+-- (a execução que os relatórios contam). Uma tentativa intermediária tem final_status
+-- RETRY, a própria duração e o próprio erro. Chunk: task lógica e índice na própria fato.
+ALTER TABLE dag_medallion.fato_task_exec
+    ADD COLUMN IF NOT EXISTS is_final_attempt  BOOLEAN NOT NULL DEFAULT TRUE,
+    ADD COLUMN IF NOT EXISTS logical_task_name VARCHAR(100),
+    ADD COLUMN IF NOT EXISTS is_chunk          BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS chunk_index       INT;
+UPDATE dag_medallion.fato_task_exec
+SET logical_task_name = regexp_replace(task_name, '_chunk_\d+$', ''),
+    is_chunk          = task_name ~ '_chunk_\d+$',
+    chunk_index       = (regexp_match(task_name, '_chunk_(\d+)$'))[1]::INT
+WHERE logical_task_name IS NULL;
+ALTER TABLE dag_medallion.fato_task_exec DROP CONSTRAINT IF EXISTS fato_task_exec_run_id_task_name_key;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fato_task_exec_run_id_task_name_attempt_key') THEN
+        ALTER TABLE dag_medallion.fato_task_exec
+            ADD CONSTRAINT fato_task_exec_run_id_task_name_attempt_key UNIQUE (run_id, task_name, attempt);
+    END IF;
+END $$;
+
+-- Recarrega as linhas da run: a tentativa final vem de task_instances (como antes); as
+-- intermediárias, das transições (entra em RUNNING → sai de RUNNING), numeradas na ordem.
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_fato_task_exec(p_run_id INT)
 LANGUAGE plpgsql AS $$
 BEGIN
+    DELETE FROM dag_medallion.fato_task_exec WHERE run_id = p_run_id;
+
     INSERT INTO dag_medallion.fato_task_exec (
         run_id, run_date, task_name, task_sk, error_class_sk,
         attempt, final_status, duration_ms, queue_wait_ms,
         had_retry, is_upstream_victim, run_type, rows_processed,
-        error_text, start_ts, end_ts, dag_name
+        error_text, start_ts, end_ts, dag_name,
+        is_final_attempt, logical_task_name, is_chunk, chunk_index
+    )
+    WITH tries AS (
+        SELECT e.task_name,
+               row_number() OVER (PARTITION BY e.task_name ORDER BY e.transition_ts, e.transition_id)::INT AS attempt,
+               e.transition_ts AS start_ts, x.transition_ts AS end_ts, x.error_text
+        FROM dag_engine.state_transitions e
+        LEFT JOIN LATERAL (
+            SELECT s.transition_ts, s.error_text FROM dag_engine.state_transitions s
+            WHERE s.run_id = e.run_id AND s.task_name = e.task_name AND s.old_state = 'RUNNING'
+              AND (s.transition_ts, s.transition_id) > (e.transition_ts, e.transition_id)
+            ORDER BY s.transition_ts, s.transition_id LIMIT 1) x ON TRUE
+        WHERE e.run_id = p_run_id AND e.task_name IS NOT NULL AND e.new_state = 'RUNNING'
+    ),
+    execs AS (
+        -- tentativas intermediárias
+        SELECT ti.run_id, ti.task_name, tr.attempt, 'RETRY'::VARCHAR(20) AS status,
+               EXTRACT(EPOCH FROM (tr.end_ts - tr.start_ts)) * 1000 AS duration_ms,
+               TRUE AS had_retry, NULL::BIGINT AS rows_processed, tr.error_text,
+               tr.start_ts, tr.end_ts, FALSE AS is_final,
+               ti.parent_task, ti.is_chunk, ti.chunk_index
+        FROM dag_engine.task_instances ti
+        JOIN tries tr ON tr.task_name = ti.task_name AND tr.attempt < ti.attempt
+        WHERE ti.run_id = p_run_id
+        UNION ALL
+        -- a tentativa final
+        SELECT ti.run_id, ti.task_name, ti.attempt, ti.status, ti.duration_ms,
+               ti.attempt > 1, ti.rows_processed, ti.error_text,
+               ti.start_ts, ti.end_ts, TRUE,
+               ti.parent_task, ti.is_chunk, ti.chunk_index
+        FROM dag_engine.task_instances ti
+        WHERE ti.run_id = p_run_id
     )
     SELECT
-        ti.run_id,
+        x.run_id,
         dr.run_date,
-        ti.task_name,
+        x.task_name,
         dt.task_sk,
         (SELECT ec.error_class_sk
          FROM dag_medallion.dim_error_class ec
-         WHERE ti.error_text ~* ec.error_pattern
-         ORDER BY ec.error_class_sk  
+         WHERE x.error_text ~* ec.error_pattern
+         ORDER BY ec.error_class_sk
          LIMIT 1),
-        ti.attempt,
-        ti.status,
-        ti.duration_ms,
-        EXTRACT(EPOCH FROM (ti.start_ts - dr.start_ts)) * 1000,
-        ti.attempt > 1,
-        ti.status = 'UPSTREAM_FAILED',
+        x.attempt,
+        x.status,
+        x.duration_ms,
+        EXTRACT(EPOCH FROM (x.start_ts - dr.start_ts)) * 1000,
+        x.had_retry,
+        x.status = 'UPSTREAM_FAILED',
         dr.run_type,
-        ti.rows_processed,
-        ti.error_text,
-        ti.start_ts,
-        ti.end_ts,
-        dr.dag_name
-    FROM dag_engine.task_instances ti
-    JOIN dag_engine.dag_runs        dr ON dr.run_id   = ti.run_id
-    LEFT JOIN dag_medallion.dim_task dt ON dt.dag_name = dr.dag_name AND dt.task_name = ti.task_name
-    WHERE ti.run_id = p_run_id
-    ON CONFLICT (run_id, task_name) DO UPDATE SET
-        attempt            = EXCLUDED.attempt,
-        final_status       = EXCLUDED.final_status,
-        duration_ms        = EXCLUDED.duration_ms,
-        queue_wait_ms      = EXCLUDED.queue_wait_ms,
-        had_retry          = EXCLUDED.had_retry,
-        is_upstream_victim = EXCLUDED.is_upstream_victim,
-        error_class_sk     = EXCLUDED.error_class_sk,
-        error_text         = EXCLUDED.error_text,
-        run_type           = EXCLUDED.run_type,
-        rows_processed     = EXCLUDED.rows_processed,
-        end_ts             = EXCLUDED.end_ts;
+        x.rows_processed,
+        x.error_text,
+        x.start_ts,
+        x.end_ts,
+        dr.dag_name,
+        x.is_final,
+        COALESCE(x.parent_task, x.task_name),
+        COALESCE(x.is_chunk, FALSE),
+        x.chunk_index
+    FROM execs x
+    JOIN dag_engine.dag_runs dr ON dr.run_id = x.run_id
+    -- a topologia da versão da run; sem versão (runs antigas), a versão mais recente
+    LEFT JOIN LATERAL (
+        SELECT d.task_sk FROM dag_medallion.dim_task d
+        WHERE d.dag_name = dr.dag_name AND d.task_name = x.task_name
+        ORDER BY (d.version_id = dr.version_id) DESC NULLS LAST, d.version_id DESC NULLS LAST
+        LIMIT 1) dt ON TRUE;
 END;
 $$;
 
@@ -401,7 +492,7 @@ SELECT
     f.dag_name
 FROM dag_medallion.fato_task_exec f
 LEFT JOIN task_baseline tb ON tb.dag_name IS NOT DISTINCT FROM f.dag_name AND tb.task_name = f.task_name
-WHERE f.had_retry = TRUE;
+WHERE f.had_retry = TRUE AND f.is_final_attempt;
 
 -- ============================================================
 -- SILVER ANALYTICS: Eficiência de Paralelismo por Wave

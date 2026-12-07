@@ -112,8 +112,11 @@ expect_value "proc_upsert_dim_task é idempotente (1 linha por task)" "5" \
     "SELECT COUNT(*) FROM dag_medallion.dim_task WHERE task_name IN ('md_extract','md_clean_a','md_clean_b','md_slow','md_join')"
 
 section "Silver: fato_task_exec"
-expect_value "fato: 1 linha por run × task (20 runs × 5 tasks)" "100" \
-    "SELECT COUNT(*) FROM dag_medallion.fato_task_exec WHERE run_id IN $FAN_RUNS"
+expect_value "fato: 1 linha final por run × task (20 runs × 5 tasks)" "100" \
+    "SELECT COUNT(*) FROM dag_medallion.fato_task_exec WHERE run_id IN $FAN_RUNS AND is_final_attempt"
+expect_value "fato: mais 1 linha por tentativa que falhou (md_clean_b, 1 por dia)" "20|md_clean_b|RETRY" \
+    "SELECT COUNT(*) || '|' || MAX(task_name) || '|' || MAX(final_status)
+     FROM dag_medallion.fato_task_exec WHERE run_id IN $FAN_RUNS AND NOT is_final_attempt"
 expect_value "fato: falha classificada como RELATION_MISSING" "FAILED|RELATION_MISSING|false" \
     "SELECT f.final_status || '|' || ec.error_class_name || '|' || f.is_upstream_victim
      FROM dag_medallion.fato_task_exec f JOIN dag_medallion.dim_error_class ec USING (error_class_sk)
@@ -124,7 +127,7 @@ expect_value "fato: vítima downstream marcada UPSTREAM_FAILED/is_upstream_victi
      WHERE f.run_id = $(run_of 2023-03-05) AND f.task_name = 'md_join'"
 expect_value "fato: task flaky sucede na 2ª tentativa com had_retry" "20|2|true" \
     "SELECT COUNT(*) || '|' || MAX(attempt) || '|' || bool_and(had_retry AND final_status = 'SUCCESS')
-     FROM dag_medallion.fato_task_exec WHERE task_name = 'md_clean_b' AND run_id IN $FAN_RUNS"
+     FROM dag_medallion.fato_task_exec WHERE task_name = 'md_clean_b' AND run_id IN $FAN_RUNS AND is_final_attempt"
 expect_value "fato: run_type, task_sk, queue_wait e timestamps preenchidos" "t" \
     "SELECT bool_and(run_type = 'BACKFILL' AND task_sk IS NOT NULL AND queue_wait_ms >= 0 AND end_ts >= start_ts)
      FROM dag_medallion.fato_task_exec WHERE run_id IN $FAN_RUNS AND final_status = 'SUCCESS'"
@@ -132,7 +135,7 @@ expect_value "fato: md_slow dura ≥ 100 ms" "t" \
     "SELECT bool_and(duration_ms >= 100) FROM dag_medallion.fato_task_exec WHERE task_name = 'md_slow'"
 RUN12=$(value "SELECT $(run_of 2023-03-12)")
 expect_ok "proc_upsert_fato_task_exec reexecutado (ON CONFLICT)" "CALL dag_medallion.proc_upsert_fato_task_exec($RUN12)"
-expect_value "proc_upsert_fato_task_exec é idempotente" "5" \
+expect_value "proc_upsert_fato_task_exec é idempotente (5 tasks + 1 tentativa de retry)" "6" \
     "SELECT COUNT(*) FROM dag_medallion.fato_task_exec WHERE run_id = $(run_of 2023-03-12)"
 
 section "Silver: dim_run e dim_dependency_edge"
@@ -559,7 +562,7 @@ expect_value "mgold_anomaly_feed: z_score > 1 e dag_name preenchido" "t" \
 section "proc_run_medallion"
 RUN10=$(value "SELECT $(run_of 2023-03-10)")
 expect_ok "proc_run_medallion reprocessa uma run BACKFILL" "CALL dag_medallion.proc_run_medallion($RUN10)"
-expect_value "reprocessamento medallion é idempotente (fato, bronze, dim_run)" "5|5|1" \
+expect_value "reprocessamento medallion é idempotente (fato com a tentativa de retry, bronze, dim_run)" "6|5|1" \
     "SELECT (SELECT COUNT(*) FROM dag_medallion.fato_task_exec WHERE run_id = $(run_of 2023-03-10)) || '|' ||
             (SELECT COUNT(*) FROM dag_medallion.brnz_task_instances_snap WHERE run_id = $(run_of 2023-03-10)) || '|' ||
             (SELECT COUNT(*) FROM dag_medallion.dim_run WHERE run_id = $(run_of 2023-03-10))"
@@ -604,7 +607,7 @@ expect_value "rpt_monthly_sla_delivery: md_twin (3 runs INCREMENTAL em março) s
 expect_value "rpt_monthly_sla_delivery: md_fan no mesmo mês não herda as tasks de md_twin" "t" \
     "SELECT r.tasks_calibrating = (SELECT COUNT(*) FROM (
                 SELECT f.task_name FROM dag_medallion.fato_task_exec f JOIN dag_engine.dag_runs dr USING (run_id)
-                WHERE dr.dag_name = 'md_fan' AND f.run_type = 'INCREMENTAL'
+                WHERE dr.dag_name = 'md_fan' AND f.run_type = 'INCREMENTAL' AND f.is_final_attempt
                   AND f.task_name IN (SELECT task_name FROM dag_medallion.mgold_sla_breach WHERE run_date >= '2023-03-01' AND run_date < '2023-04-01')
                 GROUP BY f.task_name HAVING COUNT(*) < 10) x)
      FROM dag_semantic.rpt_monthly_sla_delivery r WHERE r.dag_name = 'md_fan' AND r.mes_referencia = '2023-03-01'"

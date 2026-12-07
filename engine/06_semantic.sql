@@ -2,7 +2,7 @@
 -- pg_conduit engine — 06_semantic
 -- ==============================================================================
 -- Schema dag_semantic: relatórios (oncall, weekly, SLA mensal, version impact),
--- views complementares, vw_master e dashboard_config.
+-- views complementares.
 -- ==============================================================================
 
 -- ==============================================================================
@@ -43,6 +43,7 @@ task_summary AS (
         ROUND(AVG(f.duration_ms), 2)                                    AS avg_task_ms,
         ROUND(SUM(f.duration_ms), 2)                                    AS total_work_ms
     FROM dag_medallion.fato_task_exec f
+    WHERE f.is_final_attempt
     GROUP BY f.run_id
 ),
 critical_failures AS (
@@ -67,6 +68,7 @@ sla_violations AS (
     FROM dag_medallion.mgold_sla_breach sb
     JOIN dag_medallion.fato_task_exec f2
         ON f2.dag_name IS NOT DISTINCT FROM sb.dag_name AND f2.task_name = sb.task_name AND f2.run_date = sb.run_date
+       AND f2.is_final_attempt
     GROUP BY f2.run_id
 ),
 anomalies AS (
@@ -198,7 +200,7 @@ task_run_count AS (
     SELECT dr.dag_name, f.task_name, COUNT(*) AS total_historical_runs
     FROM dag_medallion.fato_task_exec f
     JOIN dag_engine.dag_runs dr ON dr.run_id = f.run_id
-    WHERE f.run_type = 'INCREMENTAL'
+    WHERE f.run_type = 'INCREMENTAL' AND f.is_final_attempt
     GROUP BY dr.dag_name, f.task_name
 ),
 monthly_sla AS (
@@ -327,7 +329,7 @@ WITH version_stats AS (
     FROM dag_medallion.fato_task_exec f
     JOIN dag_engine.dag_runs dr     ON dr.run_id    = f.run_id
     JOIN dag_engine.dag_versions dv ON dv.version_id = dr.version_id
-    WHERE f.run_type = 'INCREMENTAL'
+    WHERE f.run_type = 'INCREMENTAL' AND f.is_final_attempt
     GROUP BY dr.dag_name, f.task_name, dv.version_id, dv.version_tag, dv.deployed_at, dv.change_summary
 ),
 per_run AS (
@@ -341,7 +343,7 @@ per_run AS (
         SUM(f.duration_ms)                                              AS work_ms
     FROM dag_medallion.fato_task_exec f
     JOIN dag_engine.dag_runs dr ON dr.run_id = f.run_id
-    WHERE f.run_type = 'INCREMENTAL'
+    WHERE f.run_type = 'INCREMENTAL' AND f.is_final_attempt
     GROUP BY dr.run_id, dr.dag_name, dr.version_id, regexp_replace(f.task_name, '_chunk_\d+$', '')
 ),
 wall_stats AS (
@@ -672,113 +674,10 @@ SELECT
 FROM with_stats
 ORDER BY task_name, run_date DESC;
 
--- ============================================================
--- SEMANTIC 10: vw_master — Visão Denormalizada Completa
--- ============================================================
--- Grain: 1 linha por (run_id, task_name).
--- Base universal para BI, notebooks, dashboards ad-hoc.
--- Lê mgold_* para evitar recomputação de Gold em cada dashboard load.
+-- vw_master e dashboard_config foram removidas (#67). vw_master desnormalizava na leitura,
+-- misturava grãos (agregados atuais da task em cada execução histórica) e tinha colunas
+-- que dependiam do momento da consulta; o lugar dela é dag_medallion.gold_execution_cube,
+-- lido por conduit.executions(dag). dashboard_config não era lida por nenhuma rotina.
 DROP VIEW IF EXISTS dag_semantic.vw_master;
-CREATE OR REPLACE VIEW dag_semantic.vw_master AS
-WITH latest_run_per_dag AS (
-    SELECT dag_name, MAX(run_date) AS latest_run_date
-    FROM dag_engine.dag_runs
-    GROUP BY dag_name
-)
-SELECT
-    -- Run context
-    f.run_id,
-    dr.run_date,
-    dr.dag_name,
-    dr.run_type,
-    dr.status                                                    AS run_status,
-    -- Version context
-    dv.version_tag,
-    dv.schedule,
-    -- Task context
-    f.task_name,
-    dt.topological_layer,
-    dt.is_root,
-    dt.is_leaf,
-    dt.dependency_count,
-    -- Status & error
-    f.final_status,
-    f.attempt,
-    f.had_retry,
-    f.is_upstream_victim,
-    ec.error_class_name,
-    -- Performance
-    f.duration_ms,
-    f.queue_wait_ms,
-    f.rows_processed,
-    gph.health_score,
-    gph.health_label,
-    gph.success_rate,
-    gph.retry_rate,
-    -- SLA (from pre-computed mview)
-    msb.sla_status,
-    msb.breach_pct,
-    msb.sla_target_ms,
-    -- Timestamps
-    f.start_ts,
-    f.end_ts,
-    -- Derived columns
-    regexp_replace(f.task_name, '_chunk_\d+$', '')               AS logical_task_name,
-    (f.task_name ~ '_chunk_\d+$')                                AS is_chunk,
-    (regexp_match(f.task_name, '_chunk_(\d+)$'))[1]::INT         AS chunk_index,
-    f.duration_ms + COALESCE(f.queue_wait_ms, 0)                 AS total_elapsed_ms,
-    TO_CHAR(dr.run_date, 'YYYY-MM')                              AS year_month,
-    TO_CHAR(dr.run_date, 'IYYY-IW')                              AS year_week,
-    TO_CHAR(dr.run_date, 'Day')                                  AS day_of_week,
-    EXTRACT(DOW FROM dr.run_date) IN (0, 6)                      AS is_weekend,
-    dr.run_date = (DATE_TRUNC('month', dr.run_date + 1))::DATE - 1 AS is_month_end,
-    (SELECT MAX(run_date) FROM dag_engine.dag_runs) - dr.run_date AS run_age_days,
-    dr.run_date = lrd.latest_run_date                            AS is_latest_run
-FROM dag_medallion.fato_task_exec f
-JOIN  dag_engine.dag_runs              dr  ON dr.run_id         = f.run_id
-JOIN  dag_engine.dag_versions          dv  ON dv.version_id     = dr.version_id
-LEFT JOIN dag_medallion.dim_task        dt  ON dt.task_sk        = f.task_sk
-LEFT JOIN dag_medallion.dim_error_class ec  ON ec.error_class_sk = f.error_class_sk
-LEFT JOIN dag_medallion.mgold_pipeline_health gph ON gph.dag_name IS NOT DISTINCT FROM f.dag_name
-                                                  AND gph.task_name = f.task_name
-LEFT JOIN dag_medallion.mgold_sla_breach      msb ON msb.dag_name IS NOT DISTINCT FROM f.dag_name
-                                                  AND msb.task_name = f.task_name
-                                                  AND msb.run_date  = f.run_date
-LEFT JOIN latest_run_per_dag lrd ON lrd.dag_name = dr.dag_name;
-
--- ============================================================
--- SEMANTIC 11: dashboard_config — Parâmetros do Dashboard
--- ============================================================
-CREATE TABLE IF NOT EXISTS dag_semantic.dashboard_config (
-    key        TEXT PRIMARY KEY,
-    value      TEXT,
-    updated_at TIMESTAMP DEFAULT clock_timestamp()
-);
-
-INSERT INTO dag_semantic.dashboard_config (key, value) VALUES
-    ('latest_run_date',  (SELECT MAX(run_date)::TEXT FROM dag_engine.dag_runs)),
-    ('oldest_run_date',  (SELECT MIN(run_date)::TEXT FROM dag_engine.dag_runs)),
-    ('default_dag_name', NULL),
-    ('sla_min_runs',     '10'),
-    ('health_threshold', '70'),
-    ('calibration_runs', '10')
--- Reaplicar o motor só recalcula as datas: parâmetros ajustados pelo usuário ficam.
-ON CONFLICT (key) DO UPDATE SET
-    value      = EXCLUDED.value,
-    updated_at = clock_timestamp()
-WHERE dag_semantic.dashboard_config.key IN ('latest_run_date', 'oldest_run_date');
-
-CREATE OR REPLACE PROCEDURE dag_semantic.proc_refresh_dashboard_config()
-LANGUAGE plpgsql AS $$
-BEGIN
-    UPDATE dag_semantic.dashboard_config
-    SET value = (SELECT MAX(run_date)::TEXT FROM dag_engine.dag_runs),
-        updated_at = clock_timestamp()
-    WHERE key = 'latest_run_date';
-
-    UPDATE dag_semantic.dashboard_config
-    SET value = (SELECT MIN(run_date)::TEXT FROM dag_engine.dag_runs),
-        updated_at = clock_timestamp()
-    WHERE key = 'oldest_run_date';
-END;
-$$;
+DROP PROCEDURE IF EXISTS dag_semantic.proc_refresh_dashboard_config();
+DROP TABLE IF EXISTS dag_semantic.dashboard_config;

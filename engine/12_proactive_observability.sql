@@ -118,6 +118,7 @@ WITH per_run AS (
     -- Somas/MIN/MAX de tempo ignoram NULL.
     FROM dag_medallion.fato_task_exec f
     JOIN dag_engine.dag_runs r ON r.run_id = f.run_id
+    WHERE f.is_final_attempt
     GROUP BY r.dag_name, f.run_date
 )
 SELECT

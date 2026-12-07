@@ -9,7 +9,7 @@
 --   Consulta:  conduit.dags, conduit.runs, conduit.versions, conduit.run_status(),
 --              conduit.validate_spec(), conduit.mermaid(), conduit.diff_versions(),
 --              conduit.lineage_check()
---   Diagnóstico: conduit.health, conduit.run_profile, conduit.version_performance,
+--   Diagnóstico: conduit.health, conduit.run_profile, conduit.version_performance, conduit.executions,
 --              conduit.diff_versions(dag), conduit.report (por DAG, com os DAGs disparados)
 --   Data contracts (engine/14): conduit.contracts, conduit.contract_results, conduit.check_contract()
 --
@@ -874,8 +874,7 @@ LANGUAGE sql STABLE AS $$
     JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
     LEFT JOIN LATERAL (
         SELECT fe.queue_wait_ms FROM dag_medallion.fato_task_exec fe
-        WHERE fe.run_id = ti.run_id AND fe.task_name = ti.task_name
-        ORDER BY fe.attempt DESC LIMIT 1) f ON TRUE
+        WHERE fe.run_id = ti.run_id AND fe.task_name = ti.task_name AND fe.is_final_attempt) f ON TRUE
     LEFT JOIN dag_medallion.gold_sla_breach s ON s.run_date = r.run_date AND s.dag_name = r.dag_name
                                              AND s.task_name = ti.task_name
     LEFT JOIN dag_semantic.vw_anomaly_feed a  ON a.run_id = ti.run_id AND a.task_name = ti.task_name
@@ -1015,7 +1014,7 @@ LANGUAGE sql STABLE AS $$
     ),
     tr AS (
         SELECT r.dag_name, r.run_date, st.run_id, st.task_name, st.old_state, st.new_state,
-               st.transition_ts, st.transition_id,
+               st.transition_ts, st.transition_id, st.error_text,
                -- tentativa = quantas vezes a task entrou em RUNNING até aqui (0 antes da primeira)
                count(*) FILTER (WHERE st.new_state = 'RUNNING')
                    OVER (PARTITION BY st.run_id, st.task_name ORDER BY st.transition_ts, st.transition_id) AS attempt,
@@ -1028,10 +1027,42 @@ LANGUAGE sql STABLE AS $$
     SELECT tr.dag_name::TEXT, tr.run_date::DATE,
            round((extract(epoch FROM tr.transition_ts - (SELECT start_ts FROM root)) * 1000)::NUMERIC, 1),
            tr.task_name::TEXT, tr.old_state::TEXT, tr.new_state::TEXT, tr.attempt::INT, tr.transition_ts,
-           CASE WHEN tr.from_last = 1 AND tr.new_state = 'FAILED' THEN ti.error_text::TEXT END
+           -- o erro de cada tentativa (#67); transições anteriores a ele: só o da falha final
+           COALESCE(tr.error_text, CASE WHEN tr.from_last = 1 AND tr.new_state = 'FAILED' THEN ti.error_text::TEXT END)
     FROM tr
     LEFT JOIN dag_engine.task_instances ti ON ti.run_id = tr.run_id AND ti.task_name = tr.task_name
     ORDER BY tr.transition_ts, tr.transition_id;
+$$;
+
+-- Cubo de execução (#67): uma linha por run × task × tentativa do DAG e dos DAGs que ele
+-- dispara (dag_medallion.gold_execution_cube), com as métricas acumuladas até cada run.
+CREATE OR REPLACE FUNCTION conduit.executions(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, run_id INT, run_date DATE, version TEXT, run_type TEXT,
+               task_name TEXT, logical_task_name TEXT, is_chunk BOOLEAN, chunk_index INT,
+               attempt INT, is_final_attempt BOOLEAN, outcome TEXT, had_retry BOOLEAN,
+               is_upstream_victim BOOLEAN, error_class TEXT, error_text TEXT,
+               start_ts TIMESTAMP, end_ts TIMESTAMP, duration_ms NUMERIC, queue_wait_ms NUMERIC,
+               rows_processed BIGINT, sla_target_ms NUMERIC, sla_breached BOOLEAN,
+               topological_layer INT, is_root BOOLEAN, is_leaf BOOLEAN, day_of_week INT, month DATE,
+               window_days INT, days_executions INT, days_success_rate NUMERIC, days_retry_rate NUMERIC,
+               days_p50_ms NUMERIC, days_p95_ms NUMERIC,
+               window_runs INT, runs_executions INT, runs_success_rate NUMERIC, runs_retry_rate NUMERIC,
+               runs_p50_ms NUMERIC, runs_p95_ms NUMERIC)
+LANGUAGE sql STABLE AS $$
+    SELECT c.dag_name::TEXT, c.run_id, c.run_date, c.version_tag::TEXT, c.run_type::TEXT,
+           c.task_name::TEXT, c.logical_task_name::TEXT, c.is_chunk, c.chunk_index,
+           c.attempt, c.is_final_attempt, c.outcome::TEXT, c.had_retry,
+           c.is_upstream_victim, c.error_class::TEXT, c.error_text,
+           c.start_ts, c.end_ts, c.duration_ms, c.queue_wait_ms,
+           c.rows_processed, c.sla_target_ms, c.sla_breached,
+           c.topological_layer, c.is_root, c.is_leaf, c.day_of_week, c.month,
+           c.window_days, c.days_executions, c.days_success_rate, c.days_retry_rate,
+           c.days_p50_ms, c.days_p95_ms,
+           c.window_runs, c.runs_executions, c.runs_success_rate, c.runs_retry_rate,
+           c.runs_p50_ms, c.runs_p95_ms
+    FROM dag_engine.fn_dag_family(executions.dag_name) f
+    JOIN dag_medallion.gold_execution_cube c ON c.dag_name = f.dag_name
+    ORDER BY c.run_date, f.depth, c.dag_name, c.task_name, c.attempt;
 $$;
 
 -- Impacto de cada versão sobre cada task, contra a versão anterior: sucesso, wall da
@@ -1438,7 +1469,12 @@ COMMENT ON FUNCTION conduit.concurrency(TEXT, DATE) IS
 COMMENT ON FUNCTION conduit.version_impact(TEXT) IS
     'Por task e versão, contra a anterior: sucesso, wall da task lógica, p95, fila e sinal de impacto (só runs INCREMENTAL).';
 COMMENT ON FUNCTION conduit.audit_trail(TEXT, DATE) IS
-    'Cada mudança de estado das tasks da run (padrão: a última) e das filhas, na ordem: tentativa e, na falha final, o erro.';
+    'Cada mudança de estado das tasks da run (padrão: a última) e das filhas, na ordem: tentativa e, quando a '
+    'tentativa falha (retry ou falha final), o erro dela.';
+COMMENT ON FUNCTION conduit.executions(TEXT) IS
+    'Cubo de execução do DAG e dos DAGs que ele dispara: uma linha por run × task × tentativa, com DAG, versão, '
+    'data, camada, chunk, resultado, duração, fila, volume, SLA e as métricas acumuladas até aquela run em duas '
+    'janelas (dias e execuções; GUCs dag_engine.analytics_window_days e analytics_window_runs).';
 COMMENT ON FUNCTION conduit.throughput(TEXT) IS
     'Por dia: tasks, sucesso, wall, paralelismo médio, tasks por hora de wall, média de 7 dias e variação dia a dia.';
 COMMENT ON FUNCTION conduit.alerts(TEXT) IS

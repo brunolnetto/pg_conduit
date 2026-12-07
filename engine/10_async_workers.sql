@@ -304,6 +304,22 @@ AS $$
     ORDER BY n.o, n.chunk_index;
 $$;
 
+-- Migração da dim_task versionada (#67), aqui porque precisa de fn_spec_task_rows: grava
+-- a topologia de cada versão, aponta as execuções antigas para a linha da versão da run
+-- e apaga as linhas sem versão que ficaram sem uso.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM dag_medallion.dim_task WHERE version_id IS NULL) THEN
+        CALL dag_medallion.proc_upsert_dim_task();
+        UPDATE dag_medallion.fato_task_exec f SET task_sk = d.task_sk
+        FROM dag_engine.dag_runs r, dag_medallion.dim_task d
+        WHERE r.run_id = f.run_id AND d.version_id = r.version_id AND d.task_name = f.task_name;
+        DELETE FROM dag_medallion.dim_task d
+        WHERE d.version_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM dag_medallion.fato_task_exec f WHERE f.task_sk = d.task_sk);
+    END IF;
+END $$;
+
 -- 9.8 proc_load_dag_spec: grava em dag_engine.tasks a topologia da versão ativa
 -- (fn_spec_task_rows: chunks expandidos). dag_engine.tasks é só a vista da versão ativa
 -- (diagramas, telemetria, validação entre DAGs): as runs executam a topologia que fixam
