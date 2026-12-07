@@ -45,6 +45,12 @@ SELECT dag_name, version, generation, parent_version, is_active, total_runs, cha
 FROM conduit.versions WHERE dag_name LIKE 'saude\_%' ORDER BY dag_name, version_id;
 SELECT * FROM conduit.version_performance('saude_alocacao_array');
 
+-- Impacto da versão nova sobre cada task, contra a anterior (só runs INCREMENTAL;
+-- com uma run por versão o sinal é indicativo)
+SELECT dag_name, task_name, version, prev_version, executions, success_rate_delta,
+       wall_ms, wall_ms_delta, p95_ms_delta, signal
+FROM conduit.version_impact('saude_alocacao_array') WHERE prev_version IS NOT NULL;
+
 -- Topologia ativa (com a task-portão) e a da primeira versão, do snapshot histórico
 SELECT conduit.mermaid('saude_alocacao_array');
 SELECT conduit.mermaid('saude_alocacao_array',

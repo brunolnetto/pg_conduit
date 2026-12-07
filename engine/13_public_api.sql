@@ -753,6 +753,23 @@ LANGUAGE sql STABLE AS $$
     ORDER BY tr.transition_ts, tr.transition_id;
 $$;
 
+-- Impacto de cada versão sobre cada task, contra a versão anterior: sucesso, wall da
+-- task lógica (chunks somados), p95 e fila. Só runs INCREMENTAL, como a camada semântica.
+CREATE OR REPLACE FUNCTION conduit.version_impact(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, task_name TEXT, version TEXT, prev_version TEXT, deployed_at TIMESTAMP,
+               chunk_count BIGINT, executions NUMERIC, success_rate NUMERIC, success_rate_delta NUMERIC,
+               wall_ms NUMERIC, wall_ms_delta NUMERIC, p95_ms NUMERIC, p95_ms_delta NUMERIC,
+               queue_wait_ms NUMERIC, queue_improvement_ms NUMERIC, signal TEXT)
+LANGUAGE sql STABLE AS $$
+    SELECT i.dag_name::TEXT, i.task_name, i.version_tag::TEXT, i.prev_version_tag::TEXT, i.deployed_at,
+           i.chunk_count, i.total_execs, i.success_rate, i.success_rate_delta,
+           i.effective_exec_ms, i.effective_exec_ms_delta, i.p95_ms, i.p95_ms_delta,
+           i.avg_queue_wait_ms, i.queue_improvement_ms, i.impact_signal
+    FROM dag_engine.fn_dag_family(version_impact.dag_name) f
+    JOIN dag_semantic.rpt_version_impact i ON i.dag_name = f.dag_name
+    ORDER BY i.dag_name, i.task_name, i.deployed_at DESC;
+$$;
+
 -- Throughput diário: tasks/h normalizado pelo wall, paralelismo médio, média de 7 dias
 CREATE OR REPLACE FUNCTION conduit.throughput(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, run_date DATE, tasks_total BIGINT, tasks_succeeded BIGINT, tasks_failed BIGINT,
@@ -914,18 +931,19 @@ BEGIN
         (4,  'health',              'Saúde por task',                           'conduit.health(text)', NULL),
         (5,  'version_performance', 'Desempenho por versão',                    'conduit.version_performance(text)', NULL),
         (6,  'task_performance',    'Desempenho por task e versão (chunks somados)', 'conduit.task_performance(text)', NULL),
-        (7,  'diff',                'O que mudou na última versão',             'conduit.diff_versions(text)', NULL),
-        (8,  'contracts',           'Data contracts da última run',             NULL,
+        (8,  'diff',                'O que mudou na última versão',             'conduit.diff_versions(text)', NULL),
+        (9,  'contracts',           'Data contracts da última run',             NULL,
              ARRAY['dag_name','table_name','check_name','column_name','severity','status','failing_rows','detail']),
-        (9,  'lineage',             'dependencies × linhagem de tabelas',       'conduit.lineage_check(text)', NULL),
-        (10, 'concurrency',         'Concorrência e fila da última run',        'conduit.concurrency(text,date)', NULL),
-        (11, 'audit_trail',         'Trilha de auditoria da última run',        'conduit.audit_trail(text,date)', NULL),
-        (12, 'throughput',          'Throughput por dia',                       'conduit.throughput(text)', NULL),
-        (13, 'reliability',         'Confiabilidade por semana e por mês',      'conduit.reliability(text)', NULL),
-        (14, 'health_history',      'Histórico de saúde por task',              'conduit.health_history(text)', NULL),
-        (15, 'anomalies',           'Anomalias de duração e volume, e incidentes', 'conduit.anomalies(text)', NULL),
-        (16, 'alerts',              'Alertas disparados',                       'conduit.alerts(text)', NULL),
-        (17, 'mermaid',             'Topologia',                                NULL, NULL)
+        (10, 'lineage',             'dependencies × linhagem de tabelas',       'conduit.lineage_check(text)', NULL),
+        (11, 'concurrency',         'Concorrência e fila da última run',        'conduit.concurrency(text,date)', NULL),
+        (7,  'version_impact',      'Impacto de cada versão por task',          'conduit.version_impact(text)', NULL),
+        (12, 'audit_trail',         'Trilha de auditoria da última run',        'conduit.audit_trail(text,date)', NULL),
+        (13, 'throughput',          'Throughput por dia',                       'conduit.throughput(text)', NULL),
+        (14, 'reliability',         'Confiabilidade por semana e por mês',      'conduit.reliability(text)', NULL),
+        (15, 'health_history',      'Histórico de saúde por task',              'conduit.health_history(text)', NULL),
+        (16, 'anomalies',           'Anomalias de duração e volume, e incidentes', 'conduit.anomalies(text)', NULL),
+        (17, 'alerts',              'Alertas disparados',                       'conduit.alerts(text)', NULL),
+        (18, 'mermaid',             'Topologia',                                NULL, NULL)
     ) s(ord, section, title, src, cols);
 END;
 $$;
@@ -957,6 +975,7 @@ BEGIN
                                                         WHERE r.dag_name = f.dag_name)) x),
         'lineage',             (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.lineage_check(v_dag) x),
         'concurrency',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.concurrency(v_dag) x),
+        'version_impact',      (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.version_impact(v_dag) x),
         'audit_trail',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.audit_trail(v_dag) x),
         'throughput',          (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.throughput(v_dag) x),
         'reliability',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.reliability(v_dag) x),
@@ -1031,7 +1050,7 @@ ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN
 COMMENT ON SCHEMA conduit IS
     'API pública do pg_conduit (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
     'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check(). '
-    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), concurrency(), audit_trail(), throughput(), reliability(), health_history(), anomalies(), alerts(), check_alerts(), schedules(), diagnose(). '
+    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), version_impact(), concurrency(), audit_trail(), throughput(), reliability(), health_history(), anomalies(), alerts(), check_alerts(), schedules(), diagnose(). '
     'Data contracts: contracts, contract_results, check_contract().';
 COMMENT ON SCHEMA dag_engine IS
     'Interno do pg_conduit: metadados, execução e versionamento. Use o schema conduit; '
@@ -1110,6 +1129,8 @@ COMMENT ON FUNCTION conduit.task_performance(TEXT) IS
     'Por task e versão, chunks somados na task lógica: wall (primeiro início → último fim) e trabalho (soma das durações).';
 COMMENT ON FUNCTION conduit.concurrency(TEXT, DATE) IS
     'Linha do tempo da run (padrão: a última) e das filhas: tasks rodando, na fila e bloqueadas por dependência a cada transição.';
+COMMENT ON FUNCTION conduit.version_impact(TEXT) IS
+    'Por task e versão, contra a anterior: sucesso, wall da task lógica, p95, fila e sinal de impacto (só runs INCREMENTAL).';
 COMMENT ON FUNCTION conduit.audit_trail(TEXT, DATE) IS
     'Cada mudança de estado das tasks da run (padrão: a última) e das filhas, na ordem: tentativa e, na falha final, o erro.';
 COMMENT ON FUNCTION conduit.throughput(TEXT) IS
@@ -1127,7 +1148,7 @@ COMMENT ON FUNCTION conduit.health_history(TEXT) IS
 COMMENT ON FUNCTION conduit.anomalies(TEXT) IS
     'Duração fora do normal (z-score), volume fora do normal e incidentes classificados pela topologia.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT) IS
-    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, mermaid.';
+    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, version_impact, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, mermaid.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT, TEXT) IS
     'O diagnóstico como texto: format ''json'' (indentado) ou ''markdown'' (uma tabela por seção e o Mermaid num bloco).';
 COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
