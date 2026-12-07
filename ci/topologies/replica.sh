@@ -11,6 +11,9 @@ cd "$(dirname "$0")/../.."
 IMG=${PG_IMAGE:-postgres:16}
 NET=conduit_replica; PRI=conduit_primary; STB=conduit_standby; VOL=conduit_standby_data
 export PGPASSWORD=conduit
+# A instalação idempotente do motor emite NOTICEs ("already exists, skipping" etc.)
+# esperados num banco novo; WARNING e ERROR continuam aparecendo
+export PGOPTIONS='-c client_min_messages=warning'
 P_PRI="psql -h localhost -p 5433 -U conduit -d conduit -X -v ON_ERROR_STOP=1"
 P_STB="psql -h localhost -p 5434 -U conduit -d conduit -X -At"
 
