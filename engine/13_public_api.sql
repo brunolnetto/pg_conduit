@@ -88,6 +88,66 @@ BEGIN
 END;
 $$;
 
+-- Recuperação após failover (#73): runs RUNNING sem coordenador vivo
+-- (dag_engine.fn_orphaned_runs) são retomadas (requeue: as tasks que estavam RUNNING
+-- voltam a PENDING com tentativa nova e o loop continua; as SUCCESS não rodam de novo)
+-- ou fechadas como FAILED com o erro de failover (fail). Uma run por vez, na ordem das
+-- datas; uma run retomada que falha não interrompe as seguintes.
+CREATE OR REPLACE PROCEDURE conduit.recover_runs(mode TEXT DEFAULT 'requeue', show_progress BOOLEAN DEFAULT FALSE)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_mode TEXT := recover_runs.mode;
+    v_ids  INT[];
+    v_id   INT;
+    v_run  RECORD;
+BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.recover_runs');
+    IF v_mode IS NULL OR v_mode NOT IN ('requeue', 'fail') THEN
+        RAISE EXCEPTION 'conduit.recover_runs: mode deve ser requeue ou fail (veio: %)', v_mode;
+    END IF;
+    -- A lista é lida antes: cada run é recuperada com COMMIT próprio, e relida na hora
+    -- (outra sessão pode tê-la recuperado nesse meio-tempo)
+    SELECT COALESCE(array_agg(o.run_id ORDER BY o.run_date, o.run_id), '{}') INTO v_ids
+    FROM dag_engine.fn_orphaned_runs() o;
+    FOREACH v_id IN ARRAY v_ids LOOP
+        SELECT * INTO v_run FROM dag_engine.fn_orphaned_runs() o WHERE o.run_id = v_id;
+        CONTINUE WHEN NOT FOUND;
+        IF v_mode = 'fail' THEN
+            PERFORM dag_engine.fn_recover_run(v_run.run_id, 'fail', v_run.reason);
+            COMMIT;
+            CALL dag_medallion.proc_run_medallion(v_run.run_id);
+            COMMIT;
+        ELSE
+            -- proc_run_dag vê a run órfã do dia, a recupera (fn_recover_run) e retoma o loop
+            CALL dag_engine.proc_run_dag(v_run.dag_name, v_run.run_date, show_progress,
+                                         COALESCE(v_run.run_type, 'INCREMENTAL'), FALSE);
+        END IF;
+    END LOOP;
+END;
+$$;
+
+-- Job dag_recover_runs do pg_cron (opt-in): só age com dag_engine.auto_recover = on e
+-- no primário (o job roda em todos os nós que têm o pg_cron ativo).
+--   ALTER DATABASE conduit SET dag_engine.auto_recover = on;
+CREATE OR REPLACE PROCEDURE dag_engine.proc_auto_recover()
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF COALESCE(NULLIF(current_setting('dag_engine.auto_recover', true), ''), 'off') NOT IN ('on', 'true', '1')
+       OR pg_is_in_recovery() THEN
+        RETURN;
+    END IF;
+    CALL conduit.recover_runs('requeue');
+END;
+$$;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron') THEN
+        BEGIN PERFORM cron.unschedule('dag_recover_runs'); EXCEPTION WHEN OTHERS THEN NULL; END;
+        PERFORM cron.schedule('dag_recover_runs', '*/2 * * * *', 'CALL dag_engine.proc_auto_recover()');
+    END IF;
+END $$;
+
 -- DAG de DAGs: chamada pelas tasks do orquestrador. No manifest, o atalho
 --   {"task_name": "...", "trigger": "filho"}
 -- equivale à forma longa (fn_normalize_spec expande uma na outra):
@@ -1046,6 +1106,8 @@ BEGIN
             FROM dag_engine.dag_versions v WHERE v.is_active AND v.schedule IS NOT NULL
             UNION ALL
             SELECT 'dag_alert_check', NULL, NULL
+            UNION ALL
+            SELECT 'dag_recover_runs', NULL, NULL
         )
         SELECT w.job, w.dag_name, COALESCE(j.schedule, w.schedule)::TEXT, j.jobid IS NOT NULL, j.active,
                d.start_time, d.status::TEXT, d.return_message::TEXT
@@ -1315,6 +1377,11 @@ COMMENT ON PROCEDURE conduit.catchup(TEXT, DATE, DATE, BOOLEAN, INT) IS
     'Backfill de date_from a date_to (inclusivos). Pula dias com SUCCESS, refaz os demais e, '
     'ao final, falha com ERROR listando os dias que não terminaram em SUCCESS. '
     'version_id fixa uma versão histórica durante o backfill. Não chame dentro de BEGIN/COMMIT.';
+COMMENT ON PROCEDURE conduit.recover_runs(TEXT, BOOLEAN) IS
+    'Recupera runs RUNNING sem coordenador vivo, como as que ficam de um failover (#73). '
+    'mode => requeue (padrão): as tasks RUNNING voltam a PENDING com tentativa nova e a run é retomada, '
+    'sem refazer as SUCCESS; mode => fail: a run fecha FAILED com o erro de failover. '
+    'Gera o alerta FAILOVER_RECOVERY. O job dag_recover_runs do pg_cron a chama com dag_engine.auto_recover = on.';
 COMMENT ON PROCEDURE conduit.clear_run(TEXT, DATE, BOOLEAN) IS
     'Remove a run (e sua telemetria) de um dia para permitir reprocessá-lo, junto com as runs '
     'que ela disparou via conduit.trigger_dag. Não desfaz dados de negócio: tasks devem ser idempotentes.';

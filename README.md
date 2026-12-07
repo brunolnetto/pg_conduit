@@ -259,6 +259,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Backfill a range (inclusive) | `CALL conduit.catchup(dag_name, date_from, date_to, show_progress => false, version_id => NULL)` |
 | Remove one run to reprocess it | `CALL conduit.clear_run(dag_name, run_date)` |
 | Remove all state of one DAG | `CALL conduit.reset_dag(dag_name)` |
+| Resume (or fail) runs left `RUNNING` by a failover | `CALL conduit.recover_runs(mode => 'requeue' \| 'fail')`, see [Recovering runs after a failover](#recovering-runs-after-a-failover) |
 | Set the layer of tables (diagrams; a task takes the layer of the table it writes) | `SELECT conduit.set_layer('Gold', 'sales.daily', ...)`, `conduit.unset_layer(...)` |
 | Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
 | Run a task on another PostgreSQL server | `SELECT conduit.set_executor(name, dsn)`, `conduit.install_executor(name)`, then `"executor": "<name>"` in the task; `conduit.unset_executor(name)`, see [Remote executors](#remote-executors) |
@@ -936,6 +937,47 @@ SELECT run_id, dag_name, system_identifier, timeline, pid, remaining, expired FR
 A task running in the synchronous fallback (no dblink) blocks the coordinator's loop, so
 the lease is not renewed while it runs: keep `lease_ttl` above the longest task there.
 
+### Recovering runs after a failover
+
+When the primary fails over (Patroni, CloudNativePG, RDS Multi-AZ), the coordinator and
+workers of the runs in progress die with it. The runs reach the new primary `RUNNING`,
+with nobody driving them. Each run records who executes it (`dag_runs.coordinator_*`:
+node, timeline, address, pid), and `dag_engine.fn_orphaned_runs()` lists the `RUNNING`
+runs without a live coordinator:
+
+- the run has no lease;
+- the lease is from another timeline (the coordinator was on the previous primary);
+- the lease is from this node and the coordinator's pid no longer exists;
+- the lease expired.
+
+`conduit.recover_runs` handles them one at a time, by date:
+
+- `mode => 'requeue'` (default): the tasks that were `RUNNING` go back to `PENDING` with a
+  new attempt, and the run resumes. Tasks already `SUCCESS` don't run again: the task
+  contract already requires idempotency per date.
+- `mode => 'fail'`: the run closes `FAILED`, with a failover error on the interrupted tasks.
+
+`task_instances` is UNLOGGED, so it is not replicated and reaches the new primary empty.
+A requeued run rebuilds its tasks from its version's spec, and all of them run again.
+
+Each recovery is logged as a `FAILOVER_RECOVERY` alert (`conduit.alerts`, `NOTIFY dag_alerts`),
+and the `RUNNING → PENDING` transitions show in `conduit.audit_trail`.
+
+`conduit.run` on a day whose run is orphaned recovers it (requeue) instead of failing. If the
+run's coordinator is alive, it fails with `já está RUNNING em ..., coordenada por ...`.
+
+To automate it, turn on the opt-in `dag_recover_runs` pg_cron job, which runs every 2
+minutes and acts only on the primary:
+
+```sql
+ALTER DATABASE conduit SET dag_engine.auto_recover = on;
+CALL conduit.recover_runs();                    -- or by hand
+SELECT * FROM dag_engine.fn_orphaned_runs();     -- what would be recovered, and why
+```
+
+CI covers a real failover: in `ci/topologies/replica.sh`, the primary is killed mid-run, the
+standby is promoted, and `recover_runs` finishes the run there.
+
 ### Fixed cost per run and JIT
 
 Before dispatching, a run expands its version's spec into task instances
@@ -1035,7 +1077,8 @@ pull request (`ci/topologies/citus.sh`: coordinator + 2 workers), covering idemp
   `run_status`, `report`, `health`, `diagnose`, ...) works there and offloads the primary;
   `conduit.diagnose` reports the node in `node` (`is_replica`, `replay_lag_s`).
   pg_cron also runs jobs only on the primary: after a failover the jobs, replicated in
-  `cron.job`, run on the new primary.
+  `cron.job`, run on the new primary. The runs that were in progress are resumed with
+  `conduit.recover_runs` ([details](#recovering-runs-after-a-failover)).
 
 ---
 

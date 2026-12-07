@@ -20,6 +20,14 @@ CREATE TABLE IF NOT EXISTS dag_engine.dag_runs (
 ALTER TABLE dag_engine.dag_runs ADD COLUMN IF NOT EXISTS dag_name VARCHAR(100);
 -- DAG de DAGs: run do orquestrador que disparou esta run (conduit.trigger_dag)
 ALTER TABLE dag_engine.dag_runs ADD COLUMN IF NOT EXISTS parent_run_id INT;
+-- Identidade de quem executa (#73): nó, timeline, endereço e pid do coordenador que
+-- criou (ou retomou) a run. Distingue uma run viva de uma que ficou de um primário
+-- anterior (dag_engine.fn_orphaned_runs).
+ALTER TABLE dag_engine.dag_runs
+    ADD COLUMN IF NOT EXISTS coordinator_system_identifier BIGINT,
+    ADD COLUMN IF NOT EXISTS coordinator_timeline          INT,
+    ADD COLUMN IF NOT EXISTS coordinator_addr              INET,
+    ADD COLUMN IF NOT EXISTS coordinator_pid               INT;
 DO $$ BEGIN
     ALTER TABLE dag_engine.dag_runs DROP CONSTRAINT IF EXISTS dag_runs_run_date_key;
 EXCEPTION WHEN OTHERS THEN NULL; END $$;

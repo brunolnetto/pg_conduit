@@ -57,6 +57,11 @@ expect_value "reset_dag remove o job do DAG" "" "$(jobs_of cr_dag)"
 expect_value "o job de outro DAG continua" "$SCHED_A|true" "$(jobs_of cr_other)"
 expect_value "dag_alert_check registrado na carga do motor" "*/5 * * * *|SELECT dag_engine.fn_check_alerts()" \
     "SELECT schedule || '|' || command FROM cron.job WHERE jobname = 'dag_alert_check'"
+expect_value "dag_recover_runs registrado na carga do motor (#73; só age com auto_recover)" \
+    "*/2 * * * *|CALL dag_engine.proc_auto_recover()" \
+    "SELECT schedule || '|' || command FROM cron.job WHERE jobname = 'dag_recover_runs'"
+expect_value "conduit.schedules lista os dois jobs do motor" "dag_alert_check|true,dag_recover_runs|true" \
+    "SELECT string_agg(job || '|' || scheduled, ',' ORDER BY job) FROM conduit.schedules() WHERE dag_name IS NULL"
 
 reset_dags "${DAGS[@]}"
 expect_value "reset_dag de todos os DAGs de teste: nenhum job dag_run_cr_*" "0" \
