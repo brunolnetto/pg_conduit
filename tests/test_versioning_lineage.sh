@@ -6,7 +6,7 @@
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-TEST_DAGS=(vl_ver vl_sv vl_dup vl_c vl_p vl_h vl_lin vl_src vl_other vl_lay)
+TEST_DAGS=(vl_ver vl_sv vl_dup vl_c vl_p vl_h vl_lin vl_src vl_other vl_lay vl_snap)
 
 cleanup() {
     reset_dags "${TEST_DAGS[@]}"
@@ -541,6 +541,25 @@ mm "histórico: sem layer, a camada vem do registry" '    subgraph ART_Bronze["�
 expect_match "trocar medallion_layer por layer com o mesmo valor não cria versão" 'Spec equivalente ao ativo' \
     "$(deploy_sql "$(spec vl_lay "[$LAY_B,{\"task_name\":\"vl_lay_silver\",\"call_fn\":\"t_versioning.to_silver\",\"layer\":\"Gold\",\"dependencies\":[\"vl_lay_bronze\"]}]")")"
 expect_value "continua uma versão só" "1" "SELECT COUNT(*) FROM conduit.versions WHERE dag_name = 'vl_lay'"
+
+# ------------------------------------------------------------------------------
+section "camadas por versão: snapshot no deploy (#69)"
+SNAP_T='[{"task_name":"vl_snap_b","call_fn":"t_versioning.bronze"}]'
+sql "$(deploy_sql "$(spec vl_snap "$SNAP_T")")" >/dev/null
+SNAPV1=$(vid vl_snap v1.0.0)
+expect_value "o deploy grava as camadas resolvidas" '{"vl_snap_b": "Bronze"}' \
+    "SELECT resolved_layers FROM dag_engine.dag_versions WHERE version_id = $SNAPV1"
+sql "$(deploy_sql "$(spec vl_snap "$SNAP_T" '"description": "v2"')")" >/dev/null
+out=$(sql "SELECT conduit.set_layer('Silver', 't_versioning.raw')" 2>&1)
+if grep -q 'diagrama da versão ativa muda em: .*vl_snap' <<<"$out"; then pass "set_layer avisa os DAGs ativos cujo diagrama muda"
+else fail "set_layer avisa os DAGs ativos cujo diagrama muda" "$out"; fi
+expect_value "reclassificar muda a versão ativa, não a anterior" "Silver|Bronze" \
+    "SELECT (CASE WHEN dag_engine.fn_dag_to_mermaid('vl_snap', NULL, false, true, false) LIKE '%ART_Silver%' THEN 'Silver' END)
+         || '|' || (CASE WHEN dag_engine.fn_dag_to_mermaid('vl_snap', $SNAPV1, false, true, false) LIKE '%ART_Bronze%' THEN 'Bronze' END)"
+sql "UPDATE dag_engine.dag_versions SET resolved_layers = NULL WHERE version_id = $SNAPV1" >/dev/null
+expect_value "versão sem snapshot (anterior à #69) resolve pelo registro atual" "Silver" \
+    "SELECT CASE WHEN dag_engine.fn_dag_to_mermaid('vl_snap', $SNAPV1, false, true, false) LIKE '%ART_Silver%' THEN 'Silver' END"
+sql "SET client_min_messages = warning; SELECT conduit.set_layer('Bronze', 't_versioning.raw')" >/dev/null
 
 cleanup
 finish

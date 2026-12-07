@@ -122,6 +122,29 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_resolve_task_layer(
     END;
 $$;
 
+-- fn_spec_layers (#69): camada de cada task de um spec, com a precedência da versão
+-- ativa (layer do spec → camada da tabela escrita → ORCHESTRATION). O deploy grava o
+-- resultado em dag_versions.resolved_layers; o Mermaid de versões antigas lê de lá.
+ALTER TABLE dag_engine.dag_versions ADD COLUMN IF NOT EXISTS resolved_layers JSONB;
+
+CREATE OR REPLACE FUNCTION dag_engine.fn_spec_layers(p_spec JSONB)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN (
+        SELECT COALESCE(jsonb_object_agg(elem->>'task_name',
+                   COALESCE(elem->>'layer', dag_engine.fn_resolve_task_layer(elem->>'call_fn'), 'ORCHESTRATION')),
+               '{}'::JSONB)
+        FROM dag_engine.fn_normalize_spec(p_spec) AS n(spec),
+             jsonb_array_elements(COALESCE(n.spec->'tasks', n.spec)) AS elem);
+END;
+$$;
+
+-- Versões publicadas antes do snapshot: preenchidas com as camadas de agora (a melhor
+-- informação disponível); a partir daqui ficam fixas
+UPDATE dag_engine.dag_versions
+SET resolved_layers = dag_engine.fn_spec_layers(spec)
+WHERE resolved_layers IS NULL;
+
 -- 8.5.2 vw_topological_sort: versão final com resolução automática de layer
 DROP VIEW IF EXISTS dag_engine.vw_topological_sort CASCADE;
 CREATE OR REPLACE VIEW dag_engine.vw_topological_sort AS
@@ -329,10 +352,12 @@ BEGIN
             JOIN topo ts ON ts.task_name = ANY(t.deps)
             WHERE ts.lvl < 100
         )
-        -- Mesma precedência da versão ativa (vw_topological_sort): layer do spec →
-        -- camada inferida pelo table_layer_registry → ORCHESTRATION
+        -- Versão histórica: as camadas gravadas no deploy (#69). Sem snapshot, a mesma
+        -- precedência da versão ativa: layer do spec → camada da tabela → ORCHESTRATION
         SELECT task_name, MAX(lvl) AS layer,
-               COALESCE(spec_layer, dag_engine.fn_resolve_task_layer(call_fn), 'ORCHESTRATION'),
+               COALESCE((SELECT v.resolved_layers->>topo.task_name FROM dag_engine.dag_versions v
+                         WHERE v.version_id = p_version_id AND NOT v.is_active),
+                        spec_layer, dag_engine.fn_resolve_task_layer(call_fn), 'ORCHESTRATION'),
                call_fn, proc_call, deps
         FROM topo
         GROUP BY task_name, spec_layer, call_fn, proc_call, deps;

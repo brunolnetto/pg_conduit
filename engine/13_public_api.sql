@@ -1169,6 +1169,8 @@ DECLARE
     v_tab   TEXT;
     v_old   TEXT;
     v_n     INT := 0;
+    v_moved TEXT[] := '{}';   -- schema.tabela cuja camada mudou
+    v_dags  TEXT;
 BEGIN
     IF v_layer IS NULL OR v_layer NOT IN ('Bronze', 'Silver', 'Gold', 'Semantic') THEN
         RAISE EXCEPTION 'camada "%" inválida: use Bronze, Silver, Gold ou Semantic', set_layer.layer;
@@ -1185,8 +1187,22 @@ BEGIN
         IF v_old IS NOT NULL THEN
             RAISE NOTICE 'camada de %.%: % → %', v_sch, v_tab, v_old, v_layer;
         END IF;
+        v_moved := v_moved || (v_sch || '.' || v_tab);
         v_n := v_n + 1;
     END LOOP;
+
+    -- DAGs ativos cujo diagrama muda (#69): as tasks que escrevem essas tabelas. As
+    -- versões anteriores guardam as camadas do próprio deploy e não mudam.
+    IF v_n > 0 THEN
+        SELECT string_agg(DISTINCT t.dag_name, ', ' ORDER BY t.dag_name) INTO v_dags
+        FROM dag_engine.tasks t
+        CROSS JOIN LATERAL dag_engine.fn_table_lineage(t.call_fn) l
+        WHERE t.call_fn IS NOT NULL AND l.direction = 'WRITE'
+          AND l.table_schema || '.' || l.table_name = ANY(v_moved);
+        IF v_dags IS NOT NULL THEN
+            RAISE NOTICE 'diagrama da versão ativa muda em: % (versões anteriores mantêm as camadas do deploy)', v_dags;
+        END IF;
+    END IF;
     RETURN v_n;
 END;
 $$;
