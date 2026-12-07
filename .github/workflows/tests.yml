@@ -74,6 +74,16 @@ jobs:
       - name: Coordinator + remote executor
         run: PG_IMAGE=postgres:16 ./ci/topologies/executors.sh
 
+  # Entre clusters (#79): dois servidores com pg_conduit; um DAG em A dispara um DAG em B.
+  clusters:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Orchestrator cluster + remote cluster
+        run: PG_IMAGE=postgres:16 ./ci/topologies/clusters.sh
+
   # Extensão (#50): make install, a suíte inteira contra CREATE EXTENSION (com DROP
   # EXTENSION no fim), upgrade de versão anterior + pg_dump/restore, e o pacote do PGXN
   # (pgxn-bundle) instalado com o cliente pgxn num banco limpo.

@@ -187,7 +187,16 @@ BEGIN
         IF jsonb_typeof(v_task) = 'object' THEN
             v_tname := COALESCE(v_task->>'task_name', format('#%s', v_idx));
 
+            -- Trigger entre clusters (#79): "remote" nomeia a instalação do pg_conduit onde o
+            -- DAG disparado roda (conduit.set_remote); vira o 3º argumento de trigger_dag
+            IF v_task ? 'remote' AND NOT v_task ? 'trigger' THEN
+                RAISE EXCEPTION 'DAG Spec Error: "remote" só vale com "trigger" (task "%").', v_tname
+                    USING HINT = 'Use {"trigger": "<dag>", "remote": "<remoto>"}; para rodar uma rotina noutro servidor, "executor".';
+            END IF;
             IF v_task ? 'trigger' THEN
+                IF v_task ? 'remote' AND (jsonb_typeof(v_task->'remote') IS DISTINCT FROM 'string' OR btrim(v_task->>'remote') = '') THEN
+                    RAISE EXCEPTION 'DAG Spec Error: "remote" da task "%" deve ser o nome de um remoto (texto).', v_tname;
+                END IF;
                 IF jsonb_typeof(v_task->'trigger') IS DISTINCT FROM 'string' OR btrim(v_task->>'trigger') = '' THEN
                     RAISE EXCEPTION 'DAG Spec Error: "trigger" da task "%" deve ser o nome de um DAG (texto).', v_tname;
                 END IF;
@@ -202,9 +211,12 @@ BEGIN
                         USING HINT = '"trigger": "<dag>" equivale a "call_fn": "conduit.trigger_dag" com '
                                   || '"call_args": [{"literal": "<dag>"}, "$1"]: use uma das duas formas.';
                 END IF;
-                v_task := (v_task - 'trigger') || jsonb_build_object(
+                v_task := (v_task - 'trigger' - 'remote') || jsonb_build_object(
                     'call_fn',   'conduit.trigger_dag',
-                    'call_args', jsonb_build_array(jsonb_build_object('literal', v_task->'trigger'), '$1'));
+                    'call_args', jsonb_build_array(jsonb_build_object('literal', v_task->'trigger'), '$1')
+                                 || CASE WHEN v_task ? 'remote'
+                                         THEN jsonb_build_array(jsonb_build_object('literal', v_task->'remote'))
+                                         ELSE '[]'::JSONB END);
             END IF;
 
             IF v_task ? 'medallion_layer' THEN
@@ -457,6 +469,8 @@ DECLARE
     v_exec     TEXT;
     v_remote   JSONB;
     v_rsrc     JSONB := '{}';   -- task → corpo da rotina no executor (checagem de chunking)
+    v_rname    TEXT;
+    v_rok      BOOLEAN;
 BEGIN
     -- Tasks sem call_args no spec escrito: a normalização os resolve pela aridade
     SELECT array_agg(t->>'task_name') INTO v_implicit
@@ -811,6 +825,33 @@ BEGIN
                 v_task->>'task_name'
                 USING HINT = 'Use "trigger": "outro_dag" (ou "call_args": [{"literal": "outro_dag"}, "$1"]).';
         END IF;
+        -- Trigger entre clusters (#79): o DAG existe no remoto, não aqui. Remoto fora do ar
+        -- não impede o deploy (aviso); a run é que falha. Ciclos entre clusters não são vistos.
+        v_rname := v_task->'call_args'->2->>'literal';
+        IF v_rname IS NOT NULL THEN
+            IF NOT EXISTS (SELECT 1 FROM dag_engine.remotes r WHERE r.name = v_rname) THEN
+                RAISE EXCEPTION 'DAG Spec Error: remoto "%" (task "%") não está registrado.', v_rname, v_task->>'task_name'
+                    USING HINT = 'Registre-o com conduit.set_remote(name, dsn); veja conduit.remotes.';
+            END IF;
+            BEGIN
+                SELECT r.ok INTO v_rok
+                FROM dblink(dag_engine.fn_remote_dsn(v_rname),
+                            format('SELECT EXISTS (SELECT 1 FROM conduit.dags WHERE dag_name = %L)', v_child))
+                     AS r(ok BOOLEAN);
+            EXCEPTION WHEN OTHERS THEN
+                GET STACKED DIAGNOSTICS v_bad = MESSAGE_TEXT;
+                v_rok := NULL;
+                IF p_warn THEN
+                    RAISE WARNING 'DAG Spec: não foi possível conferir o DAG "%" no remoto "%" (task "%"): %',
+                        v_child, v_rname, v_task->>'task_name', v_bad;
+                END IF;
+            END;
+            IF v_rok IS FALSE THEN
+                RAISE EXCEPTION 'DAG Spec Error: DAG "%" não existe no remoto "%" (task "%").', v_child, v_rname, v_task->>'task_name'
+                    USING HINT = 'Faça o deploy do DAG no remoto antes do DAG que o dispara.';
+            END IF;
+            CONTINUE;
+        END IF;
         IF v_child = v_dag_name THEN
             RAISE EXCEPTION 'DAG Spec Error: a task "%" dispara o próprio DAG "%".', v_task->>'task_name', v_dag_name;
         END IF;
@@ -824,6 +865,7 @@ BEGIN
             SELECT (t.call_args->0->>'literal')::TEXT, a.caminho || (t.call_args->0->>'literal')::TEXT
             FROM dag_engine.tasks t JOIN alcance a ON t.dag_name = a.dag
             WHERE t.call_fn = 'conduit.trigger_dag'
+              AND (t.call_args->2->>'literal') IS NULL   -- disparo remoto (#79): outro cluster
               AND NOT (t.call_args->0->>'literal') = ANY (a.caminho[2:])
         )
         SELECT array_to_string(caminho, ' → ') INTO v_bad FROM alcance WHERE dag = v_dag_name LIMIT 1;

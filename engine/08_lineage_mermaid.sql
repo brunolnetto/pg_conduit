@@ -418,6 +418,24 @@ BEGIN
         END LOOP;
     END LOOP;
 
+    -- DAGs disparados em outros clusters (#79): um nó "remoto:dag" por task de disparo remoto
+    FOR v_rec IN
+        SELECT x->>'task_name' AS task_name, x->'call_args'->2->>'literal' AS remote,
+               x->'call_args'->0->>'literal' AS child
+        FROM dag_engine.dag_versions v,
+             dag_engine.fn_normalize_spec(v.spec) AS n(spec),
+             jsonb_array_elements(COALESCE(n.spec->'tasks', n.spec)) AS x
+        WHERE v.dag_name = p_dag_name
+          AND (v.version_id = p_version_id OR (p_version_id IS NULL AND v.is_active))
+          AND x->>'call_fn' = 'conduit.trigger_dag' AND x->'call_args'->2->>'literal' IS NOT NULL
+        ORDER BY 1
+    LOOP
+        v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
+        v_dep_id  := 'REMOTE_' || translate(v_rec.remote || '_' || v_rec.child, '.:-', '___');
+        v_lines := array_append(v_lines, '    ' || v_dep_id || '[/"🌐 ' || v_rec.remote || ':' || v_rec.child || '"/]');
+        v_lines := array_append(v_lines, '    ' || v_node_id || ' -.-> ' || v_dep_id);
+    END LOOP;
+
     IF p_show_tables THEN
 
         SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') INTO v_lin FROM (
@@ -643,7 +661,9 @@ LANGUAGE sql STABLE AS $$
     t AS (
         SELECT x->>'task_name' AS tn,
                dag_engine.fn_task_ref(x->>'call_fn', x->>'executor') AS fn,
-               CASE WHEN x->>'call_fn' = 'conduit.trigger_dag' THEN x->'call_args'->0->>'literal' END AS child,
+               -- Disparo remoto (#79): o DAG é de outro cluster, sem linhagem aqui
+               CASE WHEN x->>'call_fn' = 'conduit.trigger_dag' AND x->'call_args'->2->>'literal' IS NULL
+                    THEN x->'call_args'->0->>'literal' END AS child,
                ARRAY(SELECT jsonb_array_elements_text(x->'dependencies')) AS deps
         FROM spec, jsonb_array_elements(COALESCE(spec.s->'tasks', spec.s)) x
     ),
@@ -654,6 +674,7 @@ LANGUAGE sql STABLE AS $$
         SELECT s.tn, dt.call_args->0->>'literal', s.path || (dt.call_args->0->>'literal')
         FROM sub s JOIN dag_engine.tasks dt ON dt.dag_name = s.dag
         WHERE dt.call_fn = 'conduit.trigger_dag'
+          AND dt.call_args->2->>'literal' IS NULL
           AND NOT (dt.call_args->0->>'literal') = ANY (s.path)
     ),
     fns AS (

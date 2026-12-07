@@ -19,7 +19,7 @@ remote() { $RQ -X -q -At -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
 
 DAGS=(rm_orq rm_orq_bad rm_orq_down rm_child)
 reset_dags "${DAGS[@]}"
-sql "SELECT conduit.unset_remote(name) FROM conduit.remotes WHERE name LIKE 'rm\_%'" >/dev/null 2>&1
+sql "SELECT conduit.unset_remote(name) FROM conduit.remotes WHERE name LIKE 'rm%'" >/dev/null 2>&1
 for db in $RDB $PLAINDB; do
     sql "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null
     sql "CREATE DATABASE $db" >/dev/null
@@ -42,7 +42,7 @@ SQL
 # ------------------------------------------------------------------------------
 section "registro de remotos"
 expect_ok "set_remote" "SELECT conduit.set_remote('rm1', $(dsn_for $RDB))"
-expect_value "conduit.remotes lista o remoto" "rm1" "SELECT string_agg(name, ',') FROM conduit.remotes WHERE name LIKE 'rm\_%'"
+expect_value "conduit.remotes lista o remoto" "rm1" "SELECT string_agg(name, ',') FROM conduit.remotes WHERE name LIKE 'rm%'"
 expect_error "nome inválido" "nome de remoto inválido" "SELECT conduit.set_remote('Rm:1', 'host=x')"
 expect_error "banco sem pg_conduit" 'remoto "rm_plain" não tem o pg_conduit' \
     "SELECT conduit.set_remote('rm_plain', $(dsn_for $PLAINDB))"
@@ -88,7 +88,7 @@ deploy "$(spec rm_orq_bad '[{"task_name":"rm_go_bad","trigger":"rm_bad","remote"
 expect_error "falha no remoto falha o orquestrador" "terminou com status FAILED" "CALL conduit.run('rm_orq_bad', '2024-09-01')"
 expect_match "o erro remoto chega ao orquestrador" 'rm_go_bad: .*rm_bad.*rm1.*boom no cluster remoto' \
     "SELECT first_error FROM conduit.runs WHERE dag_name = 'rm_orq_bad'"
-expect_value "a falha também fica em remote_runs, com a run remota" "FAILED|t" \
+expect_value "a falha também fica em remote_runs, com a run remota" "FAILED|true" \
     "SELECT status || '|' || (remote_run_id IS NOT NULL) FROM conduit.remote_runs WHERE parent_dag_name = 'rm_orq_bad'"
 
 # ------------------------------------------------------------------------------
@@ -116,6 +116,6 @@ expect_value "federated_runs mostra o remoto inacessível" "UNREACHABLE" \
 section "remoção"
 expect_error "unset_remote recusa remoto em uso" 'remoto "rm1" está em uso' "SELECT conduit.unset_remote('rm1')"
 reset_dags "${DAGS[@]}"
-expect_value "unset_remote" "t,t" "SELECT string_agg(conduit.unset_remote(name)::TEXT, ',') FROM conduit.remotes WHERE name LIKE 'rm\_%'"
+expect_value "unset_remote" "true,true" "SELECT string_agg(conduit.unset_remote(name)::TEXT, ',') FROM conduit.remotes WHERE name LIKE 'rm%'"
 for db in $RDB $PLAINDB; do sql "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null; done
 finish
