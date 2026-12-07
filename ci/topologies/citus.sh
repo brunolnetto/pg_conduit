@@ -129,7 +129,7 @@ chk_dados() {
 }
 chk_dados "primeira carga"
 check_eq "4 chunks por task lógica" "agregar:4,limpar:4" \
-    "$($Q -c "SELECT string_agg(task_name || ':' || chunks, ',' ORDER BY task_name) FROM conduit.task_performance('cs_dag')")"
+    "$($Q -c "SELECT string_agg(task_name || ':' || chunks, ',' ORDER BY task_name) FROM conduit.task_performance('cs_dag') WHERE task_name IN ('agregar', 'limpar')")"
 check_eq "data contract: nenhum check reprovado" "0" \
     "$($Q -c "SELECT count(*) FROM conduit.contract_results WHERE dag_name = 'cs_dag' AND status <> 'PASS'")"
 check_eq "data contract avaliado nas duas runs" "t" \

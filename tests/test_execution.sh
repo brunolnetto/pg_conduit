@@ -78,8 +78,10 @@ DECLARE v_out TEXT[] := '{}';
 BEGIN
     PERFORM set_config('conduit.chunk_method', 'hash', true);
     PERFORM set_config('conduit.chunk_buckets', '4', true);
+    PERFORM set_config('conduit.chunk_hash_buckets', '4', true);   -- o que fn_bgw_task define num chunk hash
     FOR i IN 0..3 LOOP
         PERFORM set_config('conduit.chunk_index', i::TEXT, true);
+        PERFORM set_config('conduit.chunk_hash_index', i::TEXT, true);
         IF conduit.in_chunk(v) THEN v_out := v_out || i::TEXT; END IF;
     END LOOP;
     RETURN array_to_string(v_out, ',');

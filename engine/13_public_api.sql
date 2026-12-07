@@ -235,13 +235,15 @@ $$;
 -- expande na consulta (inline). Custo medido: ~0,2 µs por linha acima do predicado
 -- literal (as 3 leituras de configuração são por linha), pequeno perto do trabalho
 -- de uma task.
+-- Sem CASE (#78): fora de um chunk hash as configurações conduit.chunk_hash_* estão
+-- vazias, o módulo vira 1 e o índice 0, e o predicado é sempre verdadeiro. Assim a parte
+-- que depende da sessão não referencia coluna: o Citus a avalia no coordenador e envia
+-- aos workers só constantes (ele recusa função não imutável dentro de CASE/COALESCE).
 CREATE OR REPLACE FUNCTION conduit.in_chunk(value anyelement)
 RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
-    SELECT CASE
-        WHEN current_setting('conduit.chunk_method', true) IS DISTINCT FROM 'hash' THEN TRUE
-        ELSE (COALESCE(hashtext(value::TEXT), 0) & 2147483647)
-             % current_setting('conduit.chunk_buckets')::INT = current_setting('conduit.chunk_index')::INT
-    END;
+    SELECT (COALESCE(hashtext(value::TEXT), 0) & 2147483647)
+           % greatest(1, nullif(current_setting('conduit.chunk_hash_buckets', true), '')::INT)
+         = greatest(0, nullif(current_setting('conduit.chunk_hash_index', true), '')::INT);
 $$;
 
 -- chunk_window: janela semiaberta [início, fim) do chunk "range" dentro do dia da run
