@@ -293,6 +293,123 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_try_acquire_task(
     SELECT pg_try_advisory_xact_lock(p_run_id, hashtext(p_task_name));
 $$;
 
+-- 9.10d Lease de coordenador e fencing por timeline (#75)
+-- Os locks acima são locais à instância: dois nós que se veem como primários (split-
+-- brain num failover mal cercado) não os compartilham. O lease dá a cada run um dono
+-- explícito, com prazo, e a timeline do nó serve de fencing: uma promoção muda a
+-- timeline, e o coordenador que começou na anterior para.
+--
+-- fn_node_identity: (system_identifier, timeline) deste nó. A timeline vem do arquivo
+-- de WAL corrente no primário (muda no instante da promoção) e do último checkpoint
+-- numa réplica. Testes simulam outro nó ou outra timeline com os GUCs
+-- dag_engine.test_system_identifier e dag_engine.test_timeline.
+CREATE OR REPLACE FUNCTION dag_engine.fn_node_identity(
+    OUT system_identifier BIGINT,
+    OUT timeline          INT
+) LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    BEGIN
+        SELECT s.system_identifier INTO fn_node_identity.system_identifier FROM pg_control_system() s;
+    EXCEPTION WHEN insufficient_privilege THEN NULL;   -- sem acesso ao pg_control: sem nó
+    END;
+    BEGIN
+        IF pg_is_in_recovery() THEN
+            SELECT c.timeline_id INTO fn_node_identity.timeline FROM pg_control_checkpoint() c;
+        ELSE
+            fn_node_identity.timeline := ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::INT;
+        END IF;
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    fn_node_identity.system_identifier := COALESCE(
+        NULLIF(current_setting('dag_engine.test_system_identifier', true), '')::BIGINT,
+        fn_node_identity.system_identifier);
+    fn_node_identity.timeline := COALESCE(
+        NULLIF(current_setting('dag_engine.test_timeline', true), '')::INT, fn_node_identity.timeline);
+END;
+$$;
+
+-- Prazo do lease (GUC dag_engine.lease_ttl, padrão 30 s). O coordenador renova quando
+-- falta menos da metade; um coordenador que morre libera a run depois desse prazo.
+CREATE OR REPLACE FUNCTION dag_engine.fn_lease_ttl()
+RETURNS INTERVAL LANGUAGE sql STABLE AS $$
+    SELECT COALESCE(NULLIF(current_setting('dag_engine.lease_ttl', true), ''), '30 seconds')::INTERVAL;
+$$;
+
+-- fn_lease_acquire: torna esta sessão a coordenadora da run. Assume um lease vencido
+-- (o dono anterior morreu ou travou) e renova o próprio; recusa, com erro, o lease
+-- válido de outro coordenador. p_force assume mesmo assim (recuperação explícita).
+CREATE OR REPLACE FUNCTION dag_engine.fn_lease_acquire(p_run_id INT, p_force BOOLEAN DEFAULT FALSE)
+RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE
+    v_me    RECORD := dag_engine.fn_node_identity();
+    v_ok    BOOLEAN;
+    v_other RECORD;
+BEGIN
+    INSERT INTO dag_engine.coordinator_lease AS l (run_id, system_identifier, timeline, pid, expires_at)
+    VALUES (p_run_id, v_me.system_identifier, v_me.timeline, pg_backend_pid(),
+            clock_timestamp()::TIMESTAMP + dag_engine.fn_lease_ttl())
+    ON CONFLICT (run_id) DO UPDATE SET
+        system_identifier = EXCLUDED.system_identifier,
+        timeline          = EXCLUDED.timeline,
+        pid               = EXCLUDED.pid,
+        acquired_at       = clock_timestamp(),
+        renewed_at        = clock_timestamp(),
+        expires_at        = EXCLUDED.expires_at
+    WHERE p_force
+       OR l.expires_at <= clock_timestamp()::TIMESTAMP
+       OR (l.pid = EXCLUDED.pid AND l.system_identifier IS NOT DISTINCT FROM EXCLUDED.system_identifier)
+    RETURNING TRUE INTO v_ok;
+
+    IF v_ok IS NULL THEN
+        SELECT * INTO v_other FROM dag_engine.coordinator_lease WHERE run_id = p_run_id;
+        RAISE EXCEPTION 'pg_conduit: o lease da run % pertence a outro coordenador (nó %, timeline %, pid %) até %',
+            p_run_id, COALESCE(v_other.system_identifier::TEXT, '?'), COALESCE(v_other.timeline::TEXT, '?'),
+            v_other.pid, v_other.expires_at
+            USING ERRCODE = 'lock_not_available',
+                  HINT = 'Outro coordenador está executando esta run (conduit.coordinators). '
+                      || 'Se ele morreu, o lease vence sozinho (dag_engine.lease_ttl).';
+    END IF;
+    RETURN TRUE;
+END;
+$$;
+
+-- fn_lease_check: chamada a cada volta do loop do coordenador, antes de avançar a run.
+-- Falha se o lease passou a outro coordenador ou se a timeline do nó mudou desde que
+-- ele foi adquirido; renova o prazo quando falta menos da metade. Devolve TRUE quando
+-- renovou: o chamador faz COMMIT para que os demais vejam o prazo novo.
+CREATE OR REPLACE FUNCTION dag_engine.fn_lease_check(p_run_id INT)
+RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE
+    v_me  RECORD := dag_engine.fn_node_identity();
+    v_l   RECORD;
+    v_ttl INTERVAL := dag_engine.fn_lease_ttl();
+BEGIN
+    SELECT * INTO v_l FROM dag_engine.coordinator_lease WHERE run_id = p_run_id;
+    IF NOT FOUND OR v_l.pid <> pg_backend_pid()
+       OR v_l.system_identifier IS DISTINCT FROM v_me.system_identifier THEN
+        RAISE EXCEPTION 'pg_conduit: este coordenador perdeu o lease da run %; o dono agora é %',
+            p_run_id, CASE WHEN v_l.pid IS NULL THEN 'ninguém (lease removido)'
+                           ELSE format('o nó %s, timeline %s, pid %s', COALESCE(v_l.system_identifier::TEXT, '?'),
+                                       COALESCE(v_l.timeline::TEXT, '?'), v_l.pid) END
+            USING ERRCODE = 'lock_not_available',
+                  HINT = 'Outro coordenador assumiu a run; este para sem tocar no estado dela.';
+    END IF;
+    IF v_me.timeline IS DISTINCT FROM v_l.timeline THEN
+        RAISE EXCEPTION 'pg_conduit: a timeline mudou de % para % (promoção ou failover); o coordenador da run % para',
+            v_l.timeline, v_me.timeline, p_run_id
+            USING ERRCODE = 'lock_not_available',
+                  HINT = 'A run começou noutra era do cluster: retome-a no primário atual.';
+    END IF;
+    IF v_l.expires_at - clock_timestamp()::TIMESTAMP < v_ttl / 2 THEN
+        UPDATE dag_engine.coordinator_lease
+        SET renewed_at = clock_timestamp(), expires_at = clock_timestamp()::TIMESTAMP + v_ttl
+        WHERE run_id = p_run_id;
+        RETURN TRUE;
+    END IF;
+    RETURN FALSE;
+END;
+$$;
+
 -- 9.11 proc_run_dag: substituição final — async dispatch + versionamento combinados
 -- Loop de 4 fases: COLETA workers que terminaram → aguarda se ainda em voo →
 -- DESPACHA tasks elegíveis → avalia estado final (deadlock/success/fail).
@@ -336,6 +453,8 @@ DECLARE
     v_error         TEXT;
     v_version_id    INT;
     v_spec          JSONB;
+    v_renewed       BOOLEAN;
+    v_hint          TEXT;
 BEGIN
     PERFORM dag_engine.fn_assert_not_in_transaction('proc_run_dag');
     -- Pool de uma run que abortou com erro nesta sessão: não serve a ninguém
@@ -373,6 +492,8 @@ BEGIN
         RAISE EXCEPTION 'Run já existe para "%" em %.', p_dag_name, p_data
             USING HINT = format('Para reprocessar: CALL dag_engine.proc_clear_run(%L, %L);', p_dag_name, p_data);
     END;
+    -- Esta sessão é a coordenadora da run (#75)
+    PERFORM dag_engine.fn_lease_acquire(v_run_id);
 
     -- Topologia da run: o spec da versão carimbada, fixado nas instâncias
     INSERT INTO dag_engine.task_instances (
@@ -387,6 +508,19 @@ BEGIN
     COMMIT;
 
     LOOP
+        -- FASE 0 (#75): a run só avança enquanto o lease for deste coordenador e a
+        -- timeline do nó não mudar. Quem perde o lease cancela os próprios workers e
+        -- para sem tocar no estado da run, que agora é do outro coordenador.
+        v_renewed := FALSE;
+        BEGIN
+            v_renewed := dag_engine.fn_lease_check(v_run_id);
+        EXCEPTION WHEN lock_not_available THEN
+            GET STACKED DIAGNOSTICS v_error = MESSAGE_TEXT, v_hint = PG_EXCEPTION_HINT;
+            PERFORM dag_engine.fn_pool_close(v_run_id);
+            RAISE EXCEPTION '%', v_error USING ERRCODE = 'lock_not_available', HINT = v_hint;
+        END;
+        IF v_renewed THEN COMMIT; END IF;
+
         -- FASE 1: Coleta workers dblink que terminaram (dblink_is_busy = FALSE) e devolve
         -- a conexão ao pool da run (fn_pool_release drena o resultado e faz DISCARD ALL).
         v_collected := 0;
@@ -510,6 +644,8 @@ BEGIN
     END LOOP;
 
     PERFORM dag_engine.fn_pool_close(v_run_id);
+    -- Run fechada: o lease sai de conduit.coordinators
+    DELETE FROM dag_engine.coordinator_lease WHERE run_id = v_run_id AND pid = pg_backend_pid();
 
     CALL dag_medallion.proc_run_medallion(v_run_id);
     COMMIT;

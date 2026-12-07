@@ -28,6 +28,21 @@ DO $$ BEGIN
         ADD CONSTRAINT dag_runs_dag_name_run_date_key UNIQUE(dag_name, run_date);
 EXCEPTION WHEN duplicate_table THEN NULL; END $$;
 
+-- Lease de coordenador (#75): a run pertence a um coordenador (nó, timeline e pid da
+-- sessão que executa proc_run_dag) até expires_at. O loop do coordenador renova o
+-- prazo e só avança a run enquanto o lease for dele; quem perde o lease, ou vê a
+-- timeline do nó mudar (promoção), aborta. LOGGED de propósito: replicada, ela chega
+-- ao primário novo num failover e mostra quem coordenava cada run.
+CREATE TABLE IF NOT EXISTS dag_engine.coordinator_lease (
+    run_id            INT PRIMARY KEY REFERENCES dag_engine.dag_runs(run_id) ON DELETE CASCADE,
+    system_identifier BIGINT,     -- pg_control_system(): identifica o cluster (nó físico)
+    timeline          INT,        -- timeline do nó quando o lease foi adquirido
+    pid               INT NOT NULL,
+    acquired_at       TIMESTAMP NOT NULL DEFAULT clock_timestamp(),
+    renewed_at        TIMESTAMP NOT NULL DEFAULT clock_timestamp(),
+    expires_at        TIMESTAMP NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS dag_engine.task_instances (
     instance_id SERIAL PRIMARY KEY,
     run_id INT REFERENCES dag_engine.dag_runs(run_id),
