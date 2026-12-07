@@ -72,7 +72,8 @@ ALTER TABLE dag_engine.task_instances
     ADD COLUMN IF NOT EXISTS chunk_config        JSONB,
     ADD COLUMN IF NOT EXISTS max_retries         INT,
     ADD COLUMN IF NOT EXISTS retry_delay_seconds INT,
-    ADD COLUMN IF NOT EXISTS task_order          INT;
+    ADD COLUMN IF NOT EXISTS task_order          INT,
+    ADD COLUMN IF NOT EXISTS executor            TEXT;   -- executor remoto (#77)
 
 -- ==============================================================================
 -- NOVO: STATE MACHINE TRACKING (AUDIT TRAIL LOGGING)

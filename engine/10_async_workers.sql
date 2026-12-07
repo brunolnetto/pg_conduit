@@ -42,6 +42,25 @@ CREATE TABLE IF NOT EXISTS dag_engine.async_workers (
     task_name   VARCHAR(100),
     launched_at TIMESTAMP DEFAULT clock_timestamp()
 );
+-- Task num executor remoto (#77): a conexão é do executor, e a coleta lê o resultado
+-- dela (o executor não tem as tabelas de estado). remote_mode: 'helper' (a chamada
+-- passa por conduit_executor.run_task, que devolve {"rows": n}), 'plain_rows' (função
+-- que devolve um inteiro: ele é o volume) ou 'plain' (procedure ou outra função).
+ALTER TABLE dag_engine.async_workers
+    ADD COLUMN IF NOT EXISTS executor    TEXT,
+    ADD COLUMN IF NOT EXISTS remote_mode TEXT;
+
+-- 9.3.0 Executores remotos (#77): servidores onde tasks com "executor" rodam. O
+-- coordenador abre a conexão com o DSN registrado (conduit.set_executor), chama a
+-- rotina lá e grava o resultado pela própria conexão. O nome entra no nome da conexão
+-- do pool (dag_pool_<run>_<n>@<executor>) e na linhagem ("<executor>:schema.tabela").
+CREATE TABLE IF NOT EXISTS dag_engine.executors (
+    name       TEXT PRIMARY KEY CHECK (name ~ '^[a-z_][a-z0-9_]*$'),
+    dsn        TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT clock_timestamp(),
+    updated_at TIMESTAMP NOT NULL DEFAULT clock_timestamp()
+);
+-- (dag_engine.tasks.executor e task_instances.executor: engine/01 e engine/02)
 
 -- 9.3.1 fn_relax_commit (#54): commits intermediários da run sem esperar o fsync.
 -- Cada task faz três commits (despacho, resultado no worker, coleta); com fsync de
@@ -57,8 +76,100 @@ RETURNS VOID LANGUAGE sql AS $$
           NOT IN ('on', 'true', '1');
 $$;
 
--- 9.4 fn_bgw_task: wrapper executado na sessão do worker (dblink) ou inline (fallback síncrono)
--- Executa o SQL, persiste SUCCESS/PENDING(retry)/FAILED e cascade UPSTREAM_FAILED.
+-- 9.4 Contexto e desfecho de uma task, comuns à execução local e à remota (#77)
+-- fn_task_context: as configurações de sessão que a task enxerga (conduit.run_id,
+-- conduit.run_date, conduit.dag_name, conduit.in_chunk, conduit.chunk_window,
+-- conduit.report_rows). fn_bgw_task as aplica na sessão do worker; num executor
+-- remoto, conduit_executor.run_task as recebe prontas, porque lá não há dag_runs.
+CREATE OR REPLACE FUNCTION dag_engine.fn_task_context(p_run_id INT, p_task_name TEXT)
+RETURNS JSONB LANGUAGE sql STABLE AS $$
+    SELECT jsonb_build_object(
+        'conduit.current_run_id',     ti.run_id::TEXT,
+        'conduit.current_task',       ti.task_name::TEXT,
+        'conduit.current_run_date',   r.run_date::TEXT,
+        'conduit.current_dag_name',   COALESCE(r.dag_name::TEXT, ''),
+        'conduit.rows_processed',     '',      -- acumulado por conduit.report_rows
+        -- Chunk corrente (conduit.in_chunk, conduit.chunk_window), da topologia fixada na run
+        'conduit.chunk_index',        COALESCE(ti.chunk_index::TEXT, ''),
+        'conduit.chunk_buckets',      COALESCE(ti.chunk_config->>'buckets', ''),
+        'conduit.chunk_method',       COALESCE(ti.chunk_config->>'method', ''),
+        -- Só em chunk hash (#78): conduit.in_chunk lê estas, sem CASE (ver o comentário dela)
+        'conduit.chunk_hash_buckets', CASE WHEN ti.chunk_config->>'method' = 'hash'
+                                           THEN COALESCE(ti.chunk_config->>'buckets', '') ELSE '' END,
+        'conduit.chunk_hash_index',   CASE WHEN ti.chunk_config->>'method' = 'hash'
+                                           THEN COALESCE(ti.chunk_index::TEXT, '') ELSE '' END)
+    FROM dag_engine.task_instances ti
+    JOIN dag_engine.dag_runs r ON r.run_id = ti.run_id
+    WHERE ti.run_id = p_run_id AND ti.task_name = p_task_name;
+$$;
+
+-- fn_task_succeeded: SUCCESS com o volume (NULL mantém o que a task gravou na coluna)
+CREATE OR REPLACE FUNCTION dag_engine.fn_task_succeeded(p_run_id INT, p_task_name TEXT, p_rows BIGINT)
+RETURNS VOID LANGUAGE sql AS $$
+    UPDATE dag_engine.task_instances
+    SET status         = 'SUCCESS',
+        end_ts         = clock_timestamp(),
+        duration_ms    = EXTRACT(EPOCH FROM (clock_timestamp() - start_ts)) * 1000,
+        rows_processed = COALESCE(p_rows, rows_processed),
+        bgw_pid        = NULL
+    WHERE run_id = p_run_id AND task_name = p_task_name;
+$$;
+
+-- fn_task_failed: falha de uma tentativa. Com tentativas sobrando, volta a PENDING
+-- com o atraso do retry; sem, FAILED e UPSTREAM_FAILED nas dependentes. Retries e
+-- cascata vêm da topologia fixada na run (task_instances), não de dag_engine.tasks:
+-- um deploy no meio da run não muda o que ela executa.
+CREATE OR REPLACE FUNCTION dag_engine.fn_task_failed(p_run_id INT, p_task_name TEXT, p_error TEXT)
+RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    v_cur_att     INT;
+    v_retry_delay INT;
+    v_max_retries INT;
+BEGIN
+    SELECT ti.attempt, COALESCE(ti.retry_delay_seconds, 5), COALESCE(ti.max_retries, 0)
+    INTO v_cur_att, v_retry_delay, v_max_retries
+    FROM dag_engine.task_instances ti
+    WHERE ti.run_id = p_run_id AND ti.task_name = p_task_name;
+
+    IF v_cur_att < v_max_retries + 1 THEN
+        UPDATE dag_engine.task_instances
+        SET status         = 'PENDING',
+            attempt        = attempt + 1,
+            bgw_pid        = NULL,
+            retry_after_ts = clock_timestamp() + (v_retry_delay * (v_cur_att + 1)) * INTERVAL '1 second',
+            error_text     = 'Retry | Último erro: ' || p_error
+        WHERE run_id = p_run_id AND task_name = p_task_name;
+        RETURN;
+    END IF;
+
+    UPDATE dag_engine.task_instances
+    SET status      = 'FAILED',
+        end_ts      = clock_timestamp(),
+        error_text  = p_error,
+        bgw_pid     = NULL,
+        duration_ms = EXTRACT(EPOCH FROM (clock_timestamp() - start_ts)) * 1000
+    WHERE run_id = p_run_id AND task_name = p_task_name;
+
+    WITH RECURSIVE fail_cascade AS (
+        SELECT t.task_name, 1 AS depth FROM dag_engine.task_instances t
+        WHERE t.run_id = p_run_id AND p_task_name = ANY(t.dependencies)
+        UNION ALL
+        SELECT t.task_name, fc.depth + 1 FROM dag_engine.task_instances t
+        JOIN fail_cascade fc ON fc.task_name = ANY(t.dependencies)
+        WHERE t.run_id = p_run_id AND fc.depth < 100
+    )
+    UPDATE dag_engine.task_instances
+    SET status     = 'UPSTREAM_FAILED',
+        end_ts     = clock_timestamp(),
+        error_text = 'Propagado de: ' || p_task_name
+    WHERE run_id = p_run_id
+      AND task_name IN (SELECT task_name FROM fail_cascade)
+      AND status = 'PENDING';
+END;
+$$;
+
+-- 9.4.1 fn_bgw_task: wrapper executado na sessão do worker (dblink) ou inline (fallback síncrono)
+-- Executa o SQL e grava o desfecho (fn_task_succeeded / fn_task_failed).
 -- Volume (task_instances.rows_processed), na ordem de precedência:
 --   1. o total informado pela task com conduit.report_rows(n);
 --   2. o retorno da task, quando ela é uma função que retorna smallint/integer/bigint;
@@ -70,35 +181,17 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_bgw_task(
     p_sql       TEXT
 ) RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
-    v_err         TEXT;
-    v_cur_att     INT;
-    v_retry_delay INT;
-    v_max_retries INT;
-    v_ret_type    TEXT;
-    v_ret         TEXT;
-    v_rows        BIGINT;
-    v_chunk_index INT;
-    v_chunk_cfg   JSONB;
-    v_state       TEXT;
-    v_detail      TEXT;
+    v_err      TEXT;
+    v_ret_type TEXT;
+    v_ret      TEXT;
+    v_rows     BIGINT;
+    v_state    TEXT;
+    v_detail   TEXT;
 BEGIN
-    -- Run corrente visível para a task (conduit.trigger_dag liga a run filha a ela)
+    -- Contexto da run visível para a task (conduit.trigger_dag liga a run filha a ela)
     PERFORM dag_engine.fn_relax_commit();
-    PERFORM set_config('conduit.current_run_id', p_run_id::TEXT, true);
-    PERFORM set_config('conduit.current_task', p_task_name, true);
-    PERFORM set_config('conduit.rows_processed', '', true);   -- acumulado por conduit.report_rows
-    -- Chunk corrente (conduit.in_chunk, conduit.chunk_window), da topologia fixada na run
-    SELECT ti.chunk_index, ti.chunk_config INTO v_chunk_index, v_chunk_cfg
-    FROM dag_engine.task_instances ti
-    WHERE ti.run_id = p_run_id AND ti.task_name = p_task_name;
-    PERFORM set_config('conduit.chunk_index',   COALESCE(v_chunk_index::TEXT, ''), true);
-    PERFORM set_config('conduit.chunk_buckets', COALESCE(v_chunk_cfg->>'buckets', ''), true);
-    PERFORM set_config('conduit.chunk_method',  COALESCE(v_chunk_cfg->>'method', ''), true);
-    -- Só em chunk hash (#78): conduit.in_chunk lê estas, sem CASE (ver o comentário dela)
-    PERFORM set_config('conduit.chunk_hash_buckets',
-        CASE WHEN v_chunk_cfg->>'method' = 'hash' THEN v_chunk_cfg->>'buckets' ELSE '' END, true);
-    PERFORM set_config('conduit.chunk_hash_index',
-        CASE WHEN v_chunk_cfg->>'method' = 'hash' THEN v_chunk_index::TEXT ELSE '' END, true);
+    PERFORM set_config(c.key, c.value, true)
+    FROM jsonb_each_text(dag_engine.fn_task_context(p_run_id, p_task_name)) c;
     IF p_sql LIKE 'SELECT %' THEN
         -- Função: o tipo do retorno decide se ele é uma contagem de linhas
         EXECUTE format('SELECT pg_typeof(r)::TEXT, r::TEXT FROM (%s) AS q(r)', p_sql)
@@ -110,13 +203,7 @@ BEGIN
         NULLIF(current_setting('conduit.rows_processed', true), '')::BIGINT,
         CASE WHEN v_ret_type IN ('smallint', 'integer', 'bigint') THEN v_ret::BIGINT END);
 
-    UPDATE dag_engine.task_instances
-    SET status         = 'SUCCESS',
-        end_ts         = clock_timestamp(),
-        duration_ms    = EXTRACT(EPOCH FROM (clock_timestamp() - start_ts)) * 1000,
-        rows_processed = COALESCE(v_rows, rows_processed),
-        bgw_pid        = NULL
-    WHERE run_id = p_run_id AND task_name = p_task_name;
+    PERFORM dag_engine.fn_task_succeeded(p_run_id, p_task_name, v_rows);
     -- async_workers pertence ao coordenador (proc_run_dag): ele drena o resultado,
     -- desconecta e só então remove a linha. O worker não a apaga.
 
@@ -130,47 +217,7 @@ EXCEPTION WHEN OTHERS THEN
         PERFORM dag_engine.fn_record_contract_results(p_run_id, p_task_name,
             v_detail::JSONB->>'table', v_detail::JSONB->'results');
     END IF;
-
-    -- Retries e cascata vêm da topologia fixada na run (task_instances), não de
-    -- dag_engine.tasks: um deploy no meio da run não muda o que ela executa.
-    SELECT ti.attempt, COALESCE(ti.retry_delay_seconds, 5), COALESCE(ti.max_retries, 0)
-    INTO v_cur_att, v_retry_delay, v_max_retries
-    FROM dag_engine.task_instances ti
-    WHERE ti.run_id = p_run_id AND ti.task_name = p_task_name;
-
-    IF v_cur_att < v_max_retries + 1 THEN
-        UPDATE dag_engine.task_instances
-        SET status         = 'PENDING',
-            attempt        = attempt + 1,
-            bgw_pid        = NULL,
-            retry_after_ts = clock_timestamp() + (v_retry_delay * (v_cur_att + 1)) * INTERVAL '1 second',
-            error_text     = 'Retry | Último erro: ' || v_err
-        WHERE run_id = p_run_id AND task_name = p_task_name;
-    ELSE
-        UPDATE dag_engine.task_instances
-        SET status      = 'FAILED',
-            end_ts      = clock_timestamp(),
-            error_text  = v_err,
-            bgw_pid     = NULL,
-            duration_ms = EXTRACT(EPOCH FROM (clock_timestamp() - start_ts)) * 1000
-        WHERE run_id = p_run_id AND task_name = p_task_name;
-
-        WITH RECURSIVE fail_cascade AS (
-            SELECT t.task_name, 1 AS depth FROM dag_engine.task_instances t
-            WHERE t.run_id = p_run_id AND p_task_name = ANY(t.dependencies)
-            UNION ALL
-            SELECT t.task_name, fc.depth + 1 FROM dag_engine.task_instances t
-            JOIN fail_cascade fc ON fc.task_name = ANY(t.dependencies)
-            WHERE t.run_id = p_run_id AND fc.depth < 100
-        )
-        UPDATE dag_engine.task_instances
-        SET status     = 'UPSTREAM_FAILED',
-            end_ts     = clock_timestamp(),
-            error_text = 'Propagado de: ' || p_task_name
-        WHERE run_id = p_run_id
-          AND task_name IN (SELECT task_name FROM fail_cascade)
-          AND status = 'PENDING';
-    END IF;
+    PERFORM dag_engine.fn_task_failed(p_run_id, p_task_name, v_err);
 END;
 $$;
 
@@ -202,7 +249,8 @@ RETURNS TABLE (
     layer               TEXT,
     sla_ms_override     BIGINT,
     parent_task         VARCHAR(100),
-    chunk_index         INT
+    chunk_index         INT,
+    executor            TEXT
 ) LANGUAGE sql STABLE ROWS 20
 -- jit = off: inlined na consulta que a chama, as estimativas das funções JSONB passavam do
 -- jit_above_cost e o JIT compilava a consulta a cada run e a cada deploy (~300 ms, contra
@@ -250,7 +298,8 @@ AS $$
         n.e->>'layer',
         (n.e->>'sla_ms_override')::BIGINT,
         CASE WHEN n.chunk_index IS NOT NULL THEN (n.e->>'task_name')::VARCHAR(100) END,
-        n.chunk_index
+        n.chunk_index,
+        n.e->>'executor'
     FROM named n
     ORDER BY n.o, n.chunk_index;
 $$;
@@ -288,10 +337,10 @@ BEGIN
         call_fn, call_args,
         medallion_layer, layer,
         dependencies, max_retries, retry_delay_seconds,
-        chunk_config, sla_ms_override
+        chunk_config, sla_ms_override, executor
     )
     SELECT r.task_name, v_dag_name, r.call_fn, r.call_args, r.layer, r.layer,
-           '{}', r.max_retries, r.retry_delay_seconds, r.chunk_config, r.sla_ms_override
+           '{}', r.max_retries, r.retry_delay_seconds, r.chunk_config, r.sla_ms_override, r.executor
     FROM dag_engine.fn_spec_task_rows(p_spec) r
     ORDER BY r.task_order
     ON CONFLICT (dag_name, task_name) DO UPDATE SET
@@ -303,7 +352,8 @@ BEGIN
         max_retries         = EXCLUDED.max_retries,
         retry_delay_seconds = EXCLUDED.retry_delay_seconds,
         chunk_config        = EXCLUDED.chunk_config,
-        sla_ms_override     = EXCLUDED.sla_ms_override;
+        sla_ms_override     = EXCLUDED.sla_ms_override,
+        executor            = EXCLUDED.executor;
 
     -- PASSO 2: dependências (o trigger de ciclo protege a integridade)
     UPDATE dag_engine.tasks t SET dependencies = r.dependencies

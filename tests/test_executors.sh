@@ -28,8 +28,8 @@ CREATE TABLE t_rx.out (d DATE, db TEXT, task TEXT);
 CREATE TABLE t_rx.src (id INT);
 INSERT INTO t_rx.src SELECT generate_series(1, 10);
 CREATE TABLE t_rx.chunked (id INT, d DATE);
-CREATE TABLE t_rx.tries (n INT);
-INSERT INTO t_rx.tries VALUES (0);
+-- Sequência: nextval sobrevive ao rollback da tentativa que falha
+CREATE SEQUENCE t_rx.tries;
 CREATE PROCEDURE t_rx.load(p DATE) LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO t_rx.out VALUES (p, current_database(), 'load');
@@ -44,8 +44,7 @@ BEGIN
 END $$;
 CREATE PROCEDURE t_rx.flaky(p DATE) LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE t_rx.tries SET n = n + 1;
-    IF (SELECT n FROM t_rx.tries) < 2 THEN RAISE EXCEPTION 'falha transitória no executor'; END IF;
+    IF nextval('t_rx.tries') < 2 THEN RAISE EXCEPTION 'falha transitória no executor'; END IF;
 END $$;
 CREATE PROCEDURE t_rx.boom(p DATE) LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom no executor'; END $$;
 SQL
@@ -140,6 +139,9 @@ expect_value "o retorno da função vira o volume" "SUCCESS|3" \
 
 # ------------------------------------------------------------------------------
 section "linhagem lida no catálogo do executor"
+expect_value "fn_task_ref: executor:schema.rotina numa task remota" "ex_b:t_rx.load|t_rx.load"     "SELECT dag_engine.fn_task_ref('t_rx.load', 'ex_b') || '|' || dag_engine.fn_task_ref('t_rx.load', NULL)"
+expect_value "fn_lineage_candidates lê o texto sem conferir o catálogo" "READ|s|a,WRITE|public|b"     "SELECT string_agg(direction || '|' || table_schema || '|' || table_name, ',' ORDER BY direction)
+     FROM dag_engine.fn_lineage_candidates('INSERT INTO b SELECT * FROM s.a')"
 expect_value "fn_table_lineage de uma rotina remota" "WRITE|ex_b:t_rx|out" \
     "SELECT direction || '|' || table_schema || '|' || table_name FROM dag_engine.fn_table_lineage('ex_b:t_rx.load') WHERE direction = 'WRITE'"
 out=$(sql "$(deploy_sql "$(spec rx_lin '[{"task_name":"w","call_fn":"t_rx.load","executor":"ex_b"},

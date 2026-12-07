@@ -193,6 +193,10 @@ BEGIN
                 END IF;
                 SELECT string_agg(format('"%s"', k), ', ' ORDER BY k) INTO v_conflict
                 FROM unnest(ARRAY['call_fn', 'call_args', 'chunk_config']) k WHERE v_task ? k;
+                IF v_task ? 'executor' THEN
+                    RAISE EXCEPTION 'DAG Spec Error: "executor" não vale para tasks de disparo (task "%").', v_tname
+                        USING HINT = 'O DAG disparado roda no coordenador; as tasks dele é que podem declarar "executor".';
+                END IF;
                 IF v_conflict IS NOT NULL THEN
                     RAISE EXCEPTION 'DAG Spec Error: a task "%" usa "trigger" junto com %.', v_tname, v_conflict
                         USING HINT = '"trigger": "<dag>" equivale a "call_fn": "conduit.trigger_dag" com '
@@ -431,7 +435,7 @@ DECLARE
                                          'lineage_check', 'contracts'];
     c_task_keys CONSTANT TEXT[] := ARRAY['task_name', 'call_fn', 'call_args', 'trigger', 'dependencies',
                                          'medallion_layer', 'layer', 'max_retries',
-                                         'retry_delay_seconds', 'sla_ms_override', 'chunk_config'];
+                                         'retry_delay_seconds', 'sla_ms_override', 'chunk_config', 'executor'];
     v_tasks    JSONB;
     v_dag_name TEXT  := COALESCE(p_spec->>'name', 'default');
     v_names    TEXT[];
@@ -450,6 +454,9 @@ DECLARE
     v_child    TEXT;
     v_implicit TEXT[];
     v_legacy   TEXT;
+    v_exec     TEXT;
+    v_remote   JSONB;
+    v_rsrc     JSONB := '{}';   -- task → corpo da rotina no executor (checagem de chunking)
 BEGIN
     -- Tasks sem call_args no spec escrito: a normalização os resolve pela aridade
     SELECT array_agg(t->>'task_name') INTO v_implicit
@@ -542,6 +549,20 @@ BEGIN
         IF v_task ? 'layer' AND jsonb_typeof(v_task->'layer') NOT IN ('string', 'null') THEN
             RAISE EXCEPTION 'DAG Spec Error: "layer" da task "%" deve ser texto.', v_tname;
         END IF;
+
+        -- Executor remoto (#77): um executor registrado (conduit.set_executor)
+        IF v_task ? 'executor' THEN
+            IF jsonb_typeof(v_task->'executor') <> 'string' THEN
+                RAISE EXCEPTION 'DAG Spec Error: "executor" da task "%" deve ser o nome de um executor (texto).', v_tname;
+            END IF;
+            IF v_task->>'call_fn' = 'conduit.trigger_dag' THEN
+                RAISE EXCEPTION 'DAG Spec Error: "executor" não vale para tasks de disparo (task "%").', v_tname;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM dag_engine.executors e WHERE e.name = v_task->>'executor') THEN
+                RAISE EXCEPTION 'DAG Spec Error: executor "%" (task "%") não está registrado.', v_task->>'executor', v_tname
+                    USING HINT = 'Registre-o com conduit.set_executor(name, dsn); veja conduit.executors.';
+            END IF;
+        END IF;
     END LOOP;
 
     SELECT array_agg(t->>'task_name') INTO v_names FROM jsonb_array_elements(v_tasks) t;
@@ -571,7 +592,41 @@ BEGIN
                 v_task->>'call_fn', v_tname;
         END IF;
         v_nargs := jsonb_array_length(v_task->'call_args');
-        IF NOT EXISTS (
+
+        -- Task remota (#77): a rotina existe no executor, não aqui. Confere no catálogo
+        -- de lá; executor fora do ar não impede o deploy (aviso), a run é que falha.
+        IF v_task ? 'executor' THEN
+            v_exec := v_task->>'executor';
+            BEGIN
+                v_remote := dag_engine.fn_remote_routine(v_exec, v_task->>'call_fn');
+            EXCEPTION WHEN OTHERS THEN
+                GET STACKED DIAGNOSTICS v_bad = MESSAGE_TEXT;
+                v_remote := NULL;
+                IF p_warn THEN
+                    RAISE WARNING 'DAG Spec: não foi possível conferir call_fn "%" (task "%") no executor "%": %',
+                        v_task->>'call_fn', v_tname, v_exec, v_bad
+                        USING HINT = 'O deploy segue; a run falha enquanto o executor não responder.';
+                END IF;
+            END;
+            IF v_remote IS NOT NULL THEN
+                IF jsonb_array_length(v_remote) = 0 THEN
+                    RAISE EXCEPTION 'DAG Spec Error: call_fn "%" (task "%") não existe no executor "%".',
+                        v_task->>'call_fn', v_tname, v_exec
+                        USING HINT = 'Crie a rotina no executor, ou confira o nome "schema.rotina".';
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_remote) r
+                               WHERE (r->>'nargs')::INT >= v_nargs
+                                 AND (r->>'nargs')::INT - (r->>'ndefaults')::INT <= v_nargs) THEN
+                    RAISE EXCEPTION 'DAG Spec Error: call_fn "%" (task "%") não aceita % argumento(s) no executor "%".',
+                        v_task->>'call_fn', v_tname, v_nargs, v_exec
+                        USING HINT = 'Assinatura(s) no executor: ' || (
+                            SELECT string_agg(format('%s(%s)', v_task->>'call_fn', r->>'args'), '; ')
+                            FROM jsonb_array_elements(v_remote) r) || '.';
+                END IF;
+                v_rsrc := v_rsrc || jsonb_build_object(v_tname,
+                    (SELECT string_agg(r->>'src', E'\n') FROM jsonb_array_elements(v_remote) r));
+            END IF;
+        ELSIF NOT EXISTS (
             SELECT 1 FROM pg_catalog.pg_proc
             WHERE proname = split_part(v_task->>'call_fn', '.', 2)
               AND pronamespace = (SELECT oid FROM pg_namespace
@@ -598,7 +653,8 @@ BEGIN
         -- call_args resolvido para ["$1"]: a data da run vai para o 1º parâmetro. Se nenhuma
         -- sobrecarga que aceita 1 argumento o declara como data, o texto da data seria
         -- convertido em silêncio para outro tipo: avisa.
-        IF p_warn AND v_tname = ANY (v_implicit) AND v_task->'call_args' = '["$1"]'::JSONB THEN
+        IF p_warn AND v_tname = ANY (v_implicit) AND v_task->'call_args' = '["$1"]'::JSONB
+           AND NOT v_task ? 'executor' THEN
             SELECT string_agg(DISTINCT format_type(p.proargtypes[0], NULL), ', ') INTO v_bad
             FROM pg_catalog.pg_proc p
             WHERE p.proname = split_part(v_task->>'call_fn', '.', 2)
@@ -629,6 +685,8 @@ BEGIN
                     USING HINT = 'Para um array SQL use {"sql": "ARRAY[1,2]"}; para JSON use {"literal": "[1,2]"}.';
             END IF;
 
+            -- Task remota (#77): o argumento é avaliado no executor, não aqui
+            CONTINUE WHEN v_task ? 'executor';
             v_expr := dag_engine.fn_render_call_arg(v_arg, DATE '2000-01-01',
                                                     'true', '2000-01-01 00:00:00', '2000-01-01 05:59:59');
             BEGIN
@@ -642,6 +700,7 @@ BEGIN
             END;
         END LOOP;
 
+        CONTINUE WHEN v_task ? 'executor';
         -- Chamada completa: resolve a assinatura com os tipos dos argumentos, sem executar.
         -- Para procedures, "SELECT proc(...)" só chega ao erro wrong_object_type
         -- ("is a procedure") depois de resolver a sobrecarga: isso significa OK.
@@ -714,10 +773,15 @@ BEGIN
                 END)
            AND NOT EXISTS (
                 SELECT 1 FROM pg_catalog.pg_proc p
-                WHERE p.proname = split_part(v_task->>'call_fn', '.', 2)
+                WHERE NOT v_task ? 'executor'
+                  AND p.proname = split_part(v_task->>'call_fn', '.', 2)
                   AND p.pronamespace = (SELECT oid FROM pg_namespace
                                         WHERE nspname = split_part(v_task->>'call_fn', '.', 1))
                   AND p.prosrc ~* ('conduit\s*\.\s*' || CASE v_method WHEN 'hash' THEN '(in_chunk|chunk_slot)' ELSE 'chunk_window' END || '\s*\('))
+           -- Task remota (#77): o corpo lido no executor; sem ele (fora do ar), não confere
+           AND NOT (v_task ? 'executor' AND COALESCE(v_rsrc->>(v_task->>'task_name'),
+                    'conduit.in_chunk( conduit.chunk_window(') ~* ('conduit\s*\.\s*'
+                    || CASE v_method WHEN 'hash' THEN '(in_chunk|chunk_slot)' ELSE 'chunk_window' END || '\s*\('))
         THEN
             RAISE EXCEPTION 'DAG Spec Error: task "%" usa chunking % mas não recebe o chunk: o corpo de "%" não chama %, e call_args não contém %.',
                 v_task->>'task_name', v_method, v_task->>'call_fn',

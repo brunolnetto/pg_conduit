@@ -114,12 +114,6 @@ CREATE OR REPLACE FUNCTION dag_engine.fn_build_call_sql(
 DECLARE
     v_kind        CHAR;
     v_args        TEXT;
-    v_chunk_filter TEXT := '';
-    v_range_start  TEXT := '';
-    v_range_end    TEXT := '';
-    v_column       TEXT;
-    v_buckets      INT;
-    v_step         INTERVAL;
 BEGIN
     SELECT prokind INTO v_kind
     FROM pg_catalog.pg_proc
@@ -136,6 +130,34 @@ BEGIN
         WHERE oid = p_call_fn::regproc;
     END IF;
 
+    v_args := dag_engine.fn_build_call_args(p_call_args, p_date, p_chunk_index, p_chunk_config);
+
+    -- 'p' = procedure → CALL; qualquer outro prokind (f/w/a) → SELECT
+    RETURN CASE v_kind
+        WHEN 'p' THEN 'CALL ' || p_call_fn || '(' || v_args || ')'
+        ELSE           'SELECT ' || p_call_fn || '(' || v_args || ')'
+    END;
+END;
+$$;
+
+-- fn_build_call_args: a lista de argumentos da chamada (call_args renderizados com a data,
+-- o filtro do chunk hash e a janela do chunk range). fn_build_call_sql a usa para montar
+-- o CALL/SELECT local; uma task num executor remoto (#77) envia só os argumentos, e o
+-- executor decide CALL ou SELECT pelo próprio catálogo.
+CREATE OR REPLACE FUNCTION dag_engine.fn_build_call_args(
+    p_call_args    JSONB,
+    p_date         DATE,
+    p_chunk_index  INT   DEFAULT NULL,
+    p_chunk_config JSONB DEFAULT NULL
+) RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_chunk_filter TEXT := '';
+    v_range_start  TEXT := '';
+    v_range_end    TEXT := '';
+    v_column       TEXT;
+    v_buckets      INT;
+    v_step         INTERVAL;
+BEGIN
     -- Constrói predicado de hash modular se method=hash (token $chunk_filter, que exige
     -- "column"; sem ela a rotina filtra sozinha com conduit.in_chunk)
     IF p_chunk_index IS NOT NULL
@@ -165,7 +187,7 @@ BEGIN
                           END - INTERVAL '1 microsecond')::TEXT;
     END IF;
 
-    v_args := COALESCE(
+    RETURN COALESCE(
         (SELECT string_agg(
             dag_engine.fn_render_call_arg(arg, p_date, v_chunk_filter, v_range_start, v_range_end),
             ', '
@@ -175,13 +197,17 @@ BEGIN
              WITH ORDINALITY AS arr(arg, ordinality)),
         ''
     );
-
-    -- 'p' = procedure → CALL; qualquer outro prokind (f/w/a) → SELECT
-    RETURN CASE v_kind
-        WHEN 'p' THEN 'CALL ' || p_call_fn || '(' || v_args || ')'
-        ELSE           'SELECT ' || p_call_fn || '(' || v_args || ')'
-    END;
 END;
+$$;
+
+-- Executor remoto da task (#77; dag_engine.executors, engine/10). NULL: roda neste banco.
+ALTER TABLE dag_engine.tasks ADD COLUMN IF NOT EXISTS executor TEXT;
+
+-- fn_task_ref: como uma task aparece para a linhagem: "executor:schema.rotina" numa
+-- task remota (#77), "schema.rotina" numa local
+CREATE OR REPLACE FUNCTION dag_engine.fn_task_ref(p_call_fn TEXT, p_executor TEXT)
+RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$
+    SELECT COALESCE(p_executor || ':', '') || p_call_fn;
 $$;
 
 -- proc_noop: stub para tasks de orquestração pura sem operação real (ex: 9_envio_relatorio).

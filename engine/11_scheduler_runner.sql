@@ -65,6 +65,44 @@ RETURNS TEXT LANGUAGE sql STABLE AS $$
                            current_setting('port'), current_database(), current_user));
 $$;
 
+-- fn_executor_dsn (#77): DSN de um executor registrado (conduit.set_executor)
+CREATE OR REPLACE FUNCTION dag_engine.fn_executor_dsn(p_executor TEXT)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_dsn TEXT;
+BEGIN
+    SELECT e.dsn INTO v_dsn FROM dag_engine.executors e WHERE e.name = p_executor;
+    IF v_dsn IS NULL THEN
+        RAISE EXCEPTION 'executor "%" não está registrado', p_executor
+            USING HINT = 'Registre-o com conduit.set_executor(name, dsn); veja conduit.executors.';
+    END IF;
+    RETURN v_dsn;
+END;
+$$;
+
+-- fn_remote_routine (#77): as rotinas "schema.nome" no catálogo do executor, como array
+-- JSON (prokind, aridade, retorno, corpo e definição), [] se não há nenhuma. Erro se o
+-- executor não responde: o deploy o transforma em aviso.
+CREATE OR REPLACE FUNCTION dag_engine.fn_remote_routine(p_executor TEXT, p_call_fn TEXT)
+RETURNS JSONB LANGUAGE plpgsql AS $$
+DECLARE
+    v_out JSONB;
+BEGIN
+    SELECT r.j::JSONB INTO v_out
+    FROM dblink(dag_engine.fn_executor_dsn(p_executor), format(
+        $q$SELECT COALESCE(json_agg(json_build_object(
+                   'kind', p.prokind, 'nargs', p.pronargs, 'ndefaults', p.pronargdefaults,
+                   'returns', format_type(p.prorettype, NULL), 'src', p.prosrc,
+                   'args', pg_get_function_arguments(p.oid),
+                   'def', CASE WHEN p.prokind IN ('f', 'p') THEN pg_get_functiondef(p.oid) END)
+                   ORDER BY p.oid), '[]')::TEXT
+           FROM pg_catalog.pg_proc p
+           WHERE p.proname = %L AND p.pronamespace = to_regnamespace(%L)$q$,
+        split_part(p_call_fn, '.', 2), split_part(p_call_fn, '.', 1))) AS r(j TEXT);
+    RETURN v_out;
+END;
+$$;
+
 -- 9.8 Pool de conexões de worker por run (#54)
 -- Abrir uma conexão dblink custa dezenas de ms (backend novo, autenticação, caches
 -- frios). Cada run mantém, na sessão do coordenador, conexões dag_pool_<run_id>_<n>:
@@ -73,23 +111,29 @@ $$;
 -- planos preparados da task anterior não vazam para a seguinte). O pool cresce até o
 -- paralelismo máximo da run e é fechado ao fim dela. Worker que estoura o timeout é
 -- cancelado e desconectado, nunca devolvido.
-CREATE OR REPLACE FUNCTION dag_engine.fn_pool_acquire(p_run_id INT)
+-- Executor remoto (#77): as conexões dele são dag_pool_<run_id>_<n>@<executor>, abertas
+-- com o DSN registrado, e só servem a tasks do mesmo executor.
+DROP FUNCTION IF EXISTS dag_engine.fn_pool_acquire(INT);
+CREATE OR REPLACE FUNCTION dag_engine.fn_pool_acquire(p_run_id INT, p_executor TEXT DEFAULT NULL)
 RETURNS TEXT LANGUAGE plpgsql AS $$
 DECLARE
     v_prefix TEXT := 'dag_pool_' || p_run_id || '_';
+    v_suffix TEXT := COALESCE('@' || p_executor, '');
     v_conn   TEXT;
 BEGIN
     SELECT c INTO v_conn
     FROM unnest(COALESCE(dblink_get_connections(), '{}')) c
-    WHERE starts_with(c, v_prefix)
+    WHERE c ~ ('^' || v_prefix || '[0-9]+' || v_suffix || '$')
       AND NOT EXISTS (SELECT 1 FROM dag_engine.async_workers aw WHERE aw.conn_name = c)
     ORDER BY c LIMIT 1;
     IF v_conn IS NULL THEN
-        SELECT v_prefix || (COALESCE(max(substr(c, length(v_prefix) + 1)::INT), 0) + 1)
+        SELECT v_prefix || (COALESCE(max(split_part(substr(c, length(v_prefix) + 1), '@', 1)::INT), 0) + 1)
+               || v_suffix
         INTO v_conn
         FROM unnest(COALESCE(dblink_get_connections(), '{}')) c
         WHERE starts_with(c, v_prefix);
-        PERFORM dblink_connect(v_conn, dag_engine.fn_worker_dsn());
+        PERFORM dblink_connect(v_conn, CASE WHEN p_executor IS NULL THEN dag_engine.fn_worker_dsn()
+                                            ELSE dag_engine.fn_executor_dsn(p_executor) END);
     END IF;
     RETURN v_conn;
 END;
@@ -123,7 +167,7 @@ DECLARE
 BEGIN
     FOR v_conn IN
         SELECT c FROM unnest(COALESCE(dblink_get_connections(), '{}')) c
-        WHERE c ~ '^dag_pool_[0-9]+_[0-9]+$'
+        WHERE c ~ '^dag_pool_[0-9]+_[0-9]+(@[a-z0-9_]+)?$'
           AND CASE WHEN p_run_id IS NOT NULL THEN split_part(c, '_', 3)::INT = p_run_id
                    ELSE NOT EXISTS (SELECT 1 FROM dag_engine.dag_runs r
                                     WHERE r.run_id = split_part(c, '_', 3)::INT AND r.status = 'RUNNING') END
@@ -206,6 +250,128 @@ BEGIN
     INSERT INTO dag_engine.async_workers (conn_name, run_id, task_name)
     VALUES (v_conn_name, p_run_id, p_task_name)
     ON CONFLICT (conn_name) DO UPDATE SET launched_at = clock_timestamp();
+END;
+$$;
+
+-- 9.9.1 fn_dispatch_remote (#77): despacha uma task para o executor dela. Uma consulta
+-- no catálogo do executor decide como chamar a rotina:
+--   - com o helper (conduit.install_executor): SELECT conduit_executor.run_task(...),
+--     que aplica o contexto da run (fn_task_context) e devolve {"rows": n};
+--   - sem o helper: CALL/SELECT direto, e o retorno inteiro de uma função é o volume.
+-- O envio é assíncrono, como no despacho local; a coleta (fn_collect_remote) grava o
+-- desfecho pela conexão do coordenador. Executor fora do ar ou rotina que não existe lá
+-- é uma falha da tentativa (fn_task_failed: retry e depois FAILED), sem fallback local:
+-- a rotina não existe neste banco.
+CREATE OR REPLACE FUNCTION dag_engine.fn_dispatch_remote(
+    p_run_id    INT,
+    p_task_name TEXT,
+    p_executor  TEXT,
+    p_call_fn   TEXT,
+    p_args      TEXT
+) RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    v_conn   TEXT;
+    v_helper BOOLEAN;
+    v_kind   TEXT;
+    v_ret    TEXT;
+    v_mode   TEXT;
+    v_sql    TEXT;
+    v_err    TEXT;
+BEGIN
+    UPDATE dag_engine.task_instances
+    SET status = 'RUNNING', start_ts = clock_timestamp(), worker_conn = NULL
+    WHERE run_id = p_run_id AND task_name = p_task_name;
+
+    BEGIN
+        v_conn := dag_engine.fn_pool_acquire(p_run_id, p_executor);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM dag_engine.fn_task_failed(p_run_id, p_task_name,
+            format('executor "%s" indisponível: %s', p_executor, SQLERRM));
+        RETURN;
+    END;
+
+    BEGIN
+        SELECT r.helper, r.kind, r.ret INTO v_helper, v_kind, v_ret
+        FROM dblink(v_conn, format(
+            $q$SELECT to_regprocedure('conduit_executor.run_task(text,text,jsonb)') IS NOT NULL,
+                      p.prokind::TEXT, format_type(p.prorettype, NULL)
+               FROM (SELECT 1) one
+               LEFT JOIN LATERAL (SELECT prokind, prorettype FROM pg_catalog.pg_proc
+                                  WHERE proname = %L AND pronamespace = to_regnamespace(%L)
+                                  ORDER BY oid LIMIT 1) p ON TRUE$q$,
+            split_part(p_call_fn, '.', 2), split_part(p_call_fn, '.', 1)))
+            AS r(helper BOOLEAN, kind TEXT, ret TEXT);
+        IF v_kind IS NULL THEN
+            RAISE EXCEPTION 'call_fn "%" não existe no executor "%"', p_call_fn, p_executor;
+        END IF;
+
+        IF v_helper THEN
+            v_mode := 'helper';
+            v_sql  := format('SELECT conduit_executor.run_task(%L, %L, %L::JSONB)', p_call_fn, p_args,
+                             dag_engine.fn_task_context(p_run_id, p_task_name)::TEXT);
+        ELSIF v_kind = 'p' THEN
+            v_mode := 'plain';
+            v_sql  := format('CALL %s(%s)', p_call_fn, p_args);
+        ELSE
+            v_mode := CASE WHEN v_ret IN ('smallint', 'integer', 'bigint') THEN 'plain_rows' ELSE 'plain' END;
+            v_sql  := format('SELECT (%s(%s))::TEXT', p_call_fn, p_args);
+        END IF;
+        PERFORM dblink_send_query(v_conn, v_sql);
+    EXCEPTION WHEN OTHERS THEN
+        v_err := SQLERRM;
+    END;
+
+    IF v_err IS NOT NULL THEN
+        BEGIN PERFORM dblink_disconnect(v_conn); EXCEPTION WHEN OTHERS THEN NULL; END;
+        PERFORM dag_engine.fn_task_failed(p_run_id, p_task_name, format('executor "%s": %s', p_executor, v_err));
+        RETURN;
+    END IF;
+
+    UPDATE dag_engine.task_instances SET worker_conn = v_conn
+    WHERE run_id = p_run_id AND task_name = p_task_name;
+    INSERT INTO dag_engine.async_workers (conn_name, run_id, task_name, executor, remote_mode)
+    VALUES (v_conn, p_run_id, p_task_name, p_executor, v_mode)
+    ON CONFLICT (conn_name) DO UPDATE SET
+        run_id = EXCLUDED.run_id, task_name = EXCLUDED.task_name, executor = EXCLUDED.executor,
+        remote_mode = EXCLUDED.remote_mode, launched_at = clock_timestamp();
+END;
+$$;
+
+-- fn_collect_remote (#77): lê o resultado de uma task remota que terminou, grava o
+-- desfecho e devolve a conexão ao pool (DISCARD ALL). Erro da rotina no executor:
+-- a mensagem remota vira o erro da tentativa. Conexão em estado ruim é descartada.
+CREATE OR REPLACE FUNCTION dag_engine.fn_collect_remote(
+    p_run_id    INT,
+    p_task_name TEXT,
+    p_conn      TEXT,
+    p_mode      TEXT
+) RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    v_res TEXT;
+    v_err TEXT;
+    v_ok  BOOLEAN := FALSE;
+BEGIN
+    BEGIN
+        SELECT r.v INTO v_res FROM dblink_get_result(p_conn, true) AS r(v TEXT);
+        v_ok := TRUE;
+    EXCEPTION WHEN OTHERS THEN
+        v_err := SQLERRM;
+    END;
+    BEGIN
+        -- O vazio que encerra o envio; depois, a sessão volta limpa ao pool
+        PERFORM count(*) FROM dblink_get_result(p_conn, false) AS r(v TEXT);
+        PERFORM dblink_exec(p_conn, 'DISCARD ALL');
+    EXCEPTION WHEN OTHERS THEN
+        BEGIN PERFORM dblink_disconnect(p_conn); EXCEPTION WHEN OTHERS THEN NULL; END;
+    END;
+
+    IF v_ok THEN
+        PERFORM dag_engine.fn_task_succeeded(p_run_id, p_task_name,
+            CASE p_mode WHEN 'helper'     THEN (v_res::JSONB->>'rows')::BIGINT
+                        WHEN 'plain_rows' THEN v_res::BIGINT END);
+    ELSE
+        PERFORM dag_engine.fn_task_failed(p_run_id, p_task_name, v_err);
+    END IF;
 END;
 $$;
 
@@ -498,10 +664,10 @@ BEGIN
     -- Topologia da run: o spec da versão carimbada, fixado nas instâncias
     INSERT INTO dag_engine.task_instances (
         run_id, task_name, call_fn, call_args, dependencies, chunk_config,
-        max_retries, retry_delay_seconds, task_order, is_chunk, chunk_index, parent_task)
+        max_retries, retry_delay_seconds, task_order, is_chunk, chunk_index, parent_task, executor)
     SELECT v_run_id, r.task_name, r.call_fn, r.call_args, r.dependencies, r.chunk_config,
            r.max_retries, r.retry_delay_seconds, r.task_order,
-           r.chunk_index IS NOT NULL, r.chunk_index, r.parent_task
+           r.chunk_index IS NOT NULL, r.chunk_index, r.parent_task, r.executor
     FROM dag_engine.fn_spec_task_rows(v_spec) r
     ORDER BY r.task_order;
     PERFORM dag_engine.fn_relax_commit();
@@ -525,10 +691,17 @@ BEGIN
         -- a conexão ao pool da run (fn_pool_release drena o resultado e faz DISCARD ALL).
         v_collected := 0;
         FOR v_worker IN
-            SELECT conn_name, task_name FROM dag_engine.async_workers WHERE run_id = v_run_id
+            SELECT conn_name, task_name, remote_mode FROM dag_engine.async_workers WHERE run_id = v_run_id
         LOOP
             IF dblink_is_busy(v_worker.conn_name) = 0 THEN
-                PERFORM dag_engine.fn_pool_release(v_worker.conn_name);
+                IF v_worker.remote_mode IS NOT NULL THEN
+                    -- Executor remoto (#77): o resultado vem pela conexão, e o desfecho
+                    -- é gravado aqui
+                    PERFORM dag_engine.fn_collect_remote(v_run_id, v_worker.task_name,
+                                                         v_worker.conn_name, v_worker.remote_mode);
+                ELSE
+                    PERFORM dag_engine.fn_pool_release(v_worker.conn_name);
+                END IF;
                 DELETE FROM dag_engine.async_workers WHERE conn_name = v_worker.conn_name;
                 v_collected := v_collected + 1;
 
@@ -563,7 +736,7 @@ BEGIN
         -- (deps são SUCCESS pois workers terminados foram coletados na FASE 1)
         v_dispatched := 0;
         FOR v_task IN
-            SELECT ti.task_name, ti.call_fn, ti.call_args, ti.chunk_config, ti.chunk_index
+            SELECT ti.task_name, ti.call_fn, ti.call_args, ti.chunk_config, ti.chunk_index, ti.executor
             FROM dag_engine.task_instances ti
             WHERE ti.run_id = v_run_id
               AND ti.status = 'PENDING'
@@ -582,12 +755,18 @@ BEGIN
             ORDER BY ti.task_order
             FOR UPDATE OF ti SKIP LOCKED
         LOOP
-            v_sql := dag_engine.fn_build_call_sql(
-                v_task.call_fn, v_task.call_args, p_data, v_task.chunk_index, v_task.chunk_config);
             IF p_verbose THEN
-                RAISE NOTICE '  --> 📤 Despachando: [%]', v_task.task_name;
+                RAISE NOTICE '  --> 📤 Despachando: [%]%', v_task.task_name, COALESCE(' em ' || v_task.executor, '');
             END IF;
-            CALL dag_engine.proc_dispatch_task(v_run_id, v_task.task_name, v_sql);
+            IF v_task.executor IS NOT NULL THEN
+                -- Executor remoto (#77): só os argumentos; CALL ou SELECT pelo catálogo de lá
+                PERFORM dag_engine.fn_dispatch_remote(v_run_id, v_task.task_name, v_task.executor, v_task.call_fn,
+                    dag_engine.fn_build_call_args(v_task.call_args, p_data, v_task.chunk_index, v_task.chunk_config));
+            ELSE
+                v_sql := dag_engine.fn_build_call_sql(
+                    v_task.call_fn, v_task.call_args, p_data, v_task.chunk_index, v_task.chunk_config);
+                CALL dag_engine.proc_dispatch_task(v_run_id, v_task.task_name, v_sql);
+            END IF;
             v_dispatched := v_dispatched + 1;
         END LOOP;
 
