@@ -280,7 +280,8 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
 | `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations) |
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
-| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
+| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
+| `conduit.version_impact(dag_name)` | per task and version, against the previous one: success rate, logical-task wall, p95, queue wait and an impact signal (INCREMENTAL runs only) |
 | `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition |
 | `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, on the final failure, the error |
 | `conduit.throughput(dag_name)` | per day: tasks, success rate, wall, average parallelism, tasks per wall hour, 7-day average and day-over-day change |
@@ -296,7 +297,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
-`task_performance`, `diff_versions(dag_name)`, `concurrency`, `audit_trail`, `throughput`, `reliability`,
+`task_performance`, `diff_versions(dag_name)`, `version_impact`, `concurrency`, `audit_trail`, `throughput`, `reliability`,
 `health_history`, `anomalies`, `alerts`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
 triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
