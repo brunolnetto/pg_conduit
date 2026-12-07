@@ -66,13 +66,14 @@ SELECT g, 1 + g % 200, TIMESTAMP '2024-05-01' + (g % 2) * INTERVAL '1 day' + (g 
        (g % 97) + 0.5
 FROM generate_series(1, 4000) g;
 
--- hash: cada chunk refaz só os seus clientes (coluna de distribuição)
+-- hash: cada chunk refaz só os seus clientes (coluna de distribuição), a partir da
+-- venda limpa (tabelas colocalizadas: o join e o agregado ficam em cada worker)
 CREATE PROCEDURE cs.agregar(p DATE) LANGUAGE plpgsql AS $$
 DECLARE v_n BIGINT;
 BEGIN
     DELETE FROM cs.venda_dia WHERE dia = p AND conduit.in_chunk(cliente_id);
     INSERT INTO cs.venda_dia (dia, cliente_id, total, vendas)
-    SELECT p, cliente_id, sum(valor), count(*) FROM cs.venda_raw
+    SELECT p, cliente_id, sum(valor), count(*) FROM cs.venda_limpa
     WHERE vendido_em >= p AND vendido_em < p + 1 AND conduit.in_chunk(cliente_id)
     GROUP BY cliente_id;
     GET DIAGNOSTICS v_n = ROW_COUNT;
@@ -98,8 +99,9 @@ SELECT conduit.set_layer('Gold', 'cs.venda_dia');
 
 CALL conduit.deploy(conduit.dag('cs_dag',
     tasks => ARRAY[
-        conduit.task('agregar', 'cs.agregar', chunk_config => '{"buckets": 4, "method": "hash"}'),
-        conduit.task('limpar', 'cs.limpar', chunk_config => '{"buckets": 4, "method": "range"}')],
+        conduit.task('limpar', 'cs.limpar', chunk_config => '{"buckets": 4, "method": "range"}'),
+        conduit.task('agregar', 'cs.agregar', chunk_config => '{"buckets": 4, "method": "hash"}',
+            depends_on => '{limpar}')],
     contracts => ARRAY[
         conduit.contract('cs.venda_dia', partition => 'dia',
             columns => '{"cliente_id": {"not_null": true}, "total": {"not_null": true, "min": 0}}',
@@ -136,8 +138,9 @@ chk_dados "depois de refazer"
 echo "▶ linhagem e camadas"
 check_eq "venda_dia: camada e quem escreve" "Gold|{cs_dag.agregar}" \
     "$($Q -c "SELECT layer || '|' || written_by::TEXT FROM conduit.table_layers WHERE table_schema = 'cs' AND table_name = 'venda_dia'")"
-check_eq "venda_raw lida pelas duas tasks" "{cs_dag.agregar,cs_dag.limpar}" \
-    "$($Q -c "SELECT read_by::TEXT FROM conduit.table_layers WHERE table_schema = 'cs' AND table_name = 'venda_raw'")"
+check_eq "venda_raw lida por limpar; venda_limpa escrita por limpar e lida por agregar" "{cs_dag.limpar}|{cs_dag.limpar}|{cs_dag.agregar}" \
+    "$($Q -c "SELECT (SELECT read_by::TEXT FROM conduit.table_layers WHERE table_schema = 'cs' AND table_name = 'venda_raw')
+                    || '|' || (SELECT written_by::TEXT || '|' || read_by::TEXT FROM conduit.table_layers WHERE table_schema = 'cs' AND table_name = 'venda_limpa')")"
 check_eq "diagnose roda" "t" "$($Q -c "SELECT conduit.diagnose('cs_dag') ? 'task_performance'")"
 
 [[ $fails -eq 0 ]] && echo "✅ topologia Citus ok" || { echo "❌ $fails falha(s)"; exit 1; }
