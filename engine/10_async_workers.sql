@@ -94,6 +94,11 @@ BEGIN
     PERFORM set_config('conduit.chunk_index',   COALESCE(v_chunk_index::TEXT, ''), true);
     PERFORM set_config('conduit.chunk_buckets', COALESCE(v_chunk_cfg->>'buckets', ''), true);
     PERFORM set_config('conduit.chunk_method',  COALESCE(v_chunk_cfg->>'method', ''), true);
+    -- Só em chunk hash (#78): conduit.in_chunk lê estas, sem CASE (ver o comentário dela)
+    PERFORM set_config('conduit.chunk_hash_buckets',
+        CASE WHEN v_chunk_cfg->>'method' = 'hash' THEN v_chunk_cfg->>'buckets' ELSE '' END, true);
+    PERFORM set_config('conduit.chunk_hash_index',
+        CASE WHEN v_chunk_cfg->>'method' = 'hash' THEN v_chunk_index::TEXT ELSE '' END, true);
     IF p_sql LIKE 'SELECT %' THEN
         -- Função: o tipo do retorno decide se ele é uma contagem de linhas
         EXECUTE format('SELECT pg_typeof(r)::TEXT, r::TEXT FROM (%s) AS q(r)', p_sql)

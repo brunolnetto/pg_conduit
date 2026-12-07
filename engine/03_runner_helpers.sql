@@ -717,14 +717,14 @@ BEGIN
                 WHERE p.proname = split_part(v_task->>'call_fn', '.', 2)
                   AND p.pronamespace = (SELECT oid FROM pg_namespace
                                         WHERE nspname = split_part(v_task->>'call_fn', '.', 1))
-                  AND p.prosrc ~* ('conduit\s*\.\s*' || CASE v_method WHEN 'hash' THEN 'in_chunk' ELSE 'chunk_window' END || '\s*\('))
+                  AND p.prosrc ~* ('conduit\s*\.\s*' || CASE v_method WHEN 'hash' THEN '(in_chunk|chunk_slot)' ELSE 'chunk_window' END || '\s*\('))
         THEN
             RAISE EXCEPTION 'DAG Spec Error: task "%" usa chunking % mas não recebe o chunk: o corpo de "%" não chama %, e call_args não contém %.',
                 v_task->>'task_name', v_method, v_task->>'call_fn',
                 CASE v_method WHEN 'hash' THEN 'conduit.in_chunk(<coluna>)' ELSE 'conduit.chunk_window()' END,
                 CASE v_method WHEN 'hash' THEN '"$chunk_filter"' ELSE '"$range_start" e "$range_end"' END
                 USING HINT = CASE v_method
-                    WHEN 'hash' THEN 'Filtre as linhas com WHERE conduit.in_chunk(<coluna>) na própria rotina.'
+                    WHEN 'hash' THEN 'Filtre as linhas com WHERE conduit.in_chunk(<coluna>) na própria rotina (no Citus: (hashtext(<coluna>::text) & 2147483647) % conduit.chunk_modulus() = conduit.chunk_slot()).'
                     ELSE 'Filtre as linhas com WHERE <timestamp> <@ conduit.chunk_window() na própria rotina.' END;
         END IF;
         IF v_method = 'hash' AND strpos(v_args, '$chunk_filter') > 0 AND NOT v_cfg ? 'column' THEN

@@ -235,13 +235,35 @@ $$;
 -- expande na consulta (inline). Custo medido: ~0,2 µs por linha acima do predicado
 -- literal (as 3 leituras de configuração são por linha), pequeno perto do trabalho
 -- de uma task.
+-- Sem CASE (#78): fora de um chunk hash as configurações conduit.chunk_hash_* estão
+-- vazias, o módulo vira 1 e o índice 0, e o predicado é sempre verdadeiro. Assim a parte
+-- que depende da sessão não referencia coluna: o Citus a avalia no coordenador e envia
+-- aos workers só constantes (ele recusa função não imutável dentro de CASE/COALESCE).
 CREATE OR REPLACE FUNCTION conduit.in_chunk(value anyelement)
 RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
-    SELECT CASE
-        WHEN current_setting('conduit.chunk_method', true) IS DISTINCT FROM 'hash' THEN TRUE
-        ELSE (COALESCE(hashtext(value::TEXT), 0) & 2147483647)
-             % current_setting('conduit.chunk_buckets')::INT = current_setting('conduit.chunk_index')::INT
-    END;
+    SELECT (COALESCE(hashtext(value::TEXT), 0) & 2147483647)
+           % greatest(1, nullif(current_setting('conduit.chunk_hash_buckets', true), '')::INT)
+         = greatest(0, nullif(current_setting('conduit.chunk_hash_index', true), '')::INT);
+$$;
+
+-- chunk_modulus / chunk_slot (#78): o predicado de in_chunk escrito na própria rotina,
+--   WHERE (hashtext(<coluna>::text) & 2147483647) % conduit.chunk_modulus() = conduit.chunk_slot()
+-- para o Citus, que recusa função STABLE chamada com coluna (in_chunk(coluna)) numa
+-- consulta distribuída: estas não recebem coluna, o Citus as avalia no coordenador e
+-- envia constantes aos workers. Fora de um chunk hash: módulo 1 e slot 0 (tudo passa).
+-- Diferença de in_chunk: valor NULL não cai em nenhum chunk (hashtext(NULL) é NULL).
+CREATE OR REPLACE FUNCTION conduit.chunk_modulus()
+RETURNS INT LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN greatest(1, nullif(current_setting('conduit.chunk_hash_buckets', true), '')::INT);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION conduit.chunk_slot()
+RETURNS INT LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN greatest(0, nullif(current_setting('conduit.chunk_hash_index', true), '')::INT);
+END;
 $$;
 
 -- chunk_window: janela semiaberta [início, fim) do chunk "range" dentro do dia da run
@@ -1144,6 +1166,10 @@ COMMENT ON FUNCTION conduit.prev_run_date(DATE) IS
 COMMENT ON FUNCTION conduit.in_chunk(anyelement) IS
     'Chamada de dentro de uma task com chunk_config method "hash": true se value pertence ao chunk '
     'corrente ((hashtext(value::text) & 2147483647) % buckets = index; NULL cai no chunk 0). Fora de um chunk hash: true.';
+COMMENT ON FUNCTION conduit.chunk_modulus() IS
+    'Chunk hash corrente: número de buckets (1 fora de um chunk hash). Para escrever o predicado de in_chunk na rotina (Citus).';
+COMMENT ON FUNCTION conduit.chunk_slot() IS
+    'Chunk hash corrente: índice do bucket (0 fora de um chunk hash). Uso: (hashtext(col::text) & 2147483647) % conduit.chunk_modulus() = conduit.chunk_slot().';
 COMMENT ON FUNCTION conduit.chunk_window() IS
     'Chamada de dentro de uma task com chunk_config method "range": janela semiaberta [início, fim) '
     'do chunk corrente no dia da run. Fora de um chunk range: o dia inteiro de conduit.run_date().';
@@ -1260,7 +1286,11 @@ $$;
 -- uma tabela sem camada aparece como ORCHESTRATION no Mermaid
 CREATE OR REPLACE VIEW conduit.table_layers AS
 WITH lineage AS (
-    SELECT t.dag_name, t.task_name, l.direction, l.table_schema, l.table_name
+    -- Chunks aparecem como a task lógica (agregar, não agregar_chunk_0..3)
+    SELECT DISTINCT t.dag_name,
+           CASE WHEN t.chunk_config IS NOT NULL THEN regexp_replace(t.task_name, '_chunk_[0-9]+$', '')
+                ELSE t.task_name END AS task_name,
+           l.direction, l.table_schema, l.table_name
     FROM dag_engine.tasks t
     CROSS JOIN LATERAL dag_engine.fn_table_lineage(t.call_fn) l
     WHERE t.call_fn IS NOT NULL

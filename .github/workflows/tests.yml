@@ -51,6 +51,17 @@ jobs:
       - name: Primary + standby
         run: PG_IMAGE=postgres:16 ./ci/topologies/replica.sh
 
+  # Citus (#78): coordenador + 2 workers; pg_conduit no coordenador, tasks sobre
+  # tabelas distribuídas, chunking hash e range, contrato, linhagem e idempotência.
+  citus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Citus coordinator + 2 workers
+        run: CITUS_IMAGE=citusdata/citus:12.1 ./ci/topologies/citus.sh
+
   # Extensão (#50): make install, a suíte inteira contra CREATE EXTENSION (com DROP
   # EXTENSION no fim), upgrade de versão anterior + pg_dump/restore, e o pacote do PGXN
   # (pgxn-bundle) instalado com o cliente pgxn num banco limpo.
