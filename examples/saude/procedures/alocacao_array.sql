@@ -29,7 +29,9 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_n BIGINT;
 BEGIN
-    DELETE FROM saude.fato_consulta_bigdata WHERE data_consulta = p_data;
+    -- conduit.in_chunk(consulta_id): com chunk_config hash, cada chunk apaga e grava só
+    -- as suas consultas (linhas disjuntas); sem chunking é sempre verdadeiro
+    DELETE FROM saude.fato_consulta_bigdata WHERE data_consulta = p_data AND conduit.in_chunk(consulta_id);
 
     INSERT INTO saude.fato_consulta_bigdata
         (consulta_id, data_consulta, valor_consulta, diagnosticos_cid, pesos_relevancia)
@@ -42,7 +44,7 @@ BEGIN
     FROM saude.fato_consulta f
     JOIN saude.bridge_grupo_diagnostico b ON f.grupo_diagnostico_key = b.grupo_diagnostico_key
     JOIN saude.dim_diagnostico d ON b.diagnostico_id = d.diagnostico_id
-    WHERE f.data_consulta = p_data
+    WHERE f.data_consulta = p_data AND conduit.in_chunk(f.consulta_id)
     GROUP BY f.consulta_id, f.data_consulta, f.valor_consulta;
     GET DIAGNOSTICS v_n = ROW_COUNT;
     PERFORM conduit.report_rows(v_n);

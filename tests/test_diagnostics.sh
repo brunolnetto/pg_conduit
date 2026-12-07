@@ -8,7 +8,7 @@
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DAGS=(dg_orch dg_mid dg_c1 dg_c2 dg_other dg_empty dg_fail dg_chunk dg_tp dg_tp2)
+DAGS=(dg_orch dg_mid dg_c1 dg_c2 dg_other dg_empty dg_fail dg_chunk dg_tp dg_tp2 dg_sched)
 reset_dags "${DAGS[@]}"
 
 sql_script >/dev/null <<'SQL'
@@ -149,9 +149,61 @@ expect_value "orquestrador: só as tasks dele (a de um filho é a chamada trigge
     "$(only_dags "conduit.task_performance('dg_orch')")"
 expect_error "conduit.task_performance('dg_nada')" 'DAG "dg_nada" não encontrado' "SELECT * FROM conduit.task_performance('dg_nada')"
 
+section "Telemetria por DAG (#63)"
+fam="dg_c1,dg_c2,dg_mid,dg_orch"
+in_family() { echo "SELECT count(*) FROM $1 x WHERE x.dag_name NOT IN ('dg_orch','dg_mid','dg_c1','dg_c2')"; }
+expect_value "concurrency: a última run com as filhas, nada de fora" "$fam|0" \
+    "SELECT (SELECT string_agg(DISTINCT dag_name, ',' ORDER BY dag_name) FROM conduit.concurrency('dg_orch'))
+         || '|' || ($(in_family "conduit.concurrency('dg_orch')"))"
+expect_true "concurrency: offsets desde o início da run, contagens coerentes e run_date escolhe a run" \
+    "SELECT bool_and(offset_ms >= 0 AND running >= 0 AND queued >= 0) AND max(running) >= 1
+            AND (SELECT bool_and(run_date = '2024-03-01') FROM conduit.concurrency('dg_orch', '2024-03-01'))
+     FROM conduit.concurrency('dg_orch')"
+expect_value "audit_trail: a última run com as filhas, nada de fora" "$fam|0" \
+    "SELECT (SELECT string_agg(DISTINCT dag_name, ',' ORDER BY dag_name) FROM conduit.audit_trail('dg_orch'))
+         || '|' || ($(in_family "conduit.audit_trail('dg_orch')"))"
+expect_value "audit_trail: cada task sai de NONE e termina em SUCCESS na tentativa 1" "t" \
+    "SELECT bool_and(first = 'NONE' AND last = 'SUCCESS' AND att = 1) FROM (
+         SELECT task_name, (array_agg(old_state ORDER BY transition_ts))[1] AS first,
+                (array_agg(new_state ORDER BY transition_ts DESC))[1] AS last, max(attempt) AS att
+         FROM conduit.audit_trail('dg_c1') GROUP BY task_name) t"
+expect_value "audit_trail: a falha final traz o erro e só ela" "RUNNING>FAILED|1|true|1" \
+    "SELECT old_state || '>' || new_state || '|' || attempt || '|' || (error_text LIKE '%falha proposital%') || '|'
+            || (SELECT count(*) FROM conduit.audit_trail('dg_fail', '2024-03-02') WHERE error_text IS NOT NULL)
+     FROM conduit.audit_trail('dg_fail', '2024-03-02') WHERE new_state = 'FAILED'"
+expect_value "throughput: uma linha por DAG e dia da família" "$fam|0|true" \
+    "SELECT (SELECT string_agg(DISTINCT dag_name, ',' ORDER BY dag_name) FROM conduit.throughput('dg_orch'))
+         || '|' || ($(in_family "conduit.throughput('dg_orch')"))
+         || '|' || (SELECT bool_and(tasks_total >= tasks_succeeded) FROM conduit.throughput('dg_orch'))"
+expect_value "reliability: semana e mês, só a família" "month,week|0" \
+    "SELECT (SELECT string_agg(DISTINCT grain, ',' ORDER BY grain) FROM conduit.reliability('dg_orch'))
+         || '|' || ($(in_family "conduit.reliability('dg_orch')"))"
+expect_true "health_history: sequências por task e versão do DAG, bitmap de 32 dias na corrente" \
+    "SELECT bool_and(dag_name = 'dg_c1') AND bool_or(is_current)
+            AND bool_and(NOT is_current OR length(last_32d) = 32) AND bool_and(streak_days >= 1)
+     FROM conduit.health_history('dg_c1')"
+expect_value "anomalies e alerts: só a família, tipos conhecidos" "0|0|true" \
+    "SELECT ($(in_family "conduit.anomalies('dg_orch')")) || '|' || ($(in_family "conduit.alerts('dg_orch')"))
+         || '|' || (SELECT COALESCE(bool_and(kind IN ('duration', 'volume', 'incident')), true) FROM conduit.anomalies('dg_orch'))"
+expect_true "check_alerts devolve quantos alertas disparou" "SELECT conduit.check_alerts() >= 0"
+expect_value "DAG sem runs: telemetria vazia" "0|0|0|0|0|0" \
+    "SELECT concat_ws('|', (SELECT count(*) FROM conduit.audit_trail('dg_empty')), (SELECT count(*) FROM conduit.concurrency('dg_empty')), (SELECT count(*) FROM conduit.throughput('dg_empty')),
+                      (SELECT count(*) FROM conduit.reliability('dg_empty')), (SELECT count(*) FROM conduit.health_history('dg_empty')),
+                      (SELECT count(*) FROM conduit.anomalies('dg_empty')))"
+for f in "conduit.audit_trail('dg_nada')" "conduit.concurrency('dg_nada')" "conduit.throughput('dg_nada')" "conduit.alerts('dg_nada')" \
+         "conduit.reliability('dg_nada')" "conduit.health_history('dg_nada')" "conduit.anomalies('dg_nada')"; do
+    expect_error "$f" 'DAG "dg_nada" não encontrado' "SELECT * FROM $f"
+done
+deploy "$(spec dg_sched "[$(w dg_sched_a)]" '"schedule": "0 3 * * *"')"
+expect_value "schedules: o job do DAG com a agenda do manifest" "dag_run_dg_sched|0 3 * * *" \
+    "SELECT job || '|' || schedule FROM conduit.schedules() WHERE dag_name = 'dg_sched'"
+expect_value "versions: geração, versão pai e runs de cada versão" "v1.0.0:0:-:2,v1.1.0:1:v1.0.0:1" \
+    "SELECT string_agg(concat_ws(':', version, generation, COALESCE(parent_version, '-'), total_runs), ',' ORDER BY version_id)
+     FROM conduit.versions WHERE dag_name = 'dg_c1'"
+
 section "conduit.diagnose"
 expect_value "JSON com uma chave por seção" \
-    "contracts,dag,dag_name,diff,generated_at,health,lineage,mermaid,report,run_profile,task_performance,version_performance" \
+    "alerts,anomalies,audit_trail,concurrency,contracts,dag,dag_name,diff,generated_at,health,health_history,lineage,mermaid,reliability,report,run_profile,task_performance,throughput,version_performance" \
     "SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_object_keys(conduit.diagnose('dg_orch')) k"
 expect_true "cada seção traz as linhas da função de origem" \
     "SELECT d->'report' = (SELECT jsonb_agg(to_jsonb(x)) FROM conduit.report('dg_orch') x)
@@ -173,7 +225,7 @@ expect_true "format json: o mesmo documento, indentado" \
         AND conduit.diagnose('dg_orch', 'json') LIKE E'{\\n%'"
 MD=$(value "SELECT conduit.diagnose('dg_orch', 'markdown')")
 expect_value "markdown: título e uma seção por chave, na ordem do documento" \
-    "# Diagnóstico de \`dg_orch\`|## DAG|## Resumo de plantão da última run|## Perfil da última run|## Saúde por task|## Desempenho por versão|## Desempenho por task e versão (chunks somados)|## O que mudou na última versão|## Data contracts da última run|## dependencies × linhagem de tabelas|## Topologia" \
+    "# Diagnóstico de \`dg_orch\`|## DAG|## Resumo de plantão da última run|## Perfil da última run|## Saúde por task|## Desempenho por versão|## Desempenho por task e versão (chunks somados)|## O que mudou na última versão|## Data contracts da última run|## dependencies × linhagem de tabelas|## Concorrência e fila da última run|## Trilha de auditoria da última run|## Throughput por dia|## Confiabilidade por semana e por mês|## Histórico de saúde por task|## Anomalias de duração e volume, e incidentes|## Alertas disparados|## Topologia" \
     "SELECT string_agg(l, '|' ORDER BY i) FROM unnest(string_to_array(\$md\$$MD\$md\$, E'\\n')) WITH ORDINALITY u(l, i) WHERE l LIKE '#%'"
 if grep -qx '| dag_name | task_name | status | attempt | start_offset_ms | queue_wait_ms | duration_ms | rows_processed | sla_status | anomaly |' <<<"$MD" \
    && grep -q '^| dg_c1 | dg_c1_a | SUCCESS | 1 | ' <<<"$MD" \

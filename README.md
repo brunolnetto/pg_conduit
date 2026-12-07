@@ -82,7 +82,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   │   ├── executar.sql        # Runs and backfill through the orchestrator
 │   │   ├── analise/            # Read-only queries per DAG + verificacoes.sql (assertions)
 │   │   └── run_all.sql         # setup → procedures → dags → executar → analise
-│   ├── varejo/                 # Retail DW (+ tour/ of engine features)
+│   ├── varejo/                 # Retail DW (each domain ends with a tour/ of engine features)
 │   ├── saude/                  # Multi-valued fact allocation (bridge vs arrays)
 │   ├── social/                 # Social network as a graph + recommendations
 │   └── run_all.sql             # All three domains
@@ -270,7 +270,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 |---|---|
 | `conduit.dags` | one row per DAG: active version, schedule, task count, last run |
 | `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id` |
-| `conduit.versions` | version history with the published spec |
+| `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
 | `conduit.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
@@ -280,14 +280,24 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
 | `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations) |
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
-| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `diff`, `contracts`, `lineage`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
+| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
+| `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition |
+| `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, on the final failure, the error |
+| `conduit.throughput(dag_name)` | per day: tasks, success rate, wall, average parallelism, tasks per wall hour, 7-day average and day-over-day change |
+| `conduit.reliability(dag_name)` | weekly (against the previous 4 weeks) and monthly (× SLA) reliability, INCREMENTAL runs only |
+| `conduit.health_history(dag_name)` | streaks of healthy/degraded days per task and version, with a 32-day bitmap on the current streak |
+| `conduit.anomalies(dag_name)` | out-of-normal durations (z-score) and volumes, and incidents classified by topology |
+| `conduit.alerts(dag_name)` | alerts fired: low health, SLA, continuous degradation |
+| `conduit.check_alerts()` | evaluates alert conditions now, logs and notifies on `dag_alerts`; returns how many fired (pg_cron runs it every 5 min) |
+| `conduit.schedules()` | the pg_cron job of each scheduled DAG and the alert job: schedule, scheduled/active, last execution |
 | `conduit.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
 | `conduit.contract_results` | every contract check of every run: status, failing rows, detail |
 | `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
-`task_performance`, `diff_versions(dag_name)`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
+`task_performance`, `diff_versions(dag_name)`, `concurrency`, `audit_trail`, `throughput`, `reliability`,
+`health_history`, `anomalies`, `alerts`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
 triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
 ### Manifest
