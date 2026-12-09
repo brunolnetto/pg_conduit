@@ -125,7 +125,7 @@ check "uma run nova passa no banco restaurado" "SUCCESS,SUCCESS" \
 check "a configuração de nó vem no dump" "1|2" \
     "$(db conduit_rst -c "SELECT node_index || '|' || node_count FROM dag_engine.node_config")"
 db conduit_rst -c "SELECT count(*) FROM conduit.configure_node(1, 2)" >/dev/null
-check "configure_node a reaplica no banco restaurado" "true" \
+check "configure_node a reaplica no banco restaurado" "t" \
     "$(db conduit_rst -c "SELECT ids_interleaved FROM dag_engine.fn_node_ids_status()")"
 
 [[ $FAILED -eq 0 ]] && echo "✅ extensão ok (upgrade $OLD → $NEW, reinstalação, dump/restore)" || { echo "❌ testes da extensão com falhas"; exit 1; }
