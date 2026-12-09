@@ -58,7 +58,7 @@ expect_true "version_impact: wall = engine_task_wall_ms das runs INCREMENTAL fec
        ON m.task_name = i.task_name"
 expect_value "version_impact: sucesso, p95, fila e chunks do cubo de execução (engine_executions)" \
     "engine_execution_p95_ms,engine_execution_queue_wait_ms,engine_execution_success_rate,engine_execution_tasks,engine_executions" \
-    "SELECT string_agg(DISTINCT m, ',' ORDER BY m) FROM dag_semantic.engine_queries q, unnest(q.metrics) m
+    "SELECT string_agg(DISTINCT m COLLATE \"C\", ',' ORDER BY m COLLATE \"C\") FROM dag_semantic.engine_queries q, unnest(q.metrics) m
      WHERE q.name IN ('version_impact', 'version_impact_chunks')"
 expect_value "reliability: runs do cubo de run (engine_runs)" "engine_runs|engine_runs" \
     "SELECT string_agg(mo.name, '|' ORDER BY me.name)
