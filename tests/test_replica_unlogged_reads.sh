@@ -79,6 +79,15 @@ FROM conduit.diagnose('ru_main', 'markdown') m;
 ROLLBACK;
 SQL
 }
+# expect_value_tx <nome> <esperado> <sql de várias instruções, com BEGIN ... ROLLBACK>: o
+# SQL vai pela entrada padrão, numa sessão (psql -c com várias instruções mostra só o
+# último resultado até o PG 14)
+expect_value_tx() {
+    local got
+    got=$($PSQL -X -q -At -v ON_ERROR_STOP=1 2>&1 <<<"$3")
+    if [[ "$got" == "$2" ]]; then pass "$1"
+    else fail "$1" "esperado: $2"$'\n'"obtido:   $got"; fi
+}
 R="SET LOCAL dag_engine.test_as_replica = on;"
 notice_re() { echo "NOTICE: +conduit\.$1: réplica com o estado transitório UNLOGGED"; }
 has()  { grep -qE -- "$2" <<<"$OUT" && pass "$1" || fail "$1" "$OUT"; }
@@ -127,7 +136,7 @@ has "réplica UNLOGGED: diagnose lista as quatro seções em node.partial_sectio
     '^parcial:\["report", "run_profile", "task_performance", "anomalies"\]\|indisponivel:\[\]$'
 has "réplica UNLOGGED: o Markdown marca as quatro seções como parciais" "^md:4$"
 
-expect_value "réplica UNLOGGED: anomalies igual à do primário sem a run em andamento" "t" \
+expect_value_tx "réplica UNLOGGED: anomalies igual à do primário sem a run em andamento" "t" \
     "CREATE TEMP TABLE an AS SELECT array_agg(x::TEXT ORDER BY x::TEXT) a FROM conduit.anomalies('ru_main') x;
      BEGIN; $OPEN_RUN
      SET LOCAL dag_engine.test_as_replica = on; SET LOCAL client_min_messages = warning;
@@ -170,13 +179,13 @@ SELECT task_name, run_id, duration_ms, media_ms, stddev_ms, z_score,
          ELSE '🟢 OK / DENTRO DO NORMAL' END AS health_flag,
     dag_name
 FROM scored"
-expect_value "conduit.runs (todas as runs, com a em andamento) igual à consulta antiga" "true|true" \
+expect_value_tx "conduit.runs (todas as runs, com a em andamento) igual à consulta antiga" "true|true" \
     "BEGIN; $OPEN_RUN
      SELECT ((SELECT array_agg(x::TEXT ORDER BY x::TEXT) FROM conduit.runs x)
              = (SELECT array_agg(x::TEXT ORDER BY x::TEXT) FROM ($OLD_RUNS) x)) || '|'
             || ((SELECT count(*) FROM conduit.runs) > 2);
      ROLLBACK;"
-expect_value "dag_engine.v_task_health igual à consulta antiga" "true|true" \
+expect_value_tx "dag_engine.v_task_health igual à consulta antiga" "true|true" \
     "BEGIN; $OPEN_RUN
      SELECT ((SELECT array_agg(x::TEXT ORDER BY x::TEXT) FROM dag_engine.v_task_health x)
              = (SELECT array_agg(x::TEXT ORDER BY x::TEXT) FROM ($OLD_HEALTH) x)) || '|'
