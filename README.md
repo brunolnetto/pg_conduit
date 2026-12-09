@@ -81,6 +81,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 14_data_contracts.sql   # Data contracts: deploy checks, gate tasks, results
 │   ├── 15_node_ids.sql         # Multi-primary: interleaved sequences (configure_node)
 │   ├── 16_semantic_layer.sql   # Semantic layer: semantic models, metrics (simple/ratio/derived/cumulative), joins by entities, versioned deploy, metric queries
+│   ├── 17_semantic_saved_queries.sql # Semantic layer: saved queries and their Gold materializations
 │   └── 99_finalize.sql         # Always last: steps that need the whole engine (re-applies configure_node)
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
 │   ├── <domain>/
@@ -163,6 +164,8 @@ psql -d mydb -v ON_ERROR_STOP=1 -f pg_conduit.sql   # idempotent: re-running it 
   marked for `pg_dump`. Restore with triggers off, so the engine's state-change triggers
   do not log the restored rows a second time:
   `PGOPTIONS='-c session_replication_role=replica' psql -d newdb -f dump.sql`.
+  Materialized saved queries (`dag_medallion.gold_sq_*`) are created at run time, so
+  they are not extension members and `pg_dump` takes them as ordinary tables.
   The dump of an extension carries each sequence's value but not its `INCREMENT BY`: on a
   node set up for multi-primary, run `conduit.configure_node` again after the restore
   (the restored `dag_engine.node_config` has the values; `conduit.diagnose` shows
@@ -279,6 +282,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Make this node the control node of a multi-primary cluster | `SELECT conduit.set_control_node()`, `conduit.unset_control_node()`, see [Multi-primary clusters](#multi-primary-clusters-the-control-node) |
 | Accept writes on several primaries without ID collisions | `SELECT * FROM conduit.configure_node(node_index, node_count)` on each node, see [Multi-primary: collision-free IDs](#multi-primary-collision-free-ids) |
 | Declare semantic models and metrics (versioned, independent of DAG deploys) | `CALL conduit.deploy_semantic(conduit.semantic_model(...) \| conduit.metric(...) \| jsonb array of them)`; dry run: `SELECT * FROM conduit.validate_semantic(spec)`, see [Semantic layer](#semantic-layer) |
+| Save a metric query, optionally materialized as a Gold table | `CALL conduit.deploy_semantic(conduit.saved_query(name, metrics, group_by, grain, "where", fill_gaps, materialize))`; `CALL conduit.refresh_saved_query(name)`, `CALL conduit.drop_saved_query(name)`, see [Saved queries and materialization](#saved-queries-and-materialization) |
 | Report rows processed, from inside a task | `PERFORM conduit.report_rows(n)` |
 | Run date, from inside a task (error outside a run) | `conduit.run_date()` |
 | Previous scheduled date, from inside a task | `conduit.prev_run_date(d DEFAULT conduit.run_date())` |
@@ -324,6 +328,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.quality(dag_name)` | the data quality cube: one row per run × table × check × attempt, with version, date, table layer, severity, pass/warn/fail, failing rows and pass rates accumulated up to that run, see [Data quality cube](#data-quality-cube) |
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
 | `conduit.metrics(metrics, group_by, "where", grain, fill_gaps)`, `conduit.metrics_rows(...)`, `conduit.explain_metrics(...)` | semantic layer queries: metrics × dimensions (of the metric's model or of models joined by entities) × filter × grain as JSONB, as rows, or the generated SQL; `conduit.semantic_models`, `conduit.semantic_metrics`, `conduit.semantic_versions`, `conduit.diff_semantic(from_version_id, to_version_id)`, see [Semantic layer](#semantic-layer) |
+| `conduit.semantic_saved_queries`, `conduit.saved_query_metrics(name)` | active saved queries with their materialization (table, version, last refresh, `status`: `fresh`, `stale`, `error`, `never_refreshed`, `not_materialized`), and a saved query's result as JSONB, see [Saved queries and materialization](#saved-queries-and-materialization) |
 | `conduit.occupancy(dag_name, from_ts, to_ts, grain DEFAULT '1 minute')` | the occupancy cube: per interval of the grain, tasks running and queued (mean and peak), worker occupancy, time with a queue and time with a queue and no free slot; intervals with no activity show zero, see [Occupancy cube](#occupancy-cube) |
 | `conduit.changes(dag_name)` | the change cube: one row per published version, with bump, `deployed_by`, change types, tasks added/removed/changed, contracts tightened/loosened, lead time and whether it failed in its first N runs, see [Change and incident cubes, DORA](#change-and-incident-cubes-dora) |
 | `conduit.incidents(dag_name)` | the incident cube: one row per incident, from the first alert to the first healthy run after it, with task, alert type, version, alerts absorbed and time to recover |
@@ -649,6 +654,58 @@ SELECT conduit.explain_metrics(ARRAY['web_revenue'], ARRAY['channel']);      -- 
   is a dimension or an entity (of the model or of a joined model) or `metric_time` (the
   untruncated time; in a cumulative metric, the period); `op` is `= <> != < <= > >=`; values are `'text'` (`''` inside), numbers, `TRUE`, `FALSE`. Anything
   else (`;`, comments, functions, subqueries, other columns) is an error.
+
+#### Saved queries and materialization
+
+A **saved query** names the parameters of `conduit.metrics` (phase 3 of #71). It is
+deployed with `conduit.deploy_semantic`, like models and metrics (kind `saved_query`, its
+own semver history; in an array, models go first, then metrics, then saved queries). The
+stored `where` is canonical (tokens of the restricted format, lowercase names), so the same
+filter written differently is not a new version. Bump: `metrics`, `group_by` or `grain`
+(the shape of the result) is MAJOR, `where` or `fill_gaps` MINOR, `materialize` and
+`description` PATCH. The name follows the usual pattern, up to 55 characters.
+
+```sql
+CALL conduit.deploy_semantic(conduit.saved_query('weekly_sales',
+    metrics => ARRAY['revenue', 'paid_rate'], group_by => ARRAY['metric_time', 'channel'],
+    grain => 'week', "where" => 'status <> ''CANCELLED''', materialize => true));
+
+SELECT conduit.saved_query_metrics('weekly_sales');                      -- runs it
+SELECT conduit.metrics(ARRAY['paid_rate', 'revenue'], ARRAY['channel', 'metric_time'],
+                       'status <> ''CANCELLED''', 'week');               -- served by the Gold table
+SELECT conduit.explain_metrics(ARRAY['revenue', 'paid_rate'], ARRAY['metric_time', 'channel'],
+                               'status <> ''CANCELLED''', 'week');
+-- -- materialização: consulta salva "weekly_sales" v1.0.0 (dag_medallion.gold_sq_weekly_sales), atualizada em ...
+-- SELECT metric_time, channel, revenue, paid_rate FROM dag_medallion.gold_sq_weekly_sales ORDER BY 1, 2
+```
+
+- **Materialization** is opt-in (`materialize => true`): the result is stored in the Gold
+  table `dag_medallion.gold_sq_<name>`, registered in
+  `dag_semantic.saved_query_materializations` with the saved query version and a hash of
+  the SQL that produced it. The whole table is recomputed (a metric does not split by run
+  in general: `count_distinct`, `percentile`, `ratio`):
+  - by the telemetry refresh (`proc_refresh_global_telemetry`), that is after every
+    non-`BACKFILL` run and once at the end of a catchup. A failing refresh (a dropped
+    source, a data error) does not fail the run: it is kept in `last_error`, with a `WARNING`;
+  - by hand: `CALL conduit.refresh_saved_query(name)` (an error if it fails), or with no
+    name, all of them;
+  - by every semantic deploy, in the same transaction: a saved query whose version or
+    generated SQL changed (its own redeploy, or a metric/model it uses) is rematerialized.
+    The deploy also fails if a model or metric change breaks an active saved query (a
+    dimension it groups or filters by is gone). `conduit.validate_semantic` checks without
+    materializing.
+- **Query:** `conduit.metrics`, `metrics_rows` and `explain_metrics` read the Gold table
+  when the query matches a materialized saved query: the same metrics and the same
+  `group_by` (in any order: the columns and the row order follow the request), the same
+  `grain` and `fill_gaps`, and the same canonical `where`. A subset of the metrics or a
+  coarser grain is computed on the fly in this phase. The table is used only if the SQL the
+  compiler generates for the saved query today is the one that built it and its version is
+  the active one, so the result is the one computed on the fly as of the last refresh.
+  `explain_metrics` starts with a comment saying which materialization was used, or why a
+  matching one was not (`stale`); without a match the SQL is unchanged.
+- **Removal:** `materialize => false` in a redeploy, or `CALL conduit.drop_saved_query(name)`
+  (deactivates the version, keeping the history), drops the table. Table and column names
+  are validated names quoted with `%I`.
 
 ### Manifest
 
