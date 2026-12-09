@@ -607,20 +607,42 @@ BEGIN
 END;
 $$;
 
+-- fn_claim_node: o nó numa reivindicação: o system_identifier, ou 0 sem acesso ao
+-- pg_control (a coluna faz parte da chave e não aceita NULL)
+CREATE OR REPLACE FUNCTION dag_engine.fn_claim_node()
+RETURNS BIGINT LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN COALESCE((SELECT n.system_identifier FROM dag_engine.fn_node_identity() n), 0);
+END;
+$$;
+
+-- fn_claim_owner: a reivindicação dona de (DAG, data), a de menor (claimed_at,
+-- system_identifier) entre as dos nós (#104); NULLs se não há nenhuma. Determinística:
+-- depois que a replicação entrega as linhas, todo nó chega ao mesmo vencedor.
+CREATE OR REPLACE FUNCTION dag_engine.fn_claim_owner(p_dag_name TEXT, p_run_date DATE,
+    OUT system_identifier BIGINT, OUT claimed_at TIMESTAMP)
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    SELECT c.system_identifier, c.claimed_at INTO fn_claim_owner.system_identifier, fn_claim_owner.claimed_at
+    FROM dag_engine.run_claims c
+    WHERE c.dag_name = p_dag_name AND c.run_date = p_run_date
+    ORDER BY c.claimed_at, c.system_identifier
+    LIMIT 1;
+END;
+$$;
+
 -- fn_claim_conflict: NULL se (DAG, data) está livre ou é deste nó; senão, de quem é
 -- ("pertence ao nó N, reivindicada em T"), para compor as mensagens
 CREATE OR REPLACE FUNCTION dag_engine.fn_claim_conflict(p_dag_name TEXT, p_run_date DATE)
 RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    v_me BIGINT := (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n);
-    v_c  RECORD;
+    v_c RECORD := dag_engine.fn_claim_owner(p_dag_name, p_run_date);
 BEGIN
-    SELECT c.system_identifier, c.claimed_at INTO v_c
-    FROM dag_engine.run_claims c WHERE c.dag_name = p_dag_name AND c.run_date = p_run_date;
-    IF NOT FOUND OR v_c.system_identifier IS NOT DISTINCT FROM v_me THEN
+    IF v_c.system_identifier IS NULL OR v_c.system_identifier = dag_engine.fn_claim_node() THEN
         RETURN NULL;
     END IF;
-    RETURN format('pertence ao nó %s, reivindicada em %s', COALESCE(v_c.system_identifier::TEXT, '?'), v_c.claimed_at);
+    RETURN format('pertence ao nó %s, reivindicada em %s',
+                  COALESCE(NULLIF(v_c.system_identifier, 0)::TEXT, '?'), v_c.claimed_at);
 END;
 $$;
 
@@ -640,55 +662,57 @@ BEGIN
 END;
 $$;
 
--- fn_claim_acquire: reivindica (DAG, data) para este nó; recusa a reivindicação de
+-- fn_claim_acquire: reivindica (DAG, data) para este nó; recusa a data que já é de
 -- outro nó. Devolve quanto falta da janela de assentamento (zero sem janela, ou quando
 -- a reivindicação deste nó já é mais antiga que ela).
 CREATE OR REPLACE FUNCTION dag_engine.fn_claim_acquire(p_dag_name TEXT, p_run_date DATE)
 RETURNS INTERVAL LANGUAGE plpgsql AS $$
 DECLARE
-    v_me BIGINT := (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n);
+    v_me BIGINT := dag_engine.fn_claim_node();
     v_at TIMESTAMP;
 BEGIN
+    PERFORM dag_engine.fn_claim_assert_free(p_dag_name, p_run_date);
     INSERT INTO dag_engine.run_claims (dag_name, run_date, system_identifier)
     VALUES (p_dag_name, p_run_date, v_me)
-    ON CONFLICT (dag_name, run_date) DO NOTHING
-    RETURNING claimed_at INTO v_at;
-    IF v_at IS NULL THEN
-        PERFORM dag_engine.fn_claim_assert_free(p_dag_name, p_run_date);
-        SELECT c.claimed_at INTO v_at
-        FROM dag_engine.run_claims c WHERE c.dag_name = p_dag_name AND c.run_date = p_run_date;
-    END IF;
+    ON CONFLICT (dag_name, run_date, system_identifier) DO NOTHING;
+    SELECT c.claimed_at INTO v_at
+    FROM dag_engine.run_claims c
+    WHERE c.dag_name = p_dag_name AND c.run_date = p_run_date AND c.system_identifier = v_me;
     RETURN GREATEST(COALESCE(v_at + dag_engine.fn_claim_settle() - clock_timestamp()::TIMESTAMP, INTERVAL '0'),
                     INTERVAL '0');
 END;
 $$;
 
--- fn_claim_check: releitura no fim da janela de assentamento. Falha se a reivindicação
--- passou a outro nó (um conflito de replicação aplicado na janela) ou sumiu.
+-- fn_claim_check: releitura no fim da janela de assentamento. Falha se a data passou a
+-- outro nó (a reivindicação mais antiga dele chegou pela replicação na janela) ou se a
+-- deste nó sumiu.
 CREATE OR REPLACE FUNCTION dag_engine.fn_claim_check(p_dag_name TEXT, p_run_date DATE)
 RETURNS VOID LANGUAGE plpgsql STABLE AS $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM dag_engine.run_claims c WHERE c.dag_name = p_dag_name AND c.run_date = p_run_date) THEN
+    PERFORM dag_engine.fn_claim_assert_free(p_dag_name, p_run_date);
+    IF NOT EXISTS (SELECT 1 FROM dag_engine.run_claims c
+                   WHERE c.dag_name = p_dag_name AND c.run_date = p_run_date
+                     AND c.system_identifier = dag_engine.fn_claim_node()) THEN
         RAISE EXCEPTION 'pg_conduit: a reivindicação da run de % em % foi removida durante a janela de assentamento; a run não foi criada',
             p_dag_name, p_run_date
             USING ERRCODE = 'lock_not_available',
                   HINT = 'Alguém limpou a data (conduit.clear_run) enquanto ela assentava: rode de novo.';
     END IF;
-    PERFORM dag_engine.fn_claim_assert_free(p_dag_name, p_run_date);
 END;
 $$;
 
--- fn_claim_take: a reivindicação passa a este nó (recuperação de uma run órfã, que pode
--- ser de outro primário que caiu)
+-- fn_claim_take: a data passa a este nó (recuperação de uma run órfã, que pode ser de
+-- outro primário que caiu): as reivindicações dos outros nós saem, e a deste fica
 CREATE OR REPLACE FUNCTION dag_engine.fn_claim_take(p_dag_name TEXT, p_run_date DATE)
 RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    v_me BIGINT := dag_engine.fn_claim_node();
 BEGIN
-    INSERT INTO dag_engine.run_claims AS c (dag_name, run_date, system_identifier)
-    VALUES (p_dag_name, p_run_date, (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n))
-    ON CONFLICT (dag_name, run_date) DO UPDATE SET
-        system_identifier = EXCLUDED.system_identifier,
-        claimed_at        = EXCLUDED.claimed_at
-    WHERE c.system_identifier IS DISTINCT FROM EXCLUDED.system_identifier;
+    DELETE FROM dag_engine.run_claims c
+    WHERE c.dag_name = p_dag_name AND c.run_date = p_run_date AND c.system_identifier <> v_me;
+    INSERT INTO dag_engine.run_claims (dag_name, run_date, system_identifier)
+    VALUES (p_dag_name, p_run_date, v_me)
+    ON CONFLICT (dag_name, run_date, system_identifier) DO NOTHING;
 END;
 $$;
 
@@ -758,18 +782,17 @@ BEGIN
             USING ERRCODE = 'lock_not_available',
                   HINT = 'A run começou noutra era do cluster: retome-a no primário atual.';
     END IF;
-    -- Reivindicação (#103): um conflito de replicação aplicado depois da janela de
-    -- assentamento pode dar a data a outro primário; a run passa a ser dele. Run sem
+    -- Reivindicação (#103): uma reivindicação mais antiga de outro primário, chegada
+    -- depois da janela de assentamento, dá a data a ele; a run passa a ser dele. Run sem
     -- reivindicação (criada antes do #103): segue.
-    SELECT c.system_identifier, r.dag_name, r.run_date INTO v_c
-    FROM dag_engine.dag_runs r
-    JOIN dag_engine.run_claims c ON c.dag_name = r.dag_name AND c.run_date = r.run_date
+    SELECT o.system_identifier, r.dag_name, r.run_date INTO v_c
+    FROM dag_engine.dag_runs r, dag_engine.fn_claim_owner(r.dag_name, r.run_date) o
     WHERE r.run_id = p_run_id;
-    IF FOUND AND v_c.system_identifier IS DISTINCT FROM v_me.system_identifier THEN
+    IF v_c.system_identifier IS NOT NULL AND v_c.system_identifier <> dag_engine.fn_claim_node() THEN
         RAISE EXCEPTION 'pg_conduit: a reivindicação da run % (% em %) passou ao nó %; o coordenador para',
-            p_run_id, v_c.dag_name, v_c.run_date, COALESCE(v_c.system_identifier::TEXT, '?')
+            p_run_id, v_c.dag_name, v_c.run_date, COALESCE(NULLIF(v_c.system_identifier, 0)::TEXT, '?')
             USING ERRCODE = 'lock_not_available',
-                  HINT = 'Um conflito de replicação deu a data a outro primário (conduit.run_claims): a run é dele.';
+                  HINT = 'A reivindicação mais antiga de outro primário ficou com a data (conduit.run_claims): a run é dele.';
     END IF;
     IF v_l.expires_at - clock_timestamp()::TIMESTAMP < v_ttl / 2 THEN
         UPDATE dag_engine.coordinator_lease
@@ -834,9 +857,8 @@ BEGIN
         LEFT JOIN dag_engine.coordinator_lease l ON l.run_id = r.run_id
         WHERE r.status = 'RUNNING'
           -- A data passou a outro nó (#103): a run perdeu a reivindicação e não é retomada
-          AND NOT EXISTS (SELECT 1 FROM dag_engine.run_claims c
-                          WHERE c.dag_name = r.dag_name AND c.run_date = r.run_date
-                            AND c.system_identifier IS DISTINCT FROM r.coordinator_system_identifier)
+          AND NOT EXISTS (SELECT 1 FROM dag_engine.fn_claim_owner(r.dag_name, r.run_date) o
+                          WHERE o.system_identifier <> COALESCE(r.coordinator_system_identifier, 0))
     ) x
     WHERE x.reason IS NOT NULL
     ORDER BY x.run_date, x.run_id;

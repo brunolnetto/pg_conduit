@@ -8,6 +8,9 @@ on:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read   # baixar o artefato de tempos do main (orçamento de tempo, #119)
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +29,8 @@ jobs:
     env:
       PGPASSWORD: conduit
       PSQL: psql -h localhost -p 5432 -U conduit -d conduit
+      # tests/run.sh grava aqui o tempo de cada arquivo de teste (#119)
+      TIMINGS_JSON: ${{ github.workspace }}/test_timings.json
     steps:
       - uses: actions/checkout@v7
       - name: Install psql client
@@ -39,6 +44,41 @@ jobs:
         run: |
           grep -B1 -A8 "❌" validation_log.txt | head -n 200
           tail -n 60 validation_log.txt
+      # Orçamento de tempo (#119): o PG 16 publica os tempos por arquivo; num PR, compara
+      # com o último artefato do main. Um arquivo mais lento que o main em mais de
+      # TIMING_WARN_PCT% e TIMING_WARN_SECONDS s gera ::warning; acima de TIMING_FAIL_PCT%
+      # e TIMING_FAIL_SECONDS s, ou a suíte acima de TIMING_TOTAL_BUDGET s, falha. Os
+      # limites podem ser trocados por variáveis do repositório (vars.*).
+      - name: Upload test timings
+        if: success() && matrix.postgres == '16'
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-timings
+          path: test_timings.json
+          retention-days: 90
+      - name: Test time budget (compare with main)
+        if: success() && matrix.postgres == '16' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIMING_WARN_PCT: ${{ vars.TIMING_WARN_PCT || '50' }}
+          TIMING_WARN_SECONDS: ${{ vars.TIMING_WARN_SECONDS || '5' }}
+          TIMING_FAIL_PCT: ${{ vars.TIMING_FAIL_PCT || '200' }}
+          TIMING_FAIL_SECONDS: ${{ vars.TIMING_FAIL_SECONDS || '30' }}
+          TIMING_TOTAL_BUDGET: ${{ vars.TIMING_TOTAL_BUDGET || '360' }}
+        run: |
+          base="$RUNNER_TEMP/base_timings"; mkdir -p "$base"
+          # Artefato mais recente de um push no main deste repositório (não de forks)
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=test-timings&per_page=50" \
+                 --jq '[.artifacts[] | select(.expired | not)
+                        | select(.workflow_run.head_branch == "main"
+                                 and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].id // empty') || id=""
+          if [[ -n "$id" ]] && gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$base/a.zip" \
+             && unzip -q -o "$base/a.zip" -d "$base"; then
+            echo "base: artefato $id do main"
+          else
+            echo "sem artefato de tempos do main: só o orçamento da suíte é verificado"
+          fi
+          python3 scripts/compare_timings.py "$base/test_timings.json" "$TIMINGS_JSON"
 
   # Primário + hot standby (#74): na réplica, escrita falha com a mensagem do
   # pg_conduit, leitura funciona e conduit.diagnose informa a defasagem.
@@ -83,6 +123,19 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - name: Orchestrator cluster + remote cluster
         run: PG_IMAGE=postgres:16 ./ci/topologies/clusters.sh
+
+  # Multi-primário (#104, #76): dois nós Spock (pgEdge) com replicação bidirecional;
+  # deploy no nó de controle, IDs intercalados, a mesma data nos dois nós (uma run só),
+  # classificação de erro e job agendado sem conflito. Opcional: imagem externa e custo.
+  multimaster:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Two Spock nodes
+        run: SPOCK_IMAGE=ghcr.io/pgedge/pgedge-postgres:16.16-spock5.0.15-standard-1 ./ci/topologies/multimaster.sh
 
   # Extensão (#50): make install, a suíte inteira contra CREATE EXTENSION (com DROP
   # EXTENSION no fim), upgrade de versão anterior + pg_dump/restore, e o pacote do PGXN
