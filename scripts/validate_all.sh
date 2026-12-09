@@ -6,7 +6,7 @@
 #   2. Aplica pg_conduit.sql (duas vezes: valida idempotência)
 #   3. Executa cada exemplo a partir do raw (examples/*/run_all.sql)
 #   4. conduit.diagnose (Markdown no log) no orquestrador de cada domínio
-#   5. Checa invariantes (runs, tasks, workers, versões, camadas derivadas)
+#   5. Checa invariantes (runs, tasks, workers, versões, camadas derivadas, consultas salvas)
 #   6. Suíte de testes do motor com cobertura (tests/run.sh, banco próprio)
 #
 # Por padrão fala com o container do docker-compose. Para outro servidor:
@@ -165,6 +165,18 @@ BEGIN
         EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s)', v_check) INTO v_has;
         IF NOT v_has THEN
             RAISE EXCEPTION 'Camada derivada vazia: %', v_check;
+        END IF;
+    END LOOP;
+
+    -- Camada semântica (tour/semantic.sql de cada domínio): a consulta salva de cada um
+    -- está materializada e em dia depois das runs dos três domínios
+    FOR v_check IN SELECT unnest(ARRAY[
+        'varejo_receita_semanal', 'saude_alocacao_por_diagnostico', 'social_interesse_por_genero'])
+    LOOP
+        SELECT EXISTS (SELECT 1 FROM conduit.semantic_saved_queries
+                       WHERE name = v_check AND status = 'fresh' AND row_count > 0) INTO v_has;
+        IF NOT v_has THEN
+            RAISE EXCEPTION 'Consulta salva % não materializada ou desatualizada', v_check;
         END IF;
     END LOOP;
     RAISE NOTICE 'invariantes OK';

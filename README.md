@@ -93,7 +93,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   │   ├── executar.sql        # Runs and backfill through the orchestrator
 │   │   ├── analise/            # Read-only queries per DAG + verificacoes.sql (assertions)
 │   │   └── run_all.sql         # setup → procedures → dags → executar → analise
-│   ├── varejo/                 # Retail DW (each domain ends with a tour/ of engine features)
+│   ├── varejo/                 # Retail DW (each domain ends with a tour/ of engine features and its semantic layer)
 │   ├── saude/                  # Multi-valued fact allocation (bridge vs arrays)
 │   ├── social/                 # Social network as a graph + recommendations
 │   └── run_all.sql             # All three domains
@@ -788,6 +788,27 @@ SELECT * FROM conduit.metrics_rows(ARRAY['engine_execution_p95_ms'], ARRAY['task
     function declares `numeric`) is refused when the queries are compiled, naming the
     metric, the function and both types, and the whole deploy is rolled back. User metrics
     declare no type and are not checked.
+
+#### Semantic layer in the examples
+
+Each example domain ends its tour with `examples/<domain>/tour/semantic.sql` (phase 5 of
+#71): semantic models over the tables its DAGs produce, metrics, `conduit.metrics` and
+`metrics_rows`, `explain_metrics` and a materialized saved query, checked against the raw
+seed at the end. `scripts/validate_all.sh` runs them on a clean database and requires each
+saved query to be materialized and `fresh`.
+
+| Domain | Models over | Metrics | Saved query (materialized) |
+|---|---|---|---|
+| `varejo` | `varejo.fato_vendas`, the customer SCD2 (segment on the day of the sale), the product SCD3, the purchase activity fact | revenue, number of sales, average ticket (`ratio`), active customers (`count_distinct`), revenue per active customer (`derived`, two models), month-to-date revenue (`cumulative`) | `varejo_receita_semanal`: revenue, average ticket and active customers by segment and week |
+| `saude` | `saude.alocacao_bridge`, `saude.alocacao_array`, the consultation fact, the diagnosis dimension (joined by the `diagnostico` entity) | allocated value via bridge and via arrays, their difference (`derived`), allocated ÷ consultation value (`ratio`) | `saude_alocacao_por_diagnostico`: bridge × array by diagnosis |
+| `social` | `social.grafo_arestas`, `social.grafo_vertices` (as edge origin and as destination), `social.recomendacoes_amigos` | readings, recommendations, average rating, recommendation rate (`derived`), cumulative readings; interested readers and catalog books by genre | `social_interesse_por_genero`: interested readers and books by genre |
+
+The `varejo` tour also queries the `engine_*` metrics of its own DAGs (runs, success rate,
+executions, p95) and a user metric over an engine measure (`varejo_runs_orquestrador`,
+runs of the orchestrator) in the same `conduit.metrics` call as the revenue: one API for
+business and operations. In `social` a book has several genres, so readings by genre
+would count a reading once per genre: the tour shows the engine refusing that query
+(fanout) and keeps genre-level metrics to the facts with one genre per row.
 
 ### Manifest
 
