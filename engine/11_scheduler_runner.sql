@@ -526,6 +526,116 @@ RETURNS INTERVAL LANGUAGE sql STABLE AS $$
     SELECT COALESCE(NULLIF(current_setting('dag_engine.lease_ttl', true), ''), '30 seconds')::INTERVAL;
 $$;
 
+-- 9.10d2 Reivindicação de run por chave natural (#103, multi-primário #76)
+-- O lease protege uma run que já existe; entre primários, duas sessões criariam duas
+-- runs da mesma data (run_id intercalados, #101, não colidem). A reivindicação em
+-- dag_engine.run_claims, replicada, dá cada (DAG, data) a um nó.
+--
+-- fn_claim_settle: janela de assentamento. O GUC dag_engine.claim_settle, quando
+-- definido, vale sempre (0 desliga; testes usam um valor curto); sem ele, 2 s com
+-- multi-primário (node_count > 1 em dag_engine.node_config, conduit.configure_node) e
+-- zero num nó só: o caso comum não espera. A janela precisa passar o atraso de
+-- replicação entre os primários.
+CREATE OR REPLACE FUNCTION dag_engine.fn_claim_settle()
+RETURNS INTERVAL LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_guc TEXT := NULLIF(current_setting('dag_engine.claim_settle', true), '');
+BEGIN
+    IF v_guc IS NOT NULL THEN
+        RETURN v_guc::INTERVAL;
+    END IF;
+    IF EXISTS (SELECT 1 FROM dag_engine.node_config c WHERE c.node_count > 1) THEN
+        RETURN INTERVAL '2 seconds';
+    END IF;
+    RETURN INTERVAL '0';
+END;
+$$;
+
+-- fn_claim_conflict: NULL se (DAG, data) está livre ou é deste nó; senão, de quem é
+-- ("pertence ao nó N, reivindicada em T"), para compor as mensagens
+CREATE OR REPLACE FUNCTION dag_engine.fn_claim_conflict(p_dag_name TEXT, p_run_date DATE)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_me BIGINT := (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n);
+    v_c  RECORD;
+BEGIN
+    SELECT c.system_identifier, c.claimed_at INTO v_c
+    FROM dag_engine.run_claims c WHERE c.dag_name = p_dag_name AND c.run_date = p_run_date;
+    IF NOT FOUND OR v_c.system_identifier IS NOT DISTINCT FROM v_me THEN
+        RETURN NULL;
+    END IF;
+    RETURN format('pertence ao nó %s, reivindicada em %s', COALESCE(v_c.system_identifier::TEXT, '?'), v_c.claimed_at);
+END;
+$$;
+
+-- fn_claim_assert_free: erro claro se (DAG, data) é de outro nó
+CREATE OR REPLACE FUNCTION dag_engine.fn_claim_assert_free(p_dag_name TEXT, p_run_date DATE)
+RETURNS VOID LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_conflict TEXT := dag_engine.fn_claim_conflict(p_dag_name, p_run_date);
+BEGIN
+    IF v_conflict IS NOT NULL THEN
+        RAISE EXCEPTION 'pg_conduit: a run de % em % %', p_dag_name, p_run_date, v_conflict
+            USING ERRCODE = 'lock_not_available',
+                  HINT = format('Outro primário criou (ou está criando) esta run: veja conduit.run_claims. '
+                             || 'Se aquele nó não existe mais, CALL conduit.clear_run(%L, %L) libera a data.',
+                                p_dag_name, p_run_date);
+    END IF;
+END;
+$$;
+
+-- fn_claim_acquire: reivindica (DAG, data) para este nó; recusa a reivindicação de
+-- outro nó. Devolve quanto falta da janela de assentamento (zero sem janela, ou quando
+-- a reivindicação deste nó já é mais antiga que ela).
+CREATE OR REPLACE FUNCTION dag_engine.fn_claim_acquire(p_dag_name TEXT, p_run_date DATE)
+RETURNS INTERVAL LANGUAGE plpgsql AS $$
+DECLARE
+    v_me BIGINT := (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n);
+    v_at TIMESTAMP;
+BEGIN
+    INSERT INTO dag_engine.run_claims (dag_name, run_date, system_identifier)
+    VALUES (p_dag_name, p_run_date, v_me)
+    ON CONFLICT (dag_name, run_date) DO NOTHING
+    RETURNING claimed_at INTO v_at;
+    IF v_at IS NULL THEN
+        PERFORM dag_engine.fn_claim_assert_free(p_dag_name, p_run_date);
+        SELECT c.claimed_at INTO v_at
+        FROM dag_engine.run_claims c WHERE c.dag_name = p_dag_name AND c.run_date = p_run_date;
+    END IF;
+    RETURN GREATEST(COALESCE(v_at + dag_engine.fn_claim_settle() - clock_timestamp()::TIMESTAMP, INTERVAL '0'),
+                    INTERVAL '0');
+END;
+$$;
+
+-- fn_claim_check: releitura no fim da janela de assentamento. Falha se a reivindicação
+-- passou a outro nó (um conflito de replicação aplicado na janela) ou sumiu.
+CREATE OR REPLACE FUNCTION dag_engine.fn_claim_check(p_dag_name TEXT, p_run_date DATE)
+RETURNS VOID LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM dag_engine.run_claims c WHERE c.dag_name = p_dag_name AND c.run_date = p_run_date) THEN
+        RAISE EXCEPTION 'pg_conduit: a reivindicação da run de % em % foi removida durante a janela de assentamento; a run não foi criada',
+            p_dag_name, p_run_date
+            USING ERRCODE = 'lock_not_available',
+                  HINT = 'Alguém limpou a data (conduit.clear_run) enquanto ela assentava: rode de novo.';
+    END IF;
+    PERFORM dag_engine.fn_claim_assert_free(p_dag_name, p_run_date);
+END;
+$$;
+
+-- fn_claim_take: a reivindicação passa a este nó (recuperação de uma run órfã, que pode
+-- ser de outro primário que caiu)
+CREATE OR REPLACE FUNCTION dag_engine.fn_claim_take(p_dag_name TEXT, p_run_date DATE)
+RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO dag_engine.run_claims AS c (dag_name, run_date, system_identifier)
+    VALUES (p_dag_name, p_run_date, (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n))
+    ON CONFLICT (dag_name, run_date) DO UPDATE SET
+        system_identifier = EXCLUDED.system_identifier,
+        claimed_at        = EXCLUDED.claimed_at
+    WHERE c.system_identifier IS DISTINCT FROM EXCLUDED.system_identifier;
+END;
+$$;
+
 -- fn_lease_acquire: torna esta sessão a coordenadora da run. Assume um lease vencido
 -- (o dono anterior morreu ou travou) e renova o próprio; recusa, com erro, o lease
 -- válido de outro coordenador. p_force assume mesmo assim (recuperação explícita).
@@ -573,6 +683,7 @@ RETURNS BOOLEAN LANGUAGE plpgsql AS $$
 DECLARE
     v_me  RECORD := dag_engine.fn_node_identity();
     v_l   RECORD;
+    v_c   RECORD;
     v_ttl INTERVAL := dag_engine.fn_lease_ttl();
 BEGIN
     SELECT * INTO v_l FROM dag_engine.coordinator_lease WHERE run_id = p_run_id;
@@ -590,6 +701,19 @@ BEGIN
             v_l.timeline, v_me.timeline, p_run_id
             USING ERRCODE = 'lock_not_available',
                   HINT = 'A run começou noutra era do cluster: retome-a no primário atual.';
+    END IF;
+    -- Reivindicação (#103): um conflito de replicação aplicado depois da janela de
+    -- assentamento pode dar a data a outro primário; a run passa a ser dele. Run sem
+    -- reivindicação (criada antes do #103): segue.
+    SELECT c.system_identifier, r.dag_name, r.run_date INTO v_c
+    FROM dag_engine.dag_runs r
+    JOIN dag_engine.run_claims c ON c.dag_name = r.dag_name AND c.run_date = r.run_date
+    WHERE r.run_id = p_run_id;
+    IF FOUND AND v_c.system_identifier IS DISTINCT FROM v_me.system_identifier THEN
+        RAISE EXCEPTION 'pg_conduit: a reivindicação da run % (% em %) passou ao nó %; o coordenador para',
+            p_run_id, v_c.dag_name, v_c.run_date, COALESCE(v_c.system_identifier::TEXT, '?')
+            USING ERRCODE = 'lock_not_available',
+                  HINT = 'Um conflito de replicação deu a data a outro primário (conduit.run_claims): a run é dele.';
     END IF;
     IF v_l.expires_at - clock_timestamp()::TIMESTAMP < v_ttl / 2 THEN
         UPDATE dag_engine.coordinator_lease
@@ -636,6 +760,10 @@ BEGIN
         FROM dag_engine.dag_runs r
         LEFT JOIN dag_engine.coordinator_lease l ON l.run_id = r.run_id
         WHERE r.status = 'RUNNING'
+          -- A data passou a outro nó (#103): a run perdeu a reivindicação e não é retomada
+          AND NOT EXISTS (SELECT 1 FROM dag_engine.run_claims c
+                          WHERE c.dag_name = r.dag_name AND c.run_date = r.run_date
+                            AND c.system_identifier IS DISTINCT FROM r.coordinator_system_identifier)
     ) x
     WHERE x.reason IS NOT NULL
     ORDER BY x.run_date, x.run_id;
@@ -660,6 +788,8 @@ BEGIN
     SELECT * INTO v_run FROM dag_engine.dag_runs WHERE run_id = p_run_id;
     SELECT * INTO v_old FROM dag_engine.coordinator_lease WHERE run_id = p_run_id;
     PERFORM dag_engine.fn_lease_acquire(p_run_id, TRUE);
+    -- A data passa a este nó (#103): a órfã pode ser de outro primário que caiu
+    PERFORM dag_engine.fn_claim_take(v_run.dag_name, v_run.run_date);
 
     BEGIN
         PERFORM pg_terminate_backend(a.pid) FROM pg_stat_activity a
@@ -757,6 +887,8 @@ DECLARE
     v_me            RECORD;
     v_resume        BOOLEAN := FALSE;
     v_reason        TEXT;
+    v_source        TEXT;
+    v_settle        INTERVAL;
 BEGIN
     PERFORM dag_engine.fn_assert_not_in_transaction('proc_run_dag');
     -- Pool de uma run que abortou com erro nesta sessão: não serve a ninguém
@@ -783,6 +915,27 @@ BEGIN
     END IF;
 
     v_me := dag_engine.fn_node_identity();
+    -- Origem da run (#91), lida antes da janela de assentamento: o COMMIT dela descarta
+    -- o GUC local à transação (set_config(..., true) de conduit.run e catchup)
+    v_source := dag_engine.fn_trigger_source(p_run_type);
+
+    -- Reivindicação (#103): a run nova reivindica (DAG, data) para este nó antes de
+    -- existir, e a reivindicação de outro nó é recusada. Com janela de assentamento
+    -- (multi-primário), a reivindicação é commitada (e replicada), o coordenador espera
+    -- e a relê: só cria a run, e despacha, se continuar dono. Uma run que já existe
+    -- (retomada, ou já feita) segue o caminho de antes.
+    IF NOT EXISTS (SELECT 1 FROM dag_engine.dag_runs r WHERE r.dag_name = p_dag_name AND r.run_date = p_data) THEN
+        v_settle := dag_engine.fn_claim_acquire(p_dag_name, p_data);
+        IF v_settle > INTERVAL '0' THEN
+            COMMIT;
+            IF p_verbose THEN
+                RAISE NOTICE '⏳ Reivindicação de % em %: janela de assentamento de %', p_dag_name, p_data, v_settle;
+            END IF;
+            PERFORM pg_sleep(EXTRACT(EPOCH FROM v_settle));
+            PERFORM dag_engine.fn_claim_check(p_dag_name, p_data);
+        END IF;
+    END IF;
+
     BEGIN
         -- conduit.parent_run_id: definido por conduit.trigger_dag na sessão que roda o
         -- filho, para a run já nascer ligada ao orquestrador (conduit.prev_run_date de
@@ -793,7 +946,7 @@ BEGIN
         VALUES (p_dag_name, p_data, p_run_type, v_version_id,
                 NULLIF(current_setting('conduit.parent_run_id', true), '')::INT,
                 v_me.system_identifier, v_me.timeline, inet_server_addr(), pg_backend_pid(),
-                dag_engine.fn_trigger_source(p_run_type))
+                v_source)
         RETURNING run_id INTO v_run_id;
     EXCEPTION WHEN unique_violation THEN
         v_resume := TRUE;
@@ -1058,6 +1211,13 @@ BEGIN
     SELECT run_id INTO v_run_id FROM dag_engine.dag_runs
     WHERE dag_name = p_dag_name AND run_date = p_date;
     IF NOT FOUND THEN
+        -- Reivindicação sem run (#103): de outro nó cuja run não chegou aqui, ou que caiu
+        -- antes de criá-la. Limpar a data a libera.
+        DELETE FROM dag_engine.run_claims WHERE dag_name = p_dag_name AND run_date = p_date;
+        IF FOUND THEN
+            IF p_verbose THEN RAISE NOTICE '🗑️ Reivindicação de % em % removida. Data livre.', p_dag_name, p_date; END IF;
+            RETURN;
+        END IF;
         RAISE EXCEPTION 'Nenhuma execução encontrada para o DAG "%" na data %', p_dag_name, p_date;
     END IF;
 
@@ -1089,6 +1249,7 @@ BEGIN
     DELETE FROM dag_engine.state_transitions WHERE run_id = v_run_id;
     DELETE FROM dag_engine.task_instances     WHERE run_id = v_run_id;
     DELETE FROM dag_engine.dag_runs           WHERE run_id = v_run_id;
+    DELETE FROM dag_engine.run_claims         WHERE dag_name = p_dag_name AND run_date = p_date;   -- #103
 
     IF p_verbose THEN RAISE NOTICE '🗑️ Run de % limpada. Pronto para re-execução.', p_date; END IF;
 END;
@@ -1145,6 +1306,7 @@ BEGIN
     DELETE FROM dag_engine.state_transitions WHERE run_id = ANY(v_runs);
     DELETE FROM dag_engine.task_instances    WHERE run_id = ANY(v_runs);
     DELETE FROM dag_engine.dag_runs          WHERE dag_name = p_dag_name;
+    DELETE FROM dag_engine.run_claims        WHERE dag_name = p_dag_name;   -- #103
     UPDATE dag_engine.dag_versions SET parent_version = NULL WHERE dag_name = p_dag_name;
     DELETE FROM dag_engine.dag_versions      WHERE dag_name = p_dag_name;
     DELETE FROM dag_engine.tasks             WHERE dag_name = p_dag_name;
