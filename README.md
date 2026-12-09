@@ -317,10 +317,11 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
 | `conduit.quality(dag_name)` | the data quality cube: one row per run × table × check × attempt, with version, date, table layer, severity, pass/warn/fail, failing rows and pass rates accumulated up to that run, see [Data quality cube](#data-quality-cube) |
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
+| `conduit.occupancy(dag_name, from_ts, to_ts, grain DEFAULT '1 minute')` | the occupancy cube: per interval of the grain, tasks running and queued (mean and peak), worker occupancy, time with a queue and time with a queue and no free slot; intervals with no activity show zero, see [Occupancy cube](#occupancy-cube) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
 `task_performance`, `diff_versions(dag_name)`, `version_impact`, `concurrency`, `audit_trail`, `throughput`, `reliability`,
-`health_history`, `anomalies`, `alerts`, `executions`, `quality`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
+`health_history`, `anomalies`, `alerts`, `executions`, `quality`, `occupancy`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
 triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
 ### Execution cube
@@ -384,6 +385,42 @@ FROM conduit.quality('daily') GROUP BY run_date, layer ORDER BY run_date, layer;
 with its accumulated rates, lowest pass rate first.
 `dag_semantic.vw_master` and `dag_semantic.dashboard_config` were removed: the cube replaces
 the first, and nothing read the second.
+
+### Occupancy cube
+
+`conduit.occupancy(dag_name, from_ts, to_ts, grain)` reads `dag_medallion.gold_occupancy_cube`,
+a periodic snapshot rebuilt from `dag_engine.state_transitions`: one row per minute × DAG
+with activity. Use it to size workers and to place schedules.
+
+- **Running:** a task from the moment it enters RUNNING until it leaves it (a task still
+  RUNNING counts up to the end of the loaded window; a finished run closes what it left open).
+- **Queued:** PENDING and ready to dispatch: its dependencies already in SUCCESS and, for a
+  retry, the retry delay elapsed. Waiting for a dependency or for the retry delay is not a queue.
+- **Measures per interval:** running and queued tasks, mean (task-seconds / interval
+  length) and peak; worker occupancy (`occupancy_pct`, mean running / `worker_slots`);
+  `queued_seconds`, the time with a queue; and `saturated_seconds`, the time with a queue
+  while the tasks running in the cluster, of any DAG, fill every slot. Overlapping runs of
+  a DAG add up.
+- **Slots:** the `dag_engine.worker_slots` GUC; without it, `max_connections -
+  superuser_reserved_connections` (the engine does not cap parallelism: each task is a
+  `dblink` session). The value at load time is kept on the row.
+- **Grain:** a multiple of 1 minute (default `'1 minute'`), aligned to midnight; the first
+  interval contains `from_ts`. Coarser grains average the minutes, take the highest peak
+  and add the times. An interval with no activity shows zero.
+- **Load:** incremental, in the global refresh after each run (and at the end of a
+  catchup): from a watermark up to the last closed minute, with one minute of slack, so only
+  new intervals. `CALL dag_medallion.proc_upsert_occupancy_cube(from_ts, to_ts)` reloads a
+  window from the transitions that still exist.
+- **`clear_run`** loads the closed minutes before deleting the run's transitions and keeps
+  the past occupancy (the workers were busy; a new execution of that date lands on other
+  minutes). `reset_dag` deletes the DAG's rows. `state_transitions` is UNLOGGED: the cube is
+  the copy that survives a crash.
+
+```sql
+-- peak and mean running tasks per hour over the last day, with the time spent queued with no free slot
+SELECT dag_name, bucket_start, running_avg, running_peak, occupancy_pct, saturated_seconds
+FROM conduit.occupancy('daily', now()::timestamp - interval '1 day', now()::timestamp, '1 hour');
+```
 
 ### Manifest
 
