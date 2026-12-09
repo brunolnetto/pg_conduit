@@ -95,6 +95,22 @@ echo "  ℹ seções indisponíveis na réplica: $($P_STB -c "SELECT conduit.dia
 check "diagnose markdown marca as seções indisponíveis" "indisponível nesta réplica" \
     "$($P_STB -c "SELECT conduit.diagnose('rp_dag', 'markdown')" 2>&1)"
 
+# #133: task_performance responde com as runs já carregadas no cubo de execução (o ramo
+# vivo, task_instances, sai da consulta no planejamento), avisa por NOTICE, e o diagnose a
+# lista em node.partial_sections. version_performance lê dag_runs, não conduit.runs.
+check_eq "task_performance na réplica UNLOGGED: as runs do cubo, sem erro" "rp_dag|load|1" \
+    "$($P_STB -c "SELECT dag_name || '|' || task_name || '|' || runs FROM conduit.task_performance('rp_dag')" 2>&1)"
+check "task_performance avisa que o resultado é parcial" "réplica com o estado transitório UNLOGGED" \
+    "$(PGOPTIONS='-c client_min_messages=notice' $P_STB -c "SELECT count(*) FROM conduit.task_performance('rp_dag')" 2>&1)"
+check_eq "diagnose: task_performance parcial (com as linhas), não indisponível" '["task_performance"]|false|1' \
+    "$($P_STB -c "SELECT (d#>>'{node,partial_sections}') || '|' || (d#>'{node,unavailable_sections}' ? 'task_performance')::TEXT
+                         || '|' || jsonb_array_length(d->'task_performance')
+                  FROM conduit.diagnose('rp_dag') d" 2>&1)"
+check "diagnose markdown marca a seção parcial" "parcial nesta réplica" \
+    "$($P_STB -c "SELECT conduit.diagnose('rp_dag', 'markdown')" 2>&1)"
+check_eq "version_performance na réplica UNLOGGED" "1|100.0" \
+    "$($P_STB -c "SELECT runs || '|' || success_rate FROM conduit.version_performance('rp_dag')" 2>&1)"
+
 check "mermaid (sem tabelas temporárias)" "graph LR" "$($P_STB -c "SELECT conduit.mermaid('rp_dag')" 2>&1)"
 check "mermaid com linhagem" "rp_out" "$($P_STB -c "SELECT dag_engine.fn_dag_to_mermaid('rp_dag', NULL, false, true, false)" 2>&1)"
 
@@ -123,6 +139,9 @@ for _ in $(seq 1 60); do
     sleep 1
 done
 check_eq "a réplica recebeu a run RUNNING com o lease" "RUNNING" "$seen"
+# #133: a run em andamento não está no cubo e task_instances não é legível aqui: sem linhas, sem erro
+check_eq "task_performance da run em andamento na réplica: vazio, sem erro" "0" \
+    "$($P_STB -c "SELECT count(*) FROM conduit.task_performance('rp_long')" 2>&1)"
 docker kill $PRI >/dev/null
 wait $BG 2>/dev/null || true
 $P_STB -c "SELECT pg_promote()" >/dev/null
