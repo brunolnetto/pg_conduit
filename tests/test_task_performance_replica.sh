@@ -91,8 +91,7 @@ grep -q "^tp:a=2,b=2$" <<<"$OUT" && pass "réplica UNLOGGED: task_performance s�
     || fail "réplica UNLOGGED: task_performance só com as runs do cubo" "$OUT"
 grep -qE "$NOTICE_RE" <<<"$OUT" && pass "réplica UNLOGGED: NOTICE avisa que o resultado é parcial" \
     || fail "réplica UNLOGGED: NOTICE avisa que o resultado é parcial" "$OUT"
-# #138: report, run_profile e anomalies também saem parciais
-grep -q '^parcial:\[.*"task_performance".*\]|indisponivel:\[\]|tp:2$' <<<"$OUT" \
+grep -q '^parcial:\["task_performance"\]|indisponivel:\[\]|tp:2$' <<<"$OUT" \
     && pass "réplica UNLOGGED: diagnose lista task_performance em node.partial_sections, com as linhas" \
     || fail "réplica UNLOGGED: diagnose lista task_performance em node.partial_sections, com as linhas" "$OUT"
 grep -q "^md:true$" <<<"$OUT" && pass "réplica UNLOGGED: o Markdown marca a seção como parcial" \
@@ -116,8 +115,8 @@ expect_value "vw_engine_task_runs_closed não cita task_instances; vw_engine_tas
             || (pg_get_viewdef('dag_semantic.vw_engine_task_runs') LIKE '%vw_engine_task_runs_closed%') || '|'
             || (pg_get_viewdef('dag_semantic.vw_engine_task_runs') LIKE '%task_instances%')"
 expect_value "fn_engine_durable_sql é idempotente e só troca a fonte viva" \
-    "FROM dag_semantic.vw_engine_task_runs_closed x, dag_semantic.vw_engine_task_run_execs y|true" \
-    "SELECT dag_semantic.fn_engine_durable_sql('FROM dag_semantic.vw_engine_task_runs x, dag_semantic.vw_engine_task_run_execs y')
+    "FROM dag_semantic.vw_engine_task_runs_closed x, dag_semantic.vw_engine_changes y|true" \
+    "SELECT dag_semantic.fn_engine_durable_sql('FROM dag_semantic.vw_engine_task_runs x, dag_semantic.vw_engine_changes y')
             || '|' || (dag_semantic.fn_engine_durable_sql(dag_semantic.fn_engine_durable_sql(sql)) = dag_semantic.fn_engine_durable_sql(sql))
      FROM dag_semantic.engine_queries WHERE name = 'task_performance'"
 expect_value "réplica UNLOGGED: version_impact igual ao do primário (só runs fechadas)" "t" \

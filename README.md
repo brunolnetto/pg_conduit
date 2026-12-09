@@ -300,7 +300,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Query | Returns |
 |---|---|
 | `conduit.dags` | one row per DAG: active version, schedule, task count, last run |
-| `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id`, `trigger_source` (reads the live task state: unavailable on a replica with the transient state UNLOGGED) |
+| `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id`, `trigger_source` (reads the live task state: unavailable on a replica with the transient state UNLOGGED, where `conduit.run_facts` has the runs already loaded) |
 | `conduit.remotes`, `conduit.remote_runs`, `conduit.federated_runs` | registered remote clusters (DSN masked); the remote child run each task triggered; the runs of this cluster and of every remote in one view, see [Orchestration across clusters](#orchestration-across-clusters) |
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
@@ -310,8 +310,8 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
 | `conduit.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
-| `conduit.report(dag_name)` | on-call summary of the latest run: status, failures, retries, SLA breaches, anomalies (on a replica with the transient state UNLOGGED, anomalies scored over the loaded runs only, with a `NOTICE`) |
-| `conduit.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly (on a replica with the transient state UNLOGGED, only runs already loaded into the fact table, with a `NOTICE`) |
+| `conduit.report(dag_name)` | on-call summary of the latest run: status, failures, retries, SLA breaches, anomalies (reads the live task state: unavailable on a replica with the transient state UNLOGGED) |
+| `conduit.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly (reads the live task state: unavailable on a replica with the transient state UNLOGGED) |
 | `conduit.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score (with the standard deviation of the duration) and label, from the final executions in the execution cube (`engine_execution_*` metrics) |
 | `conduit.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
 | `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations); finished runs from the execution cube, runs in progress from the live task state (on a replica with the transient state UNLOGGED, only the runs already in the cube, with a `NOTICE`) |
@@ -321,12 +321,12 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.table_layers` | tables with a registered layer or touched by active tasks: layer (NULL = not registered), tasks that write and read each one |
 | `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`, `quality`, `run_facts` (the 30 latest runs), `dora` (the last `dag_engine.analytics_window_days` days)); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
 | `conduit.version_impact(dag_name)` | per task and version, against the previous one: success rate, logical-task wall, p95, queue wait and an impact signal (finished INCREMENTAL runs only, from the execution cube) |
-| `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition (reads the live transitions: unavailable on a replica with the transient state UNLOGGED) |
-| `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, when an attempt fails (retry or final failure), its error (reads the live transitions: unavailable on a replica with the transient state UNLOGGED) |
+| `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition (reads the live task state: unavailable on a replica with the transient state UNLOGGED) |
+| `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, when an attempt fails (retry or final failure), its error (reads the live task state: unavailable on a replica with the transient state UNLOGGED) |
 | `conduit.throughput(dag_name)` | per day: tasks, success rate, wall, average parallelism, tasks per wall hour, 7-day average and day-over-day change |
 | `conduit.reliability(dag_name)` | weekly (against the previous 4 weeks) and monthly (× SLA) reliability, finished INCREMENTAL runs only (run cube: a run in progress is not counted) |
 | `conduit.health_history(dag_name)` | streaks of healthy/degraded days per task and version, with a 32-day bitmap on the current streak |
-| `conduit.anomalies(dag_name)` | out-of-normal durations (z-score) and volumes, and incidents classified by topology (on a replica with the transient state UNLOGGED, over the loaded runs only, with a `NOTICE`) |
+| `conduit.anomalies(dag_name)` | out-of-normal durations (z-score) and volumes, and incidents classified by topology (reads the live task state: unavailable on a replica with the transient state UNLOGGED) |
 | `conduit.alerts(dag_name)` | alerts fired: low health, SLA, continuous degradation |
 | `conduit.check_alerts()` | evaluates alert conditions now, logs and notifies on `dag_alerts`; returns how many fired (pg_cron runs it every 5 min) |
 | `conduit.schedules()` | the pg_cron job of each scheduled DAG and the alert job: schedule, scheduled/active, last execution |
@@ -745,7 +745,6 @@ percentiles, wall times and DORA figures are metrics. They are installed with th
 | `engine_runs` | `gold_run_cube` | `engine_run_count`, `engine_run_ok_count`, `engine_run_success_rate` (`conduit.reliability`), `engine_run_wall_ms`, `engine_run_wall_p95_ms`, `engine_run_parallelism`, `engine_run_critical_path_ms`, `engine_run_queue_ms` |
 | `engine_task_runs` | `dag_semantic.vw_engine_task_runs`: run × logical task, from `gold_execution_cube` (`vw_engine_task_runs_closed`), or from `task_instances` while the run is not in the cube yet (`is_open`); on a replica with the transient state UNLOGGED, the engine queries read only `vw_engine_task_runs_closed` | `engine_task_chunks`, `engine_task_ok_runs`, `engine_task_wall_ms`, `engine_task_wall_median_ms`, `engine_task_work_ms` (`conduit.task_performance`; the wall of `conduit.version_impact`) |
 | `engine_run_log` | `dag_engine.dag_runs` (every run, in progress included) | measures only |
-| `engine_task_executions`, `engine_task_run_execs` | `dag_semantic.vw_engine_task_executions`, `vw_engine_task_run_execs` (over `gold_execution_cube`) | `engine_task_success_rate`, `engine_task_p95_ms`, `engine_task_queue_wait_ms`, `engine_task_exec_wall_ms` (kept for compatibility) |
 | `engine_quality` | `gold_quality_cube` | `engine_contract_checks`, `engine_contract_pass_rate`, `engine_contract_failing_rows` |
 | `engine_occupancy` | `gold_occupancy_cube` | `engine_running_task_seconds`, `engine_queued_task_seconds`, `engine_saturated_seconds`, `engine_running_peak` |
 | `engine_changes` | `dag_semantic.vw_engine_changes` | `engine_deployments`, `engine_lead_time_median_ms`, `engine_change_failure_rate` (`conduit.dora`, `conduit.changes`) |
@@ -806,6 +805,19 @@ SELECT * FROM conduit.metrics_rows(ARRAY['engine_execution_p95_ms'], ARRAY['task
     function declares `numeric`) is refused when the queries are compiled, naming the
     metric, the function and both types, and the whole deploy is rolled back. User metrics
     declare no type and are not checked.
+- **Removed in 0.2.0.** The models `engine_task_executions` and `engine_task_run_execs`
+  (views `dag_semantic.vw_engine_task_executions` and `vw_engine_task_run_execs`) duplicated
+  `engine_executions` and `engine_task_runs` and are gone, with their metrics. Use instead:
+
+  | Removed | Use |
+  |---|---|
+  | `engine_task_executions`, `engine_task_ok_executions`, `engine_task_success_rate` | `engine_executions`, `engine_execution_ok`, `engine_execution_success_rate` |
+  | `engine_task_chunk_count`, `engine_task_p95_ms`, `engine_task_queue_wait_ms` | `engine_execution_tasks`, `engine_execution_p95_ms`, `engine_execution_queue_wait_ms` |
+  | `engine_task_exec_wall_ms`, `engine_task_exec_work_ms` | `engine_task_wall_ms`, `engine_task_work_ms` with `is_open = FALSE` |
+
+  The `engine_executions` metrics count the final attempt only, as before; its dimension
+  for the result is `outcome` (was `final_status`). In `engine_task_runs` the logical task
+  is `task_name` (was `logical_task_name`).
 
 #### Semantic layer in the examples
 
@@ -1879,16 +1891,14 @@ FROM conduit.run_claims;
   are left out), raises a `NOTICE` saying so, and is listed in `node.partial_sections` of
   `conduit.diagnose`; `conduit.version_impact` (finished runs only) gives the same result as
   on the primary. `conduit.version_performance` reads `dag_runs` and works there too.
-  `report`, `run_profile` and `anomalies` read the tasks through
-  `dag_engine.fn_task_instances`, which picks the source at run time: `task_instances` on the
-  primary (same result as before), and on such a replica the final attempt of each task of the
-  runs already loaded into `dag_medallion.fato_task_exec` (a run in progress, or finished but
-  not loaded yet, shows no rows in `run_profile` and is left out of the z-scores of `report`
-  and `anomalies`). Each raises a `NOTICE` and is listed in `node.partial_sections`.
-  `concurrency` and `audit_trail` read the live state transitions, which have no durable copy,
-  and stay unavailable there (listed in `node.unavailable_sections`); so does `conduit.runs`,
-  whose task counts come from `task_instances` (there, `conduit.run_facts(dag_name)` has the
-  runs already loaded into the run cube, with tasks by status). `CALL conduit.set_unlogged_state(false)` goes back.
+  `conduit.runs`, `report`, `run_profile`, `concurrency`, `audit_trail` and `anomalies` stay
+  unavailable there (`diagnose` lists the last five in `node.unavailable_sections`): they read
+  the live task state, and serving them from the cubes would cost on the primary (a per-run
+  function call or a per-transition counter). On such a replica, use the functions over the
+  cubes and the fact table instead: `conduit.run_facts` (runs with tasks by status),
+  `conduit.executions`, `conduit.health`, `conduit.throughput`, `conduit.reliability`,
+  `conduit.version_performance`, `conduit.version_impact` and `conduit.task_performance`.
+  `CALL conduit.set_unlogged_state(false)` goes back.
   Both rewrite the tables and refuse while a run is `RUNNING`. The choice is stored per node
   in `dag_engine.state_storage` and reapplied every time the engine is loaded
   (`pg_conduit.sql` or `ALTER EXTENSION UPDATE`). After a `pg_dump`/restore of the

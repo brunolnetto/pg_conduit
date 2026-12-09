@@ -60,63 +60,6 @@ EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
 END;
 $$;
 
--- O estado transitório (task_instances & cia.) pode ser lido neste nó? Não numa réplica
--- com as tabelas UNLOGGED (conduit.set_unlogged_state): o PostgreSQL recusa no
--- planejamento qualquer consulta que as referencie durante a recuperação. As consultas da
--- telemetria semântica usam então a forma durável, só com os cubos (#133), e as leituras
--- por task usam a fato (fn_task_instances, #138). Fica aqui, antes da primeira view que a
--- usa (v_task_health). dag_engine.test_as_replica = on simula a réplica (testes).
-CREATE OR REPLACE FUNCTION dag_engine.fn_live_state_readable()
-RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$
-BEGIN
-    RETURN NOT ((pg_is_in_recovery() OR current_setting('dag_engine.test_as_replica', true) IS NOT DISTINCT FROM 'on')
-                AND (SELECT c.relpersistence FROM pg_class c WHERE c.oid = 'dag_engine.task_instances'::regclass) = 'u');
-END;
-$$;
-COMMENT ON FUNCTION dag_engine.fn_live_state_readable() IS
-    'Falso numa réplica com o estado transitório UNLOGGED: as consultas da telemetria semântica leem só os cubos (#133) e as leituras por task, só a fato (#138).';
-
--- As tasks das runs (todas, ou as de p_run_id) para as leituras que respondem também numa
--- réplica (#138): run_profile e, por v_task_health, report e anomalies.
--- O PostgreSQL recusa no planejamento uma consulta que cite tabela UNLOGGED durante a
--- recuperação, mesmo com filtro constante; aqui a escolha é feita em tempo de execução, e
--- só o ramo executado é planejado. No primário (ou com o estado LOGGED), as linhas de
--- task_instances. Numa réplica com o estado UNLOGGED, a tentativa final de cada task das
--- runs já carregadas na fato (mesmos valores: a fato copia task_instances na carga); a run
--- em andamento, ou terminada à espera da carga, fica de fora (as rotinas públicas avisam
--- com dag_engine.fn_notice_cube_only).
-CREATE OR REPLACE FUNCTION dag_engine.fn_task_instances(p_run_id INT DEFAULT NULL)
-RETURNS TABLE (instance_id INT, run_id INT, task_name VARCHAR, status VARCHAR, attempt INT, start_ts TIMESTAMP,
-               end_ts TIMESTAMP, duration_ms NUMERIC, rows_processed BIGINT, error_text TEXT)
-LANGUAGE plpgsql STABLE AS $$
-BEGIN
-    IF dag_engine.fn_live_state_readable() THEN
-        IF p_run_id IS NULL THEN
-            RETURN QUERY SELECT ti.instance_id, ti.run_id, ti.task_name, ti.status, ti.attempt, ti.start_ts, ti.end_ts,
-                                ti.duration_ms, ti.rows_processed, ti.error_text
-                         FROM dag_engine.task_instances ti;
-        ELSE
-            RETURN QUERY SELECT ti.instance_id, ti.run_id, ti.task_name, ti.status, ti.attempt, ti.start_ts, ti.end_ts,
-                                ti.duration_ms, ti.rows_processed, ti.error_text
-                         FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id;
-        END IF;
-        RETURN;
-    END IF;
-    IF p_run_id IS NULL THEN
-        RETURN QUERY SELECT f.exec_sk, f.run_id, f.task_name, f.final_status, f.attempt, f.start_ts, f.end_ts,
-                            f.duration_ms, f.rows_processed, f.error_text
-                     FROM dag_medallion.fato_task_exec f WHERE f.is_final_attempt;
-    ELSE
-        RETURN QUERY SELECT f.exec_sk, f.run_id, f.task_name, f.final_status, f.attempt, f.start_ts, f.end_ts,
-                            f.duration_ms, f.rows_processed, f.error_text
-                     FROM dag_medallion.fato_task_exec f WHERE f.run_id = p_run_id AND f.is_final_attempt;
-    END IF;
-END;
-$$;
-COMMENT ON FUNCTION dag_engine.fn_task_instances(INT) IS
-    'Tasks das runs (todas ou as de uma run): task_instances; numa réplica com o estado transitório UNLOGGED, a tentativa '
-    'final de cada task das runs carregadas na fato (#138).';
-
 -- ==============================================================================
 -- NOVO: 4.2. VIEW DE ANOMALIAS E CRITICAL PATH (Health & Performance Z-Score)
 -- ==============================================================================
@@ -124,12 +67,10 @@ CREATE OR REPLACE VIEW dag_engine.v_task_health AS
 -- Estatística por (DAG, task): task_name só é único dentro do DAG (#28)
 WITH stats AS (
     SELECT
-        ti.task_name::VARCHAR(100) AS task_name, ti.run_id, ti.duration_ms, dr.dag_name,
+        ti.task_name, ti.run_id, ti.duration_ms, dr.dag_name,
         ROUND(AVG(ti.duration_ms)    OVER (PARTITION BY dr.dag_name, ti.task_name), 2) AS media_ms,
         ROUND(STDDEV(ti.duration_ms) OVER (PARTITION BY dr.dag_name, ti.task_name), 2) AS stddev_ms
-    -- fn_task_instances (#138): no primário, task_instances; numa réplica com o estado
-    -- UNLOGGED, as runs carregadas na fato (report e anomalies respondem lá)
-    FROM dag_engine.fn_task_instances() ti
+    FROM dag_engine.task_instances ti
     JOIN dag_engine.dag_runs dr ON dr.run_id = ti.run_id
     WHERE ti.status = 'SUCCESS'
 ),

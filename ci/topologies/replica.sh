@@ -103,8 +103,8 @@ check_eq "task_performance na réplica UNLOGGED: as runs do cubo, sem erro" "rp_
     "$($P_STB -c "SELECT dag_name || '|' || task_name || '|' || runs FROM conduit.task_performance('rp_dag')" 2>&1)"
 check "task_performance avisa que o resultado é parcial" "réplica com o estado transitório UNLOGGED" \
     "$(PGOPTIONS='-c client_min_messages=notice' $P_STB -c "SELECT count(*) FROM conduit.task_performance('rp_dag')" 2>&1)"
-check_eq "diagnose: task_performance parcial (com as linhas), não indisponível" 'true|false|1' \
-    "$($P_STB -c "SELECT (d#>'{node,partial_sections}' ? 'task_performance')::TEXT || '|' || (d#>'{node,unavailable_sections}' ? 'task_performance')::TEXT
+check_eq "diagnose: task_performance parcial (com as linhas), não indisponível" '["task_performance"]|false|1' \
+    "$($P_STB -c "SELECT (d#>>'{node,partial_sections}') || '|' || (d#>'{node,unavailable_sections}' ? 'task_performance')::TEXT
                          || '|' || jsonb_array_length(d->'task_performance')
                   FROM conduit.diagnose('rp_dag') d" 2>&1)"
 check_eq "diagnose: version_impact e version_performance disponíveis" "false|false|1|1" \
@@ -117,34 +117,23 @@ check "diagnose markdown marca a seção parcial" "parcial nesta réplica" \
 check_eq "version_performance na réplica UNLOGGED" "1|100.0" \
     "$($P_STB -c "SELECT runs || '|' || success_rate FROM conduit.version_performance('rp_dag')" 2>&1)"
 
-# #138: report, anomalies e run_profile leem dag_engine.fn_task_instances, que aqui devolve
-# a tentativa final de cada task das runs já carregadas na fato (sem citar task_instances
-# no texto das consultas), avisam por NOTICE e saem em node.partial_sections.
-# concurrency e audit_trail leem as transições vivas, sem cópia durável, e conduit.runs
-# segue lendo task_instances numa consulta só (sem custo no primário): indisponíveis.
-check "conduit.runs segue indisponível na réplica UNLOGGED" "cannot access temporary or unlogged relations during recovery" \
-    "$($P_STB -c "SELECT count(*) FROM conduit.runs" 2>&1)"
+# #138: as leituras que dependem do estado vivo ficam indisponíveis aqui, com o erro do
+# PostgreSQL (servi-las pelos cubos custaria no primário); diagnose as lista em
+# node.unavailable_sections. As funções sobre a fato e os cubos respondem.
+for q in "SELECT count(*) FROM conduit.runs" "SELECT count(*) FROM conduit.report('rp_dag')" \
+         "SELECT count(*) FROM conduit.anomalies('rp_dag')" "SELECT count(*) FROM conduit.run_profile('rp_dag')" \
+         "SELECT count(*) FROM conduit.concurrency('rp_dag')" "SELECT count(*) FROM conduit.audit_trail('rp_dag')"; do
+    check "indisponível na réplica UNLOGGED: $q" "cannot access temporary or unlogged relations during recovery" \
+        "$($P_STB -c "$q" 2>&1)"
+done
 check_eq "run_facts (cubo de run) traz as runs carregadas, com as tasks" "SUCCESS|1" \
     "$($P_STB -c "SELECT status || '|' || tasks_total FROM conduit.run_facts('rp_dag')" 2>&1)"
-check_eq "report na réplica UNLOGGED" "rp_dag|SUCCESS|1" \
-    "$($P_STB -c "SELECT dag_name || '|' || run_status || '|' || total_tasks FROM conduit.report('rp_dag')" 2>&1)"
-check "report avisa que o resultado é parcial" "conduit.report: réplica com o estado transitório UNLOGGED" \
-    "$(PGOPTIONS='-c client_min_messages=notice' $P_STB -c "SELECT count(*) FROM conduit.report('rp_dag')" 2>&1)"
-check_eq "anomalies na réplica UNLOGGED, sem erro" "0" \
-    "$($P_STB -c "SELECT count(*) FROM conduit.anomalies('rp_dag')" 2>&1)"
-check_eq "run_profile na réplica UNLOGGED: as tasks da run carregada" "load|SUCCESS|1" \
-    "$($P_STB -c "SELECT task_name || '|' || status || '|' || attempt FROM conduit.run_profile('rp_dag')" 2>&1)"
-check "run_profile avisa que o resultado é parcial" "conduit.run_profile: réplica com o estado transitório UNLOGGED" \
-    "$(PGOPTIONS='-c client_min_messages=notice' $P_STB -c "SELECT count(*) FROM conduit.run_profile('rp_dag')" 2>&1)"
-for f in concurrency audit_trail; do
-    check "$f segue indisponível na réplica UNLOGGED (transições vivas)" "cannot access temporary or unlogged relations during recovery" \
-        "$($P_STB -c "SELECT count(*) FROM conduit.$f('rp_dag')" 2>&1)"
-done
-check_eq "diagnose: report, run_profile, task_performance e anomalies parciais; concurrency e audit_trail indisponíveis" \
-    '["report", "run_profile", "task_performance", "anomalies"]|["concurrency", "audit_trail"]|1|1|0' \
+check_eq "executions, health e throughput respondem na réplica UNLOGGED" "1|1|1" \
+    "$($P_STB -c "SELECT (SELECT count(*) FROM conduit.executions('rp_dag')) || '|' || (SELECT count(*) FROM conduit.health('rp_dag'))
+                         || '|' || (SELECT count(*) FROM conduit.throughput('rp_dag'))" 2>&1)"
+check_eq "diagnose: task_performance parcial; report, run_profile, concurrency, audit_trail e anomalies indisponíveis" \
+    '["task_performance"]|["report", "run_profile", "concurrency", "audit_trail", "anomalies"]' \
     "$($P_STB -c "SELECT (d#>>'{node,partial_sections}') || '|' || (d#>>'{node,unavailable_sections}')
-                         || '|' || jsonb_array_length(d->'report') || '|' || jsonb_array_length(d->'run_profile')
-                         || '|' || jsonb_array_length(d->'anomalies')
                   FROM conduit.diagnose('rp_dag') d" 2>&1)"
 
 check "mermaid (sem tabelas temporárias)" "graph LR" "$($P_STB -c "SELECT conduit.mermaid('rp_dag')" 2>&1)"
@@ -178,9 +167,6 @@ check_eq "a réplica recebeu a run RUNNING com o lease" "RUNNING" "$seen"
 # #133: a run em andamento não está no cubo e task_instances não é legível aqui: sem linhas, sem erro
 check_eq "task_performance da run em andamento na réplica: vazio, sem erro" "0" \
     "$($P_STB -c "SELECT count(*) FROM conduit.task_performance('rp_long')" 2>&1)"
-# #138: idem para run_profile (vazio)
-check_eq "run_profile da run em andamento na réplica: vazio, sem erro" "0" \
-    "$($P_STB -c "SELECT count(*) FROM conduit.run_profile('rp_long')" 2>&1)"
 docker kill $PRI >/dev/null
 wait $BG 2>/dev/null || true
 $P_STB -c "SELECT pg_promote()" >/dev/null

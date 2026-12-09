@@ -34,22 +34,34 @@ BEGIN
 END;
 $$;
 
--- dag_engine.fn_live_state_readable e fn_task_instances: engine/03 (#133, #138)
+-- O estado transitório (task_instances & cia.) pode ser lido neste nó? Não numa réplica
+-- com as tabelas UNLOGGED (conduit.set_unlogged_state): o PostgreSQL recusa no
+-- planejamento qualquer consulta que as referencie durante a recuperação. As consultas da
+-- telemetria semântica usam então a forma durável, só com os cubos (#133).
+-- dag_engine.test_as_replica = on simula a réplica (testes).
+CREATE OR REPLACE FUNCTION dag_engine.fn_live_state_readable()
+RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN NOT ((pg_is_in_recovery() OR current_setting('dag_engine.test_as_replica', true) IS NOT DISTINCT FROM 'on')
+                AND (SELECT c.relpersistence FROM pg_class c WHERE c.oid = 'dag_engine.task_instances'::regclass) = 'u');
+END;
+$$;
+COMMENT ON FUNCTION dag_engine.fn_live_state_readable() IS
+    'Falso numa réplica com o estado transitório UNLOGGED: as consultas da telemetria semântica leem só os cubos (#133).';
 
--- Aviso das funções que, nessa réplica, respondem só com o que já está carregado na fato e
--- nos cubos (#133, #138)
+-- Aviso das funções que, nessa réplica, respondem só com o que já está nos cubos (#133)
 CREATE OR REPLACE FUNCTION dag_engine.fn_notice_cube_only(p_routine TEXT)
 RETURNS VOID LANGUAGE plpgsql STABLE AS $$
 BEGIN
     IF NOT dag_engine.fn_live_state_readable() THEN
-        RAISE NOTICE '%: réplica com o estado transitório UNLOGGED; só as runs já carregadas na fato e nos cubos '
-                     '(as em andamento, ou à espera da carga, ficam de fora)', p_routine
+        RAISE NOTICE '%: réplica com o estado transitório UNLOGGED; só as runs já carregadas no cubo de execução '
+                     '(as em andamento ficam de fora)', p_routine
             USING HINT = 'Consulte o primário para incluir as runs em andamento.';
     END IF;
 END;
 $$;
 COMMENT ON FUNCTION dag_engine.fn_notice_cube_only(TEXT) IS
-    'NOTICE de resultado parcial (só a fato e os cubos) numa réplica com o estado transitório UNLOGGED (#133, #138).';
+    'NOTICE de resultado parcial (só os cubos) numa réplica com o estado transitório UNLOGGED (#133).';
 
 -- Nó de controle (#102, multi-primário #76): num cluster em que todo nó aceita escrita,
 -- o deploy (números de versão), a configuração global (camadas, executores, remotos) e
@@ -661,9 +673,6 @@ SELECT
     r.trigger_source                                                    -- #91; NULL nas runs antigas
 FROM dag_engine.dag_runs r
 LEFT JOIN dag_engine.dag_versions v   ON v.version_id = r.version_id
--- Lê task_instances direto, numa consulta só (#138): numa réplica com o estado transitório
--- UNLOGGED a view fica indisponível. Uma view não escolhe a fonte em tempo de execução, e
--- as alternativas custavam no primário (ver o PR #141).
 LEFT JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
 GROUP BY r.run_id, v.version_tag;
 
@@ -1288,7 +1297,6 @@ CREATE OR REPLACE FUNCTION conduit.run_profile(dag_name TEXT, run_date DATE DEFA
 RETURNS TABLE (dag_name TEXT, task_name TEXT, status TEXT, attempt INT, start_offset_ms NUMERIC,
                queue_wait_ms NUMERIC, duration_ms NUMERIC, rows_processed BIGINT, sla_status TEXT, anomaly TEXT)
 LANGUAGE sql STABLE AS $$
-    SELECT dag_engine.fn_notice_cube_only('conduit.run_profile');
     WITH RECURSIVE
     fam AS (SELECT f.dag_name FROM dag_engine.fn_dag_family(run_profile.dag_name) f),
     root AS (
@@ -1309,8 +1317,7 @@ LANGUAGE sql STABLE AS $$
            s.sla_status::TEXT, a.health_flag::TEXT
     FROM runs
     JOIN dag_engine.dag_runs r        ON r.run_id = runs.run_id
-    -- numa réplica com o estado UNLOGGED, as tasks das runs carregadas na fato (#138)
-    CROSS JOIN LATERAL dag_engine.fn_task_instances(r.run_id) ti
+    JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
     LEFT JOIN LATERAL (
         SELECT fe.queue_wait_ms FROM dag_medallion.fato_task_exec fe
         WHERE fe.run_id = ti.run_id AND fe.task_name = ti.task_name AND fe.is_final_attempt) f ON TRUE
@@ -1361,7 +1368,6 @@ RETURNS TABLE (dag_name TEXT, run_date DATE, run_type TEXT, run_status TEXT, tot
                failed_tasks BIGINT, upstream_failed_tasks BIGINT, retried_tasks BIGINT, wall_clock_ms NUMERIC,
                sla_breaches BIGINT, failure_detail TEXT, sla_breach_detail TEXT, anomaly_detail TEXT)
 LANGUAGE sql STABLE AS $$
-    SELECT dag_engine.fn_notice_cube_only('conduit.report');
     SELECT h.dag_name::TEXT, h.run_date::DATE, h.run_type::TEXT, h.run_status::TEXT, h.total_tasks::BIGINT,
            h.failed_tasks::BIGINT, h.upstream_fail_tasks::BIGINT, h.retried_tasks::BIGINT,
            h.wall_clock_ms::NUMERIC, h.sla_breach_count::BIGINT,
@@ -1605,7 +1611,6 @@ $$;
 CREATE OR REPLACE FUNCTION conduit.anomalies(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, run_date DATE, kind TEXT, task_name TEXT, z_score NUMERIC, flag TEXT, detail TEXT)
 LANGUAGE sql STABLE AS $$
-    SELECT dag_engine.fn_notice_cube_only('conduit.anomalies');
     SELECT * FROM (
         SELECT a.dag_name::TEXT, a.run_date::DATE, 'duration'::TEXT, a.task_name::TEXT, a.z_score::NUMERIC,
                a.health_flag::TEXT, format('%s ms (média %s ms)', round(a.duration_ms::NUMERIC), round(a.media_ms::NUMERIC))
@@ -1784,12 +1789,11 @@ BEGIN
         END;
         v_doc := v_doc || jsonb_build_object(v_key, v_val);
     END LOOP;
-    -- Seções que saem com só uma parte dos dados (#133, #138): numa réplica com o estado
-    -- UNLOGGED, só as runs já carregadas na fato e nos cubos
+    -- Seções que saem com só uma parte dos dados (#133): numa réplica com o estado
+    -- UNLOGGED, task_performance traz só as runs já carregadas no cubo de execução
     RETURN jsonb_set(jsonb_set(v_doc, '{node,unavailable_sections}', to_jsonb(v_unavailable)),
                      '{node,partial_sections}',
-                     CASE WHEN dag_engine.fn_live_state_readable() THEN '[]'::JSONB
-                          ELSE '["report", "run_profile", "task_performance", "anomalies"]'::JSONB END);
+                     CASE WHEN dag_engine.fn_live_state_readable() THEN '[]'::JSONB ELSE '["task_performance"]'::JSONB END);
 END;
 $$;
 
@@ -1853,7 +1857,7 @@ BEGIN
             CONTINUE;
         END IF;
         IF v_doc#>'{node,partial_sections}' ? s.section THEN
-            v_out := v_out || E'_parcial nesta réplica: só as runs já carregadas na fato e nos cubos (as em andamento estão '
+            v_out := v_out || E'_parcial nesta réplica: só as runs já carregadas nos cubos (as em andamento estão '
                               'em tabelas UNLOGGED do motor); consulte o primário_\n\n';
         END IF;
         v_rows := v_doc->s.section;
@@ -2043,8 +2047,8 @@ COMMENT ON FUNCTION conduit.diff_versions(INT, INT) IS
     'Diferenças entre duas versões de um DAG: tasks adicionadas, removidas e alteradas.';
 COMMENT ON FUNCTION conduit.run_profile(TEXT, DATE) IS
     'Perfil de uma run (padrão: a última) e das runs filhas que ela disparou: por task, início relativo '
-    'ao começo da run, espera na fila, duração, volume, status, SLA e anomalia. Numa réplica com o estado '
-    'transitório UNLOGGED, só as tasks das runs carregadas na fato, com NOTICE (#138).';
+    'ao começo da run, espera na fila, duração, volume, status, SLA e anomalia. Lê task_instances: indisponível numa '
+    'réplica com o estado transitório UNLOGGED (#138).';
 COMMENT ON FUNCTION conduit.version_performance(TEXT) IS
     'Por versão do DAG: runs, taxa de sucesso e wall time médio e mediano.';
 COMMENT ON FUNCTION conduit.concurrency(TEXT, DATE) IS
@@ -2074,8 +2078,8 @@ COMMENT ON FUNCTION conduit.schedules() IS
 COMMENT ON FUNCTION conduit.health_history(TEXT) IS
     'Sequências de dias saudáveis/degradados por task e versão; na sequência corrente, o bitmap dos últimos 32 dias.';
 COMMENT ON FUNCTION conduit.anomalies(TEXT) IS
-    'Duração fora do normal (z-score), volume fora do normal e incidentes classificados pela topologia. Numa réplica '
-    'com o estado transitório UNLOGGED, o z-score só das runs carregadas na fato, com NOTICE (#138).';
+    'Duração fora do normal (z-score), volume fora do normal e incidentes classificados pela topologia. O z-score lê '
+    'task_instances (v_task_health): indisponível numa réplica com o estado transitório UNLOGGED (#138).';
 COMMENT ON FUNCTION conduit.diagnose(TEXT) IS
     'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, version_impact, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, remote_dags, mermaid, quality, run_facts, dora.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT, TEXT) IS
@@ -2084,8 +2088,8 @@ COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
     'Diferenças entre as duas últimas versões do DAG (vazio se há só uma).';
 COMMENT ON FUNCTION conduit.report(TEXT) IS
     'Resumo de plantão da última run do DAG e dos DAGs que ele dispara: status, falhas, retries, '
-    'breaches de SLA e anomalias (dag_semantic.rpt_oncall_handoff). Numa réplica com o estado transitório UNLOGGED, '
-    'as anomalias só das runs carregadas na fato, com NOTICE (#138).';
+    'breaches de SLA e anomalias (dag_semantic.rpt_oncall_handoff). As anomalias leem task_instances (v_task_health): '
+    'indisponível numa réplica com o estado transitório UNLOGGED (#138).';
 COMMENT ON FUNCTION conduit.occupancy(TEXT, TIMESTAMP, TIMESTAMP, INTERVAL) IS
     'Cubo de ocupação do DAG e dos DAGs que ele dispara, por intervalo do grain (padrão 1 minuto, múltiplo de '
     '1 minuto): tasks rodando e na fila (média e pico), ocupação dos worker_slots, tempo com fila e tempo com fila '
@@ -2213,7 +2217,7 @@ COMMENT ON VIEW conduit.dags IS
 COMMENT ON VIEW conduit.runs IS
     'Um registro por run: status, versão, duração, contagem de tasks por estado, primeiro erro e, '
     'para runs disparadas por conduit.trigger_dag, a run do orquestrador (parent_run_id). Lê task_instances: '
-    'indisponível numa réplica com o estado transitório UNLOGGED (#138).';
+    'indisponível numa réplica com o estado transitório UNLOGGED; lá, conduit.run_facts traz as runs carregadas (#138).';
 COMMENT ON VIEW conduit.executors IS
     'Executores remotos registrados (#77): nome e DSN (senha mascarada). Tasks com "executor" rodam neles.';
 COMMENT ON FUNCTION conduit.set_executor(TEXT, TEXT) IS
