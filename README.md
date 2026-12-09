@@ -26,6 +26,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - [Orchestration across clusters](#orchestration-across-clusters)
 - [Multi-primary clusters: the control node](#multi-primary-clusters-the-control-node)
 - [Multi-primary: collision-free IDs](#multi-primary-collision-free-ids)
+- [Multi-primary: run claims](#multi-primary-run-claims)
 - [Important Caveats](#important-caveats)
 - [Development Workflow](#development-workflow)
 - [License](#license)
@@ -289,6 +290,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
 | `conduit.control_node` | the designated control node (`system_identifier`, `set_at`, `is_this_node`); empty = single node ([details](#multi-primary-clusters-the-control-node)) |
+| `conduit.run_claims` | which node each (DAG, date) belongs to (`system_identifier`, `claimed_at`, `is_this_node`) and its run (`run_id` NULL while the run does not exist here) ([details](#multi-primary-run-claims)) |
 | `conduit.coordinators` | one row per run in progress: the coordinator that owns it (node `system_identifier`, timeline, pid), lease expiry, time remaining and `expired` ([details](#coordinator-lease-and-fencing)) |
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
@@ -1301,7 +1303,8 @@ SELECT * FROM conduit.control_node;  -- system_identifier, set_at, is_this_node
 - The pg_cron jobs stay registered on every node but act only on the control node; on the
   others they return at once: a DAG's schedule (`dag_run_<dag>`, which calls
   `dag_engine.proc_scheduled_run`), `dag_alert_check` and `dag_recover_runs`.
-- `conduit.run`, `catchup` and `clear_run` still run on any node, and every query works
+- `conduit.run`, `catchup` and `clear_run` still run on any node (two nodes cannot both
+  run the same DAG and date: see [run claims](#multi-primary-run-claims)), and every query works
   everywhere. `conduit.diagnose` reports `is_control_node` and `control_node` under `node`.
 - To move the role (the control node is down), run `conduit.set_control_node()` on the new
   one; `conduit.unset_control_node()` goes back to single-node behavior. A promoted
@@ -1360,6 +1363,50 @@ SELECT * FROM conduit.configure_node(1, 2);   -- on node B
   with the same keys (1 to 7) on every node, so leave it out of the publication too, or
   let replication keep the existing row. Classes you add by hand take keys from the
   interleaved sequence.
+
+## Multi-primary: run claims
+
+With several primaries, `conduit.run` (or a schedule, a catchup, a `trigger_dag`) on two
+nodes for the same DAG and date would create two runs: the advisory locks and the
+[coordinator lease](#coordinator-lease-and-fencing) do not cross nodes, and with
+interleaved IDs the two runs get different `run_id`s. So before creating a run, the
+coordinator **claims** its natural key, `(dag_name, run_date)`, for its node in
+`dag_engine.run_claims`, a replicated table (shown by `conduit.run_claims`):
+
+```sql
+SELECT dag_name, run_date, system_identifier, claimed_at, is_this_node, run_id, run_status
+FROM conduit.run_claims;
+```
+
+- **A claim from another node is refused** at once: `pg_conduit: a run de <dag> em <date>
+  pertence ao nó <system_identifier>, reivindicada em ...`, nothing is created. If that node
+  is gone for good, `CALL conduit.clear_run(dag, date)` frees the date (it also works on
+  a claim without a run).
+- **Settle window.** After claiming, the coordinator commits the claim, waits
+  `dag_engine.claim_settle` and reads it again; it creates the run (and dispatches the
+  first task) only if the claim is still its own. The window must exceed the replication
+  lag between primaries. Default: **2 seconds when `node_count > 1`** in
+  `conduit.configure_node`, and **zero on a single node**, so the common case does not
+  wait. Setting the GUC always wins (`'0'` turns it off):
+  `ALTER DATABASE conduit SET dag_engine.claim_settle = '5s';`
+- **Tie-break.** When replication applies two claims of the same date, the one with the
+  smaller `(claimed_at, system_identifier)` must win; configure the conflict resolution of
+  the replication extension to keep it.
+- **During the run**, the coordinator checks on every loop turn, next to the lease, that
+  the claim is still its node's. If a conflict applied later gave the date to another node,
+  it stops with `pg_conduit: a reivindicação da run ... passou ao nó ...`, like a lost
+  lease. Such a run is not an orphan: `recover_runs` does not take it back.
+- **Lifecycle.** The claim stays after the run ends (the date is done there).
+  `clear_run` and `reset_dag` remove it; `recover_runs` (or `conduit.run` on the same day)
+  moves the claim of an orphan run to the node that resumes it, so a run left by a
+  primary that went down can be finished on another one.
+- `catchup` skips a date claimed by another node (neither cleared nor rerun) and reports
+  it as a failure of the range; `trigger_dag` fails the task instead of clearing and
+  rerunning the other node's run. A `trigger_dag` to a remote cluster leaves the claims
+  to that cluster: its own `proc_run_dag` claims the date there and refuses another node's
+  claim, but a `FAILED` run there is cleared first, like `clear_run`, whichever node of
+  that cluster claimed it (remotes of earlier versions have no claims to check).
+- Runs created before claims existed have none; they behave as before.
 
 ## Important Caveats
 

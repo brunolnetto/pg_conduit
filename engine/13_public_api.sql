@@ -299,6 +299,9 @@ BEGIN
         RAISE EXCEPTION 'DAG "%" já está RUNNING em %', v_dag, v_date
             USING HINT = 'Outra run (ou um orquestrador concorrente) está processando o mesmo dia.';
     END IF;
+    -- Data reivindicada por outro nó (multi-primário, #103): a run dele (FAILED, ou ainda
+    -- a caminho pela replicação) não é limpa nem refeita aqui
+    PERFORM dag_engine.fn_claim_assert_free(v_dag, v_date);
 
     PERFORM dblink_connect(v_conn, dag_engine.fn_worker_dsn());
     BEGIN
@@ -663,6 +666,22 @@ SELECT
     l.expires_at <= clock_timestamp()::TIMESTAMP                         AS expired
 FROM dag_engine.coordinator_lease l
 JOIN dag_engine.dag_runs r ON r.run_id = l.run_id;
+
+-- Reivindicações de run (#103, multi-primário): de que nó é cada (DAG, data). run_id
+-- NULL: a run ainda não existe neste nó (na janela de assentamento, ou a run de outro
+-- nó ainda não chegou pela replicação).
+CREATE OR REPLACE VIEW conduit.run_claims AS
+SELECT
+    c.dag_name,
+    c.run_date,
+    c.system_identifier,
+    c.claimed_at,
+    c.system_identifier IS NOT DISTINCT FROM (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n)
+                                                                         AS is_this_node,
+    r.run_id,
+    r.status                                                             AS run_status
+FROM dag_engine.run_claims c
+LEFT JOIN dag_engine.dag_runs r ON r.dag_name = c.dag_name AND r.run_date = c.run_date;
 
 -- ------------------------------------------------------------------------------
 -- Executores remotos (#77): tasks com "executor" rodam noutro servidor PostgreSQL.
@@ -2217,6 +2236,11 @@ COMMENT ON TABLE dag_engine.control_node IS
 COMMENT ON VIEW conduit.coordinators IS
     'Lease de coordenador por run em andamento (#75): nó (system_identifier), timeline e pid de quem '
     'coordena, prazo e tempo restante. expired = coordenador morto ou travado; o lease pode ser assumido.';
+COMMENT ON VIEW conduit.run_claims IS
+    'Reivindicação de run por (DAG, data) (#103, multi-primário): o nó dono (system_identifier), quando '
+    'reivindicou, se é este nó e a run (NULL enquanto ela não existe aqui). conduit.clear_run libera a data.';
+COMMENT ON TABLE dag_engine.run_claims IS
+    'Interno: a que nó pertence cada (DAG, data) (#103), gravada antes da run; replicada. Consulte conduit.run_claims.';
 COMMENT ON VIEW conduit.versions IS
     'Histórico de versões de todos os DAGs, com o spec publicado e a versão pai.';
 
