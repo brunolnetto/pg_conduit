@@ -826,9 +826,9 @@ $$;
 -- Medidas por minuto: segundos-task rodando e na fila (a média é segundos / 60), pico
 -- de cada uma, tempo com fila, e tempo com fila sem slot livre (todas as tasks rodando
 -- no cluster, de qualquer DAG, ocupam os worker_slots). Os slots vêm do GUC
--- dag_engine.worker_slots; sem ele, max_connections - superuser_reserved_connections (o
--- motor não limita o paralelismo: cada task é uma sessão dblink). O valor do momento da
--- carga fica na linha. Minuto sem atividade não é gravado: conduit.occupancy o mostra
+-- dag_engine.worker_slots. Sem ele a capacidade é desconhecida (o motor não limita o
+-- paralelismo: cada task é uma sessão dblink), e slots, ocupação e saturação ficam NULL
+-- (#110); as medidas absolutas continuam. O valor do momento da carga fica na linha. Minuto sem atividade não é gravado: conduit.occupancy o mostra
 -- com zero.
 --
 -- Carga incremental no refresh global (proc_refresh_global_telemetry): da marca d'água
@@ -844,12 +844,15 @@ CREATE TABLE IF NOT EXISTS dag_medallion.gold_occupancy_cube (
     queued_task_seconds  NUMERIC      NOT NULL,
     queued_peak          INT          NOT NULL,
     queued_seconds       NUMERIC      NOT NULL,   -- tempo do minuto com fila
-    saturated_seconds    NUMERIC      NOT NULL,   -- tempo do minuto com fila e sem slot livre
-    worker_slots         INT          NOT NULL,
+    saturated_seconds    NUMERIC,                 -- tempo do minuto com fila e sem slot livre (NULL sem slots)
+    worker_slots         INT,                     -- dag_engine.worker_slots na carga (NULL sem o GUC)
     occupancy_pct        NUMERIC,                 -- 100 × média rodando / worker_slots
     loaded_at            TIMESTAMP DEFAULT clock_timestamp(),
     PRIMARY KEY (dag_name, bucket_start)
 );
+-- Migração (#110): sem worker_slots configurado, slots e saturação são NULL
+ALTER TABLE dag_medallion.gold_occupancy_cube ALTER COLUMN worker_slots DROP NOT NULL;
+ALTER TABLE dag_medallion.gold_occupancy_cube ALTER COLUMN saturated_seconds DROP NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_gold_occupancy_cube_bucket ON dag_medallion.gold_occupancy_cube (bucket_start);
 
 -- Até onde a carga incremental já foi (uma linha, criada na primeira carga)
@@ -859,13 +862,16 @@ CREATE TABLE IF NOT EXISTS dag_medallion.gold_occupancy_watermark (
     updated_at   TIMESTAMP DEFAULT clock_timestamp()
 );
 
--- Slots de worker para a ocupação: GUC dag_engine.worker_slots ou o limite de conexões
+-- Slots de worker para a ocupação: o GUC dag_engine.worker_slots; NULL sem ele (#110)
 CREATE OR REPLACE FUNCTION dag_medallion.fn_worker_slots()
 RETURNS INT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_slots INT := NULLIF(current_setting('dag_engine.worker_slots', true), '')::INT;
 BEGIN
-    RETURN GREATEST(COALESCE(NULLIF(current_setting('dag_engine.worker_slots', true), '')::INT,
-                             current_setting('max_connections')::INT
-                             - current_setting('superuser_reserved_connections')::INT), 1);
+    IF v_slots IS NULL THEN
+        RETURN NULL;
+    END IF;
+    RETURN GREATEST(v_slots, 1);
 END;
 $$;
 
@@ -959,7 +965,8 @@ BEGIN
            round(sum(queued * secs), 3),
            max(queued),
            round(COALESCE(sum(secs) FILTER (WHERE queued > 0), 0), 3),
-           round(COALESCE(sum(secs) FILTER (WHERE queued > 0 AND cluster_running >= v_slots), 0), 3),
+           CASE WHEN v_slots IS NOT NULL
+                THEN round(COALESCE(sum(secs) FILTER (WHERE queued > 0 AND cluster_running >= v_slots), 0), 3) END,
            v_slots,
            round(100 * sum(running * secs) / (60 * v_slots), 2)
     FROM piece

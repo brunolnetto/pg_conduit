@@ -84,6 +84,8 @@ if [[ "${INSTALL:-script}" == "extension" ]]; then
     # ALTER EXTENSION UPDATE reaplica o mesmo script: coberto por scripts/test_extension.sh
     pass "instalação por extensão: reinstalação testada em scripts/test_extension.sh"
 else
+    # uma classe da semente removida (ou ausente num nó) volta na reinstalação
+    sql "DELETE FROM dag_medallion.dim_error_class WHERE error_class_name = 'DEADLOCK'" >/dev/null
     if out=$(expand_sql "$PROJECT_ROOT/pg_conduit.sql" | $PSQL -X -q -v ON_ERROR_STOP=1 2>&1 >/dev/null); then
         pass "pg_conduit.sql reaplicado"
     else fail "pg_conduit.sql reaplicado" "$out"; fi
@@ -91,6 +93,12 @@ else
     expect_value "toda sequência do motor segue com INCREMENT BY 3 (a desalinhada foi reajustada)" "" \
         "SELECT string_agg(schemaname || '.' || sequencename || '=' || increment_by, ', ') $ENGINE_SEQS AND increment_by <> 3"
     expect_ok "run depois da reinstalação" "CALL conduit.run('ni_dag', '2024-03-03')"
+    # #104/#110: a semente de dim_error_class tem chaves fixas, iguais em todos os nós, para
+    # que a replicação entre primários não traga a mesma classe com outra chave
+    expect_value "a semente de dim_error_class volta com a chave fixa (não a da sequência)" \
+        "1:DEADLOCK,2:TIMEOUT,3:FK_VIOLATION,4:RELATION_MISSING,5:NULL_VIOLATION,6:SYNTAX_ERROR,7:UNKNOWN" \
+        "SELECT string_agg(error_class_sk || ':' || error_class_name, ',' ORDER BY error_class_sk)
+         FROM dag_medallion.dim_error_class WHERE error_class_sk <= 7 OR error_class_name = 'DEADLOCK'"
     expect_true "run_id da reinstalação ≡ 2 (mod 3)" \
         "SELECT run_id % 3 = 2 FROM dag_engine.dag_runs WHERE dag_name = 'ni_dag' AND run_date = '2024-03-03'"
 fi

@@ -174,11 +174,26 @@ RUN_WIN="(SELECT date_trunc('minute', start_ts) AS f, date_trunc('minute', end_t
 expect_ok "carga da janela da run" \
     "DO \$\$ DECLARE w RECORD; BEGIN SELECT * INTO w FROM $RUN_WIN x;
          CALL dag_medallion.proc_upsert_occupancy_cube(w.f, w.t); END \$\$"
-expect_true "as tasks da run aparecem rodando, com os slots padrão (max_connections - reservadas)" \
+expect_true "as tasks da run aparecem rodando" \
     "SELECT sum(c.running_task_seconds) > 0 AND max(c.running_peak) >= 1
-            AND bool_and(c.worker_slots = current_setting('max_connections')::INT - current_setting('superuser_reserved_connections')::INT)
      FROM dag_medallion.gold_occupancy_cube c, $RUN_WIN w
      WHERE c.dag_name = 'oc_ops' AND c.bucket_start >= w.f AND c.bucket_start < w.t"
+
+# #110: sem dag_engine.worker_slots a capacidade é desconhecida; o motor não a inventa
+# a partir de max_connections (a ocupação sairia sempre baixa e nunca haveria saturação)
+expect_true "sem worker_slots: slots, ocupação e saturação ficam NULL no cubo" \
+    "SELECT bool_and(c.worker_slots IS NULL AND c.occupancy_pct IS NULL AND c.saturated_seconds IS NULL)
+     FROM dag_medallion.gold_occupancy_cube c, $RUN_WIN w
+     WHERE c.dag_name = 'oc_ops' AND c.bucket_start >= w.f AND c.bucket_start < w.t"
+expect_true "sem worker_slots: conduit.occupancy dá ocupação e saturação NULL e mantém as medidas absolutas" \
+    "SELECT bool_and(o.worker_slots IS NULL AND o.occupancy_pct IS NULL AND o.saturated_seconds IS NULL)
+            AND count(*) > 0 AND bool_and(o.queued_seconds IS NOT NULL)
+     FROM $RUN_WIN w, conduit.occupancy('oc_ops', w.f, w.t) o WHERE o.running_peak > 0"
+expect_match "o diagnóstico em Markdown sugere configurar dag_engine.worker_slots" "dag_engine\.worker_slots" \
+    "SELECT conduit.diagnose('oc_ops', 'markdown')"
+expect_true "as linhas carregadas antes com slots configurados continuam com eles" \
+    "SELECT count(*) > 0 AND bool_and(worker_slots = 2) FROM dag_medallion.gold_occupancy_cube
+     WHERE dag_name = 'oc_ops' AND bucket_start >= '$T0' AND bucket_start < '2022-07-01 10:06'"
 
 cleanup
 finish

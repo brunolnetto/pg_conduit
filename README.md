@@ -444,9 +444,16 @@ with activity. Use it to size workers and to place schedules.
   `queued_seconds`, the time with a queue; and `saturated_seconds`, the time with a queue
   while the tasks running in the cluster, of any DAG, fill every slot. Overlapping runs of
   a DAG add up.
-- **Slots:** the `dag_engine.worker_slots` GUC; without it, `max_connections -
-  superuser_reserved_connections` (the engine does not cap parallelism: each task is a
-  `dblink` session). The value at load time is kept on the row.
+- **Slots:** the `dag_engine.worker_slots` GUC, the number of tasks the server can run at
+  once (below `max_connections` and `max_worker_processes`; the engine does not cap
+  parallelism, each task is a `dblink` session). **Set it to get `occupancy_pct` and
+  `saturated_seconds`**: without it the capacity is unknown and they are NULL, while the
+  running and queued measures stay; `conduit.diagnose` in Markdown points this out. The
+  value at load time is kept on the row.
+
+  ```sql
+  ALTER DATABASE mydb SET dag_engine.worker_slots = 8;
+  ```
 - **Grain:** a multiple of 1 minute (default `'1 minute'`), aligned to midnight; the first
   interval contains `from_ts`. Coarser grains average the minutes, take the highest peak
   and add the times. An interval with no activity shows zero.
@@ -1321,6 +1328,10 @@ SELECT * FROM conduit.configure_node(1, 2);   -- on node B
   configured) and `ids_interleaved` (every engine sequence follows the setting).
 - Configure while no run is in progress: an insert racing with the adjustment can take a
   value outside the interleaving.
+- `dag_medallion.dim_error_class` is reference data: the engine seeds the same classes
+  with the same keys (1 to 7) on every node, so leave it out of the publication too, or
+  let replication keep the existing row. Classes you add by hand take keys from the
+  interleaved sequence.
 
 ## Important Caveats
 
