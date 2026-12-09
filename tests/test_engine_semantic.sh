@@ -11,7 +11,12 @@
 #     agregar (dag_name IN em cada ramo);
 #   - redefinir uma métrica do motor (numa transação desfeita no fim) muda o resultado de
 #     todas as funções que a usam: task_performance, version_impact, reliability, dora
-#     e o diagnose que as reúne.
+#     e o diagnose que as reúne;
+#   - ciclo de vida (#127): uma redefinição que mudaria o tipo de uma coluna declarada por
+#     uma função por DAG é recusada; um item engine_* que saiu do spec é desativado na
+#     carga do motor, com as métricas e consultas salvas do usuário que dependiam dele
+#     (WARNING e alerta SEMANTIC_DEACTIVATED); as materializações do usuário sobre uma
+#     métrica do motor que a carga mudou são refeitas.
 # A equivalência das funções reescritas com as de antes é garantida pelos testes delas
 # (test_diagnostics, test_semantic_observability, test_change_incident_dora, ...).
 #
@@ -19,12 +24,19 @@
 # com a task c (v2) e mais 2 runs; es_orq dispara es_main.
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../scripts/expand_sql.sh
+source "$PROJECT_ROOT/scripts/expand_sql.sh"
 
 DAGS=(es_orq es_main)
 cleanup() {
     reset_dags "${DAGS[@]}"
-    sql "DELETE FROM dag_semantic.semantic_versions WHERE name LIKE 'es\_%'" >/dev/null
+    sql "SELECT dag_semantic.fn_drop_materialization(name) FROM dag_semantic.saved_query_materializations
+         WHERE name LIKE 'es\_%'" >/dev/null
+    sql "DELETE FROM dag_semantic.semantic_versions WHERE name LIKE 'es\_%' OR name = 'engine_es_extra'" >/dev/null
+    sql "DELETE FROM dag_engine.alert_log WHERE alert_type = 'SEMANTIC_DEACTIVATED' AND payload->>'name' LIKE 'es\_%'" >/dev/null
     sql "DROP SCHEMA IF EXISTS t_es CASCADE" >/dev/null
+    sql "SELECT dag_semantic.fn_install_engine_semantic()" >/dev/null   # o spec do motor, se um teste parou no meio
     sql "SELECT dag_semantic.fn_compile_engine_queries()" >/dev/null   # versões ativas mudaram
 }
 cleanup
@@ -206,6 +218,100 @@ expect_value "desfeita a transação, as métricas e as consultas voltam" "0|7" 
             || (SELECT count(*) FROM dag_semantic.engine_queries WHERE catalog_state = dag_semantic.fn_semantic_state())"
 expect_value "e as funções voltam ao resultado original" "2" \
     "SELECT deployments FROM conduit.dora('es_main', '2000-01-01', '2100-01-01')"
+
+# ------------------------------------------------------------------------------
+section "Tipo do resultado: as colunas que as funções por DAG declaram (#127)"
+expect_value "toda consulta do motor declara a função que a lê e o tipo de cada coluna" "" \
+    "SELECT string_agg(name, ',') FROM dag_semantic.engine_queries
+     WHERE consumer IS NULL OR cardinality(types) IS DISTINCT FROM cardinality(group_by) + cardinality(metrics)"
+expect_error "redefinir uma métrica do motor com outro tipo (max de coluna INT) é recusado no deploy" \
+    'Semantic Error: métrica "engine_task_wall_ms" passaria a dar integer, mas conduit.task_performance a declara numeric' \
+    "SELECT count(*) FROM dag_semantic.fn_deploy_semantic(
+         conduit.metric('engine_task_wall_ms', measure => 'engine_task_pieces_max'), 'teste #127', FALSE)"
+expect_error "a mensagem diz o que fazer" 'HINT:.*cast' \
+    "SELECT count(*) FROM dag_semantic.fn_deploy_semantic(
+         conduit.metric('engine_task_wall_ms', measure => 'engine_task_pieces_max'), 'teste #127', FALSE)"
+expect_error "uma derived que deixa de ser numeric também (dora)" \
+    'métrica "engine_change_failure_rate" passaria a dar integer, mas conduit.dora a declara numeric' \
+    "SELECT count(*) FROM dag_semantic.fn_deploy_semantic(
+         conduit.metric('engine_change_failure_rate', measure => 'engine_occ_running_peak'), 'teste #127', FALSE)"
+expect_value "nada foi publicado" "0" "SELECT count(*) FROM dag_semantic.semantic_versions WHERE change_summary = 'teste #127'"
+expect_ok "métrica do usuário com max de coluna INT: nenhuma função declara o tipo dela" \
+    "CALL conduit.deploy_semantic(conduit.metric('es_max_chunks', measure => 'engine_task_pieces_max'))"
+expect_value "... e ela devolve integer" "integer" \
+    "SELECT DISTINCT pg_typeof(m.x)::TEXT FROM conduit.metrics_rows(ARRAY['es_max_chunks'], ARRAY['dag_name'])
+         AS m(d TEXT, x INT)"
+
+# ------------------------------------------------------------------------------
+section "Ciclo de vida: item engine_* fora do spec e métrica do motor mudada pela carga (#127)"
+# Uma versão anterior do motor (pelo caminho interno): engine_es_extra, que saiu do spec,
+# e engine_run_count com outra definição (só as runs FAILED)
+expect_ok "motor anterior: engine_es_extra e engine_run_count diferente" \
+    "SELECT count(*) FROM dag_semantic.fn_deploy_semantic(jsonb_build_array(
+         conduit.metric('engine_es_extra', measure => 'engine_run_log_runs'),
+         conduit.metric('engine_run_count', measure => 'engine_run_log_runs', filter => 'status = ''FAILED''')),
+         'motor anterior (#127)', FALSE)"
+expect_ok "o usuário usa as duas: métrica derived e consultas salvas materializadas" \
+    "CALL conduit.deploy_semantic(jsonb_build_array(
+         conduit.metric('es_extra_dobro', type => 'derived', expr => '2 * x', metrics => '[{\"name\": \"engine_es_extra\", \"alias\": \"x\"}]'),
+         conduit.saved_query('es_sq_extra', ARRAY['engine_es_extra'], ARRAY['dag_name'], materialize => true),
+         conduit.saved_query('es_sq_runs', ARRAY['engine_run_count'], ARRAY['dag_name'], \"where\" => 'dag_name = ''es_main''',
+                             materialize => true)))"
+expect_value "materializada com a definição anterior (1 run FAILED)" "1" \
+    "SELECT engine_run_count FROM dag_medallion.gold_sq_es_sq_runs"
+if [[ "${INSTALL:-script}" == "extension" ]]; then
+    # ALTER EXTENSION UPDATE reaplica o mesmo script: coberto por scripts/test_extension.sh
+    pass "instalação por extensão: recarga testada em scripts/test_extension.sh"
+    OUT=$($PSQL -X -At -v ON_ERROR_STOP=1 -c "SELECT dag_semantic.fn_install_engine_semantic()" 2>&1)
+    [[ "$OUT" == *2 ]] && pass "a instalação publica engine_run_count e desativa engine_es_extra" \
+        || fail "a instalação publica engine_run_count e desativa engine_es_extra" "$OUT"
+else
+    if OUT=$(expand_sql "$PROJECT_ROOT/pg_conduit.sql" | $PSQL -X -q -v ON_ERROR_STOP=1 2>&1 >/dev/null); then
+        pass "pg_conduit.sql reaplicado"
+    else fail "pg_conduit.sql reaplicado" "$OUT"; fi
+fi
+grep -q 'consulta salva "es_sq_extra"' <<<"$OUT" && grep -q 'métrica "es_extra_dobro"' <<<"$OUT" \
+    && pass "WARNING para cada item do usuário desativado" || fail "WARNING para cada item do usuário desativado" "$OUT"
+expect_value "engine_es_extra desativada, com o histórico" "false|1" \
+    "SELECT bool_or(is_active) || '|' || count(*) FROM dag_semantic.semantic_versions WHERE name = 'engine_es_extra'"
+expect_value "nenhum item engine_* ativo fora do spec do motor" "" \
+    "SELECT string_agg(v.name, ',') FROM dag_semantic.semantic_versions v
+     WHERE v.is_active AND v.name LIKE 'engine\_%'
+       AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(dag_semantic.fn_engine_semantic_spec()) e
+                       WHERE e->>'kind' = v.kind AND e->>'name' = v.name)"
+expect_value "engine_run_count volta à definição do spec" "0" \
+    "SELECT count(*) FROM jsonb_array_elements(dag_semantic.fn_engine_semantic_spec()) e
+     WHERE NOT EXISTS (SELECT 1 FROM dag_semantic.semantic_versions v WHERE v.is_active AND v.name = e->>'name'
+                         AND v.spec = dag_semantic.fn_normalize_semantic(e))"
+expect_value "a métrica e a consulta salva do usuário sobre a removida foram desativadas (histórico mantido)" \
+    "es_extra_dobro:false,es_sq_extra:false,es_sq_runs:true" \
+    "SELECT string_agg(name || ':' || a, ',' ORDER BY name) FROM (
+         SELECT name, bool_or(is_active) AS a FROM dag_semantic.semantic_versions
+         WHERE name IN ('es_extra_dobro', 'es_sq_extra', 'es_sq_runs') GROUP BY name) x"
+expect_true "a materialização da consulta desativada foi apagada" \
+    "SELECT to_regclass('dag_medallion.gold_sq_es_sq_extra') IS NULL
+            AND NOT EXISTS (SELECT 1 FROM dag_semantic.saved_query_materializations WHERE name = 'es_sq_extra')"
+expect_value "um alerta SEMANTIC_DEACTIVATED por item do usuário desativado, com o motivo" \
+    "metric:es_extra_dobro:t,saved_query:es_sq_extra:t" \
+    "SELECT string_agg(concat_ws(':', payload->>'kind', payload->>'name', payload->>'reason' LIKE '%engine_es_extra%'), ','
+                       ORDER BY payload->>'name')
+     FROM dag_engine.alert_log WHERE alert_type = 'SEMANTIC_DEACTIVATED' AND payload->>'name' LIKE 'es\_%'"
+if [[ "${INSTALL:-script}" == "extension" ]]; then
+    # Dentro de ALTER EXTENSION UPDATE a tabela recriada viraria membro da extensão: fica
+    # desatualizada até o próximo refresh
+    expect_value "extensão: a materialização sobre a métrica mudada fica desatualizada" "stale" \
+        "SELECT status FROM conduit.semantic_saved_queries WHERE name = 'es_sq_runs'"
+    sql "CALL conduit.refresh_saved_query('es_sq_runs')" >/dev/null
+fi
+expect_value "a materialização sobre a métrica mudada pela carga foi refeita (6 runs)" "fresh|6" \
+    "SELECT (SELECT status FROM conduit.semantic_saved_queries WHERE name = 'es_sq_runs') || '|'
+            || (SELECT engine_run_count FROM dag_medallion.gold_sq_es_sq_runs)"
+expect_true "as consultas das funções por DAG foram recompiladas" \
+    "SELECT bool_and(catalog_state = dag_semantic.fn_semantic_state()) FROM dag_semantic.engine_queries"
+N_VERSIONS=$(value "SELECT count(*) FROM dag_semantic.semantic_versions")
+expect_value "reinstalar sem mudança não publica nem desativa nada" "0" "SELECT dag_semantic.fn_install_engine_semantic()"
+expect_value "... nem cria versão" "$N_VERSIONS|0" \
+    "SELECT count(*) || '|' || count(*) FILTER (WHERE is_active AND name = 'engine_es_extra') FROM dag_semantic.semantic_versions"
 
 cleanup
 finish
