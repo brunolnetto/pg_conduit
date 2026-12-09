@@ -4,7 +4,8 @@
 -- Camada semântica declarativa (#95 e #96, partes da #71), nos moldes do MetricFlow:
 --   modelo semântico  liga uma tabela/view a entidades (primary/foreign/unique),
 --                     dimensões (categorical/time, com grão mínimo) e medidas
---                     (sum, count, count_distinct, avg, min, max, percentile, sum_boolean),
+--                     (sum, count, count_distinct, avg, min, max, percentile, stddev,
+--                     stddev_pop, sum_boolean),
 --                     cada medida com a sua dimensão de tempo de agregação;
 --   métrica           simple (uma medida, filtro opcional), ratio (numerador ÷ denominador,
 --                     de um modelo ou de dois), derived (expressão sobre outras métricas,
@@ -326,9 +327,10 @@ BEGIN
             RAISE EXCEPTION '%: medida "%": chave(s) desconhecida(s): %', p_label, v_k, v_bad;
         END IF;
         v_agg := v_v->>'agg';
-        IF v_agg IS NULL OR v_agg NOT IN ('sum', 'count', 'count_distinct', 'avg', 'min', 'max', 'percentile', 'sum_boolean') THEN
+        IF v_agg IS NULL OR v_agg NOT IN ('sum', 'count', 'count_distinct', 'avg', 'min', 'max', 'percentile',
+                                             'stddev', 'stddev_pop', 'sum_boolean') THEN
             RAISE EXCEPTION '%: medida "%": agg "%" inválido', p_label, v_k, COALESCE(v_agg, 'null')
-                USING HINT = 'Use sum, count, count_distinct, avg, min, max, percentile ou sum_boolean.';
+                USING HINT = 'Use sum, count, count_distinct, avg, min, max, percentile, stddev, stddev_pop ou sum_boolean.';
         END IF;
         IF v_agg = 'percentile' AND (jsonb_typeof(v_v->'p') IS DISTINCT FROM 'number'
                                      OR (v_v->>'p')::NUMERIC <= 0 OR (v_v->>'p')::NUMERIC >= 1) THEN
@@ -1340,7 +1342,7 @@ BEGIN
            AND v_type NOT IN ('date'::REGTYPE, 'timestamp'::REGTYPE, 'timestamptz'::REGTYPE) THEN
             RAISE EXCEPTION '%: dimensão "%": tipo time exige date ou timestamp (é %)', v_lbl, r.key, v_type;
         END IF;
-        IF r.what = 'medida' AND r.value->>'agg' IN ('sum', 'avg', 'percentile') AND v_cat <> 'N' THEN
+        IF r.what = 'medida' AND r.value->>'agg' IN ('sum', 'avg', 'percentile', 'stddev', 'stddev_pop') AND v_cat <> 'N' THEN
             RAISE EXCEPTION '%: medida "%": % exige uma expressão numérica (é %)', v_lbl, r.key, r.value->>'agg', v_type;
         END IF;
         IF r.what = 'medida' AND r.value->>'agg' = 'sum_boolean' AND v_type <> 'boolean'::REGTYPE THEN
@@ -1613,6 +1615,10 @@ $$;
 -- ------------------------------------------------------------------------------
 -- Agregação de uma medida, com o filtro da métrica. Numérica (::NUMERIC), exceto
 -- min/max, que mantêm o tipo da expressão (ex.: a data do primeiro pedido).
+-- Desvio padrão (#125): stddev é o amostral (stddev_samp, o STDDEV do PostgreSQL e o de
+-- gold_pipeline_health/conduit.health), stddev_pop o populacional. Como no PostgreSQL:
+-- sem linhas, NULL nos dois; com uma linha, stddev NULL e stddev_pop 0. Num cumulative,
+-- o desvio é o das linhas da janela (recalculado, não acumulado).
 CREATE OR REPLACE FUNCTION dag_semantic.fn_measure_sql(p_model JSONB, p_measure TEXT, p_filter TEXT, p_numeric BOOLEAN)
 RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE
@@ -1629,6 +1635,7 @@ BEGIN
         WHEN 'count'          THEN format('count(%s)', COALESCE(v_e, '*'))
         WHEN 'count_distinct' THEN format('count(DISTINCT %s)', v_e)
         WHEN 'percentile'     THEN format('percentile_cont(%s) WITHIN GROUP (ORDER BY %s)', (v_def->>'p')::NUMERIC, v_e)
+        WHEN 'stddev'         THEN format('stddev_samp(%s)', v_e)
         WHEN 'sum_boolean'    THEN 'count(*)'
         ELSE format('%s(%s)', v_agg, v_e) END;
     IF v_agg = 'sum_boolean' THEN

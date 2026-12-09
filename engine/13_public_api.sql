@@ -1262,16 +1262,7 @@ LANGUAGE sql STABLE AS $$
     JOIN dag_engine.tasks t ON t.dag_name = f.dag_name;
 $$;
 
-CREATE OR REPLACE FUNCTION conduit.health(dag_name TEXT)
-RETURNS TABLE (dag_name TEXT, task_name TEXT, total_runs BIGINT, success_rate NUMERIC, retry_rate NUMERIC,
-               p50_ms NUMERIC, p95_ms NUMERIC, health_score NUMERIC, health_label TEXT)
-LANGUAGE sql STABLE AS $$
-    SELECT ft.dag_name, h.task_name::TEXT, h.total_runs::BIGINT, h.success_rate::NUMERIC, h.retry_rate::NUMERIC,
-           h.p50_ms::NUMERIC, h.p95_ms::NUMERIC, h.health_score::NUMERIC, h.health_label::TEXT
-    FROM dag_engine.fn_dag_family_tasks(health.dag_name) ft
-    JOIN dag_medallion.gold_pipeline_health h ON h.dag_name = ft.dag_name AND h.task_name = ft.task_name
-    ORDER BY ft.dag_name, h.health_score, h.task_name;
-$$;
+-- conduit.health: engine/18 (métricas da camada semântica, #125)
 
 CREATE OR REPLACE FUNCTION conduit.run_profile(dag_name TEXT, run_date DATE DEFAULT NULL)
 RETURNS TABLE (dag_name TEXT, task_name TEXT, status TEXT, attempt INT, start_offset_ms NUMERIC,
@@ -2013,9 +2004,6 @@ COMMENT ON FUNCTION conduit.mermaid(TEXT, INT) IS
     'Diagrama Mermaid (flowchart) do DAG; version_id renderiza uma versão histórica.';
 COMMENT ON FUNCTION conduit.diff_versions(INT, INT) IS
     'Diferenças entre duas versões de um DAG: tasks adicionadas, removidas e alteradas.';
-COMMENT ON FUNCTION conduit.health(TEXT) IS
-    'Saúde por task ativa do DAG (e dos DAGs que ele dispara): execuções, taxa de sucesso e de retry, '
-    'p50/p95 e health score com rótulo (dag_medallion.gold_pipeline_health).';
 COMMENT ON FUNCTION conduit.run_profile(TEXT, DATE) IS
     'Perfil de uma run (padrão: a última) e das runs filhas que ela disparou: por task, início relativo '
     'ao começo da run, espera na fila, duração, volume, status, SLA e anomalia.';

@@ -4,8 +4,8 @@
 -- Telemetria do motor declarada na camada semântica (#98, parte da #71): os cubos e
 -- as fontes das funções por DAG viram modelos semânticos, e sucesso, retry, p50/p95,
 -- wall, paralelismo, aprovação de contratos e DORA passam a ter uma definição única,
--- como métricas. conduit.task_performance, version_impact, reliability e dora
--- consultam essas métricas (dag_semantic.fn_engine_metrics) em vez de views escritas à
+-- como métricas. conduit.task_performance, version_impact, reliability, dora e health
+-- (#125) consultam essas métricas (dag_semantic.fn_engine_metrics) em vez de views escritas à
 -- mão: redefinir uma métrica muda o resultado de todas as funções que a usam.
 --
 -- Nomes: modelos, métricas, medidas e entidades do motor começam por engine_, prefixo
@@ -33,7 +33,8 @@
 --   engine_task_runs       run × task lógica: do cubo de execução se a run já está nele,
 --                          de task_instances se não (is_open). A única fonte do wall da
 --                          task: task_performance vê as duas, version_impact só as fechadas.
---   engine_executions      sucesso, p95, fila e chunks de version_impact
+--   engine_executions      sucesso, p95, fila e chunks de version_impact; execuções,
+--                          sucesso, retry, p50, p95 e desvio padrão de health (#125)
 --   engine_runs            runs e taxa de sucesso de reliability: só as runs terminadas
 --                          (uma run em andamento não é uma run sem sucesso)
 --   engine_run_log         dag_engine.dag_runs (todas as runs, inclusive em andamento)
@@ -117,7 +118,13 @@ BEGIN
                         "engine_exec_rows": {"agg": "sum", "expr": "rows_processed"},
                         "engine_exec_final_tasks": {"agg": "count_distinct", "expr": "CASE WHEN is_final_attempt THEN task_name END"},
                         "engine_exec_ok_queue_avg": {"agg": "avg",
-                                                     "expr": "CASE WHEN is_final_attempt AND outcome = ''SUCCESS'' THEN queue_wait_ms END"}}',
+                                                     "expr": "CASE WHEN is_final_attempt AND outcome = ''SUCCESS'' THEN queue_wait_ms END"},
+                        "engine_exec_final_p50": {"agg": "percentile", "p": 0.5,
+                                                  "expr": "CASE WHEN is_final_attempt THEN duration_ms END"},
+                        "engine_exec_final_p95": {"agg": "percentile", "p": 0.95,
+                                                  "expr": "CASE WHEN is_final_attempt THEN duration_ms END"},
+                        "engine_exec_final_stddev": {"agg": "stddev",
+                                                     "expr": "CASE WHEN is_final_attempt THEN duration_ms END"}}',
         description => 'Telemetria do motor: cubo de execução (dag_medallion.gold_execution_cube), uma linha por run × task × tentativa.'),
     conduit.metric('engine_executions', measure => 'engine_exec_final',
         description => 'Execuções (tentativa final de cada task em cada run).'),
@@ -141,6 +148,13 @@ BEGIN
         description => 'Tasks físicas (chunks) distintas executadas.'),
     conduit.metric('engine_execution_queue_wait_ms', measure => 'engine_exec_ok_queue_avg',
         description => 'Espera média na fila das execuções bem-sucedidas (ms).'),
+    -- Duração de todas as execuções finais, inclusive as que falharam (conduit.health, #125)
+    conduit.metric('engine_execution_duration_p50_ms', measure => 'engine_exec_final_p50',
+        description => 'Mediana da duração das execuções, inclusive as que falharam (ms).'),
+    conduit.metric('engine_execution_duration_p95_ms', measure => 'engine_exec_final_p95',
+        description => 'p95 da duração das execuções, inclusive as que falharam (ms).'),
+    conduit.metric('engine_execution_duration_stddev_ms', measure => 'engine_exec_final_stddev',
+        description => 'Desvio padrão amostral (stddev) da duração das execuções, inclusive as que falharam (ms); NULL com menos de duas.'),
 
     -- Cubo de run (#91)
     conduit.semantic_model('engine_runs', 'dag_medallion.gold_run_cube',
@@ -579,7 +593,12 @@ INSERT INTO dag_semantic.engine_queries AS q (name, metrics, group_by, "where", 
            'engine_incidents', 'engine_incidents_recovered', 'engine_incidents_open',
            'engine_time_to_restore_median_ms', 'engine_time_to_restore_avg_ms'],
      ARRAY['dag_name'], 'metric_time >= ''{{from}}'' AND metric_time < ''{{to}}''', 'day',
-     'conduit.dora', ARRAY['TEXT'] || array_fill('NUMERIC'::TEXT, ARRAY[11]))
+     'conduit.dora', ARRAY['TEXT'] || array_fill('NUMERIC'::TEXT, ARRAY[11])),
+    ('health',
+     ARRAY['engine_executions', 'engine_execution_success_rate', 'engine_execution_retry_rate',
+           'engine_execution_duration_p50_ms', 'engine_execution_duration_p95_ms', 'engine_execution_duration_stddev_ms'],
+     ARRAY['dag_name', 'task_name'], 'is_final_attempt = TRUE', 'day',
+     'conduit.health', ARRAY['TEXT', 'TEXT'] || array_fill('NUMERIC'::TEXT, ARRAY[6]))
 ON CONFLICT (name) DO UPDATE SET metrics = EXCLUDED.metrics, group_by = EXCLUDED.group_by, "where" = EXCLUDED."where",
                                  grain = EXCLUDED.grain, consumer = EXCLUDED.consumer, types = EXCLUDED.types,
                                  catalog_state = NULL, sql = NULL
@@ -885,6 +904,48 @@ LANGUAGE sql STABLE AS $$
     ORDER BY fam.depth, fam.dag_name;
 $$;
 
+-- Saúde por task física ativa do DAG e dos que ele dispara (#125; era a view
+-- dag_medallion.gold_pipeline_health, que continua para os relatórios), das execuções
+-- finais do cubo de execução: execuções (engine_executions), sucesso e retry
+-- (engine_execution_success_rate, engine_execution_retry_rate), p50, p95 e desvio padrão
+-- amostral da duração (engine_execution_duration_*_ms, todas as execuções finais). Os
+-- arredondamentos (2 casas, antes do score), o score composto e o rótulo são os de antes:
+--   score = (sucesso × 0,6 + (100 − retry) × 0,2 + estabilidade) × min(execuções / 10, 1)
+--   estabilidade = 20 se o desvio ≤ p50/2 (ou NULL: uma execução só), senão
+--                  20 / (1 + (desvio − p50/2) / p50)
+CREATE OR REPLACE FUNCTION conduit.health(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, task_name TEXT, total_runs BIGINT, success_rate NUMERIC, retry_rate NUMERIC,
+               p50_ms NUMERIC, p95_ms NUMERIC, health_score NUMERIC, health_label TEXT)
+LANGUAGE sql STABLE AS $$
+    WITH m AS (
+        SELECT m.dag_name, m.task_name, m.n::BIGINT AS total_runs, round(m.ok, 2) AS success_rate,
+               round(m.retry, 2) AS retry_rate, round(m.p50, 2) AS p50_ms, round(m.p95, 2) AS p95_ms,
+               round(m.sd, 2) AS stddev_ms
+        FROM dag_semantic.fn_engine_metrics(health.dag_name, TRUE, 'health')
+             AS m(dag_name TEXT, task_name TEXT, n NUMERIC, ok NUMERIC, retry NUMERIC, p50 NUMERIC, p95 NUMERIC, sd NUMERIC)
+    ),
+    scored AS (
+        SELECT m.*,
+               round(
+                   ( (m.success_rate * 0.60)
+                     + ((100 - m.retry_rate) * 0.20)
+                     + CASE WHEN COALESCE(m.stddev_ms, 0) > (m.p50_ms * 0.5)
+                            THEN (100 * 0.20 / (1 + (m.stddev_ms - (m.p50_ms * 0.5)) / NULLIF(m.p50_ms, 0)))
+                            ELSE 20.00 END
+                   ) * CASE WHEN m.total_runs < 10 THEN (m.total_runs::NUMERIC / 10) ELSE 1.0 END
+               , 2) AS health_score
+        FROM m
+    )
+    SELECT ft.dag_name, s.task_name, s.total_runs, s.success_rate, s.retry_rate, s.p50_ms, s.p95_ms, s.health_score,
+           CASE WHEN s.total_runs < 10    THEN '🔵 CALIBRANDO'
+                WHEN s.health_score >= 95 THEN '🟢 SAUDÁVEL'
+                WHEN s.health_score >= 70 THEN '🟡 ATENÇÃO'
+                ELSE                           '🔴 CRÍTICO' END
+    FROM dag_engine.fn_dag_family_tasks(health.dag_name) ft
+    JOIN scored s ON s.dag_name = ft.dag_name AND s.task_name = ft.task_name
+    ORDER BY ft.dag_name, s.health_score, s.task_name;
+$$;
+
 COMMENT ON VIEW dag_semantic.vw_engine_task_runs IS
     'Run × task lógica (chunks somados): pedaços, todos em SUCCESS, wall e trabalho; do cubo de execução, ou de '
     'task_instances se a run ainda não está nele (is_open). Fonte do modelo engine_task_runs (#98, #126).';
@@ -906,6 +967,10 @@ COMMENT ON FUNCTION conduit.dora(TEXT, TIMESTAMP, TIMESTAMP) IS
     'os últimos dag_engine.analytics_window_days dias): deploys e deploys por semana, lead time (mediana e média), '
     'taxa de falha por mudança (alguma das N primeiras runs da versão falhou; GUC dag_engine.change_failure_runs) '
     'e tempo de recuperação dos incidentes (mediana e média). Métricas engine_* da camada semântica.';
+COMMENT ON FUNCTION conduit.health(TEXT) IS
+    'Saúde por task ativa do DAG (e dos DAGs que ele dispara): execuções, taxa de sucesso e de retry, p50/p95 e '
+    'health score (com o desvio padrão da duração) com rótulo, das execuções finais do cubo de execução. '
+    'Métricas engine_execution_* da camada semântica (#125).';
 COMMENT ON FUNCTION dag_semantic.fn_engine_semantic_spec() IS
     'Modelos e métricas engine_* da telemetria do motor (#98), na forma de conduit.deploy_semantic.';
 COMMENT ON FUNCTION dag_semantic.fn_install_engine_semantic() IS

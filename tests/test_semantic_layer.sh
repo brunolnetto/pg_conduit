@@ -383,8 +383,8 @@ same "stddev = stddev_samp e stddev_pop, por status e mês" \
      FROM st.orders GROUP BY 1, 2" \
     "SELECT * FROM conduit.metrics_rows(ARRAY['st_amount_sd', 'st_amount_sd_pop'], ARRAY['metric_time', 'status'], NULL, 'month')
          AS r(t DATE, s TEXT, sd NUMERIC, pop NUMERIC)"
-expect_value "uma linha: stddev NULL e stddev_pop 0 (como no PostgreSQL)" "NULL|0" \
-    "SELECT COALESCE(sd::TEXT, 'NULL') || '|' || round(pop, 6)::TEXT
+expect_value "uma linha: stddev NULL e stddev_pop 0 (como no PostgreSQL)" "NULL|true" \
+    "SELECT COALESCE(sd::TEXT, 'NULL') || '|' || (pop = 0)::TEXT
      FROM conduit.metrics_rows(ARRAY['st_amount_sd', 'st_amount_sd_pop'], NULL, 'order_id = 7') AS r(sd NUMERIC, pop NUMERIC)"
 expect_value "nenhuma linha: NULL nos dois" "NULL|NULL" \
     "SELECT COALESCE(sd::TEXT, 'NULL') || '|' || COALESCE(pop::TEXT, 'NULL')

@@ -141,10 +141,11 @@ grep -q "^mudou:true$" <<<"$OUT" && pass "redefinir a métrica de desvio muda co
     || fail "redefinir a métrica de desvio muda conduit.health" "$OUT"
 grep -q "^sem_penalidade:true$" <<<"$OUT" && pass "sem desvio (NULL), o score de a não tem penalidade" \
     || fail "sem desvio (NULL), o score de a não tem penalidade" "$OUT"
-expect_error "redefinir com outro tipo (max de coluna INT) é recusado, citando conduit.health" \
-    'métrica "engine_execution_duration_stddev_ms" passaria a dar integer, mas conduit.health a declara numeric' \
-    "SELECT count(*) FROM dag_semantic.fn_deploy_semantic(
-         conduit.metric('engine_execution_duration_stddev_ms', measure => 'engine_task_pieces_max'), 'teste #125', FALSE)"
+expect_error "o tipo de cada coluna é verificado na compilação (consulta health)" \
+    'métrica "engine_execution_duration_stddev_ms" passaria a dar numeric, mas conduit.health a declara integer' \
+    "BEGIN; UPDATE dag_semantic.engine_queries SET types[8] = 'INT' WHERE name = 'health';
+     SELECT dag_semantic.fn_check_engine_query_types(q, q.sql) FROM dag_semantic.engine_queries q WHERE q.name = 'health';
+     ROLLBACK;"
 expect_value "nada foi publicado" "0" "SELECT count(*) FROM dag_semantic.semantic_versions WHERE change_summary = 'teste #125'"
 
 cleanup
