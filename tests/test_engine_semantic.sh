@@ -54,8 +54,10 @@ expect_value "cenário: 6 runs de es_main, 1 falha" "6|5" \
 
 # ------------------------------------------------------------------------------
 section "Instalação: modelos e métricas do motor"
+# #132: engine_task_executions e engine_task_run_execs saíram (duplicavam engine_executions
+# e engine_task_runs; test_engine_semantic_retired)
 expect_value "os cubos e as fontes das funções por DAG são modelos engine_*" \
-    "engine_changes,engine_executions,engine_incidents,engine_occupancy,engine_quality,engine_run_log,engine_runs,engine_task_executions,engine_task_run_execs,engine_task_runs" \
+    "engine_changes,engine_executions,engine_incidents,engine_occupancy,engine_quality,engine_run_log,engine_runs,engine_task_runs" \
     "SELECT string_agg(name, ',' ORDER BY name) FROM conduit.semantic_models WHERE name LIKE 'engine\_%'"
 expect_true "sucesso, retry, p50/p95, wall, paralelismo, contratos e DORA são métricas" \
     "SELECT count(*) = 13 FROM conduit.semantic_metrics WHERE name IN (
@@ -91,15 +93,6 @@ expect_value "vw_engine_task_runs: run × task lógica (runs fechadas, do cubo d
     "SELECT count(*) FILTER (WHERE task_name = 'a') || ':' || count(*) FILTER (WHERE task_name = 'b') || ':'
             || count(*) FILTER (WHERE task_name = 'b' AND succeeded)
      FROM dag_semantic.vw_engine_task_runs WHERE dag_name = 'es_main'"
-# #126: a fonte passou do fato (com dag_runs) para o cubo de execução
-expect_true "vw_engine_task_executions: as execuções finais do cubo de execução" \
-    "SELECT (SELECT count(*) FROM dag_semantic.vw_engine_task_executions WHERE dag_name = 'es_main')
-          = (SELECT count(*) FROM dag_medallion.gold_execution_cube WHERE dag_name = 'es_main' AND is_final_attempt)"
-expect_true "vw_engine_task_run_execs: wall = último fim − primeiro início, trabalho = soma" \
-    "SELECT bool_and(r.wall_ms = EXTRACT(EPOCH FROM (e.end_ts - e.start_ts)) * 1000 AND r.work_ms = e.duration_ms)
-     FROM dag_semantic.vw_engine_task_run_execs r
-     JOIN dag_semantic.vw_engine_task_executions e ON e.run_id = r.run_id AND e.task_name = r.logical_task_name
-     WHERE r.dag_name = 'es_main'"
 expect_true "vw_engine_changes: o cubo de mudança com o lead time" \
     "SELECT count(*) = 2 AND count(lead_time_ms) = 2 FROM dag_semantic.vw_engine_changes WHERE dag_name = 'es_main'"
 
