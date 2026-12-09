@@ -798,6 +798,34 @@ BEGIN
 END;
 $$;
 
+-- Cubos de execução e de run das runs que estão no fato e não estão no cubo: o histórico
+-- de uma instalação atualizada de uma versão sem os cubos (#90, #91), que as funções por
+-- DAG leem desde a #126. Chamada na carga do motor (engine/99, depois de todos os objetos:
+-- o cubo de execução lê dim_task). Idempotente: sem run faltando, não grava nada.
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_load_missing_cubes()
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_run INT;
+BEGIN
+    FOR v_run IN
+        SELECT DISTINCT f.run_id FROM dag_medallion.fato_task_exec f
+        JOIN dag_engine.dag_runs dr ON dr.run_id = f.run_id
+        WHERE NOT EXISTS (SELECT 1 FROM dag_medallion.gold_execution_cube c WHERE c.run_id = f.run_id)
+        ORDER BY f.run_id
+    LOOP
+        CALL dag_medallion.proc_upsert_execution_cube(v_run);
+    END LOOP;
+    FOR v_run IN
+        SELECT DISTINCT f.run_id FROM dag_medallion.fato_task_exec f
+        JOIN dag_engine.dag_runs dr ON dr.run_id = f.run_id
+        WHERE NOT EXISTS (SELECT 1 FROM dag_medallion.gold_run_cube c WHERE c.run_id = f.run_id)
+        ORDER BY f.run_id
+    LOOP
+        CALL dag_medallion.proc_upsert_run_cube(v_run);
+    END LOOP;
+END;
+$$;
+
 -- Partes da telemetria que não dependem de uma run: arestas de dependência, views gold
 -- materializadas, a carga incremental do cubo de ocupação e as consultas salvas materializadas. Chamada por proc_run_medallion (runs não-BACKFILL)
 -- e uma vez no fim de proc_catchup.
