@@ -26,6 +26,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - [Orchestration across clusters](#orchestration-across-clusters)
 - [Multi-primary clusters: the control node](#multi-primary-clusters-the-control-node)
 - [Multi-primary: collision-free IDs](#multi-primary-collision-free-ids)
+- [Multi-primary: run claims](#multi-primary-run-claims)
 - [Important Caveats](#important-caveats)
 - [Development Workflow](#development-workflow)
 - [License](#license)
@@ -291,6 +292,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
 | `conduit.control_node` | the designated control node (`system_identifier`, `set_at`, `is_this_node`); empty = single node ([details](#multi-primary-clusters-the-control-node)) |
+| `conduit.run_claims` | which node each (DAG, date) belongs to (`system_identifier`, `claimed_at`, `is_this_node`) and its run (`run_id` NULL while the run does not exist here) ([details](#multi-primary-run-claims)) |
 | `conduit.coordinators` | one row per run in progress: the coordinator that owns it (node `system_identifier`, timeline, pid), lease expiry, time remaining and `expired` ([details](#coordinator-lease-and-fencing)) |
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
@@ -746,7 +748,8 @@ A contract declares what a table must look like: a table the DAG writes, checked
 tasks that write it (`"role": "producer"`, the default), or a table the DAG only reads, a
 source or another DAG's output, checked at the start of the run (`"role": "consumer"`). The
 deploy checks it against the catalog; every run checks it against the data, before the
-tasks that read the table.
+tasks that read the table. A table on a [remote executor](#remote-executors) is written
+`"<executor>:schema.table"`: the catalog and the data are checked there.
 
 ```sql
 CALL conduit.deploy('{
@@ -1200,6 +1203,10 @@ A requeued run rebuilds its tasks from its version's spec, and all of them run a
 Each recovery is logged as a `FAILOVER_RECOVERY` alert (`conduit.alerts`, `NOTIFY dag_alerts`),
 and the `RUNNING → PENDING` transitions show in `conduit.audit_trail`.
 
+A task that was running on a [remote executor](#remote-executors) is cancelled there first
+(its backend's pid is in `dag_engine.async_workers`), so the resent attempt never overlaps
+the old one; the alert lists it in `cancelled_remote`.
+
 `conduit.run` on a day whose run is orphaned recovers it (requeue) instead of failing. If the
 run's coordinator is alive, it fails with `já está RUNNING em ..., coordenada por ...`.
 
@@ -1254,20 +1261,43 @@ CALL conduit.deploy('{"name": "nightly", "tasks": [
   `CALL` or `SELECT` from its own catalog.
 - **`conduit.install_executor(name)`** installs `conduit_executor.run_task` on the
   executor. It applies the run's context to the session before calling the routine, so
-  the routine can use `conduit.run_date()`, `conduit.run_id()`, `conduit.dag_name()`,
-  `conduit.in_chunk()`, `conduit.chunk_window()` and `conduit.report_rows()` (on an
-  executor without pg_conduit it also creates these functions). Without it, remote tasks
+  the routine can use `conduit.run_date()`, `conduit.prev_run_date()`, `conduit.run_id()`,
+  `conduit.dag_name()`, `conduit.in_chunk()`, `conduit.chunk_window()` and
+  `conduit.report_rows()` (on an executor without pg_conduit it also creates these
+  functions). `prev_run_date()` comes computed in the run's context (the schedule of the
+  run's version, or of the orchestrator that triggered it); `prev_run_date(d)` applies the
+  same schedule to another date. Without it, remote tasks
   still run: the routine gets its arguments, and a function that returns an integer
   reports it as the volume.
 - **Deploy.** The routine is checked in the executor's catalog: a missing routine or a
   wrong arity is an error. If the executor does not answer, the deploy goes on with a
   `WARNING` and the run fails while it stays down. Arguments are evaluated on the
   executor, so they are not prepared on the coordinator. When `call_args` is omitted, the
-  coordinator's catalog can't resolve the arity: a remote routine gets `["$1"]`; declare
-  `"call_args": []` for one that takes no argument.
+  arity is resolved in the executor's catalog with the local rule (`["$1"]` for a routine
+  that takes the date, `[]` for one without parameters, a `WARNING` for a single parameter
+  that is not a date) and kept in `dag_engine.executor_routines`; if the executor has
+  never answered, the task gets `["$1"]`.
+- **Data contracts.** A contract can check a table on an executor:
+  `"table": "<executor>:schema.table"`, the lineage notation. The deploy checks the table,
+  columns, types and expressions in the executor's catalog (a `WARNING` if it does not
+  answer), the writers come from the remote lineage, and the gate task runs every check
+  on the executor through one connection and records the results on the coordinator
+  (`conduit.contract_results`). `references` point to a table on the same executor.
 - **Failures.** An error in the remote routine is the task's error (the remote message).
   An executor that can't be reached fails the attempt with `executor "<name>"
   indisponível: ...`; retries apply, and there is no fallback to local execution.
+- **Coordinator failover.** The dispatch records the remote backend's pid in
+  `dag_engine.async_workers` (with the executor and the task), which replicates with the
+  run. `conduit.recover_runs` cancels that backend on the executor (`pg_cancel_backend`,
+  then `pg_terminate_backend` after `dag_engine.executor_cancel_wait`, default 5 s) over a
+  new connection before it resends the task, so two attempts never overlap; the
+  `FAILOVER_RECOVERY` alert lists them in `cancelled_remote`. As a second line, pool
+  connections to an executor carry `dag_engine.executor_conn_options` (default
+  `-c client_connection_check_interval=10s` and `tcp_keepalives_*`): an orphaned query
+  stops by itself once its backend notices the coordinator is gone. The check needs
+  PostgreSQL 14+ on the executor; for an older one, drop it from the setting. A DSN that
+  already sets `options`, or a URI DSN, is left as is; set the setting to `''` to turn it
+  off.
 - **Lineage.** The executor's routines and tables are read from its catalog and shown as
   `<executor>:schema.table`, so `conduit.lineage_check` and `conduit.mermaid` see remote
   reads and writes without mixing them with local tables of the same name.
@@ -1342,7 +1372,8 @@ SELECT * FROM conduit.control_node;  -- system_identifier, set_at, is_this_node
 - The pg_cron jobs stay registered on every node but act only on the control node; on the
   others they return at once: a DAG's schedule (`dag_run_<dag>`, which calls
   `dag_engine.proc_scheduled_run`), `dag_alert_check` and `dag_recover_runs`.
-- `conduit.run`, `catchup` and `clear_run` still run on any node, and every query works
+- `conduit.run`, `catchup` and `clear_run` still run on any node (two nodes cannot both
+  run the same DAG and date: see [run claims](#multi-primary-run-claims)), and every query works
   everywhere. `conduit.diagnose` reports `is_control_node` and `control_node` under `node`.
 - To move the role (the control node is down), run `conduit.set_control_node()` on the new
   one; `conduit.unset_control_node()` goes back to single-node behavior. A promoted
@@ -1401,6 +1432,50 @@ SELECT * FROM conduit.configure_node(1, 2);   -- on node B
   with the same keys (1 to 7) on every node, so leave it out of the publication too, or
   let replication keep the existing row. Classes you add by hand take keys from the
   interleaved sequence.
+
+## Multi-primary: run claims
+
+With several primaries, `conduit.run` (or a schedule, a catchup, a `trigger_dag`) on two
+nodes for the same DAG and date would create two runs: the advisory locks and the
+[coordinator lease](#coordinator-lease-and-fencing) do not cross nodes, and with
+interleaved IDs the two runs get different `run_id`s. So before creating a run, the
+coordinator **claims** its natural key, `(dag_name, run_date)`, for its node in
+`dag_engine.run_claims`, a replicated table (shown by `conduit.run_claims`):
+
+```sql
+SELECT dag_name, run_date, system_identifier, claimed_at, is_this_node, run_id, run_status
+FROM conduit.run_claims;
+```
+
+- **A claim from another node is refused** at once: `pg_conduit: a run de <dag> em <date>
+  pertence ao nó <system_identifier>, reivindicada em ...`, nothing is created. If that node
+  is gone for good, `CALL conduit.clear_run(dag, date)` frees the date (it also works on
+  a claim without a run).
+- **Settle window.** After claiming, the coordinator commits the claim, waits
+  `dag_engine.claim_settle` and reads it again; it creates the run (and dispatches the
+  first task) only if the claim is still its own. The window must exceed the replication
+  lag between primaries. Default: **2 seconds when `node_count > 1`** in
+  `conduit.configure_node`, and **zero on a single node**, so the common case does not
+  wait. Setting the GUC always wins (`'0'` turns it off):
+  `ALTER DATABASE conduit SET dag_engine.claim_settle = '5s';`
+- **Tie-break.** When replication applies two claims of the same date, the one with the
+  smaller `(claimed_at, system_identifier)` must win; configure the conflict resolution of
+  the replication extension to keep it.
+- **During the run**, the coordinator checks on every loop turn, next to the lease, that
+  the claim is still its node's. If a conflict applied later gave the date to another node,
+  it stops with `pg_conduit: a reivindicação da run ... passou ao nó ...`, like a lost
+  lease. Such a run is not an orphan: `recover_runs` does not take it back.
+- **Lifecycle.** The claim stays after the run ends (the date is done there).
+  `clear_run` and `reset_dag` remove it; `recover_runs` (or `conduit.run` on the same day)
+  moves the claim of an orphan run to the node that resumes it, so a run left by a
+  primary that went down can be finished on another one.
+- `catchup` skips a date claimed by another node (neither cleared nor rerun) and reports
+  it as a failure of the range; `trigger_dag` fails the task instead of clearing and
+  rerunning the other node's run. A `trigger_dag` to a remote cluster leaves the claims
+  to that cluster: its own `proc_run_dag` claims the date there and refuses another node's
+  claim, but a `FAILED` run there is cleared first, like `clear_run`, whichever node of
+  that cluster claimed it (remotes of earlier versions have no claims to check).
+- Runs created before claims existed have none; they behave as before.
 
 ## Important Caveats
 
