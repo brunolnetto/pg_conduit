@@ -284,7 +284,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Query | Returns |
 |---|---|
 | `conduit.dags` | one row per DAG: active version, schedule, task count, last run |
-| `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id` |
+| `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id`, `trigger_source` |
 | `conduit.remotes`, `conduit.remote_runs`, `conduit.federated_runs` | registered remote clusters (DSN masked); the remote child run each task triggered; the runs of this cluster and of every remote in one view, see [Orchestration across clusters](#orchestration-across-clusters) |
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
@@ -300,8 +300,9 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations) |
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
 | `conduit.executions(dag_name)` | the execution cube: one row per run × task × attempt, with version, date, topology, chunk, outcome, duration, queue wait, volume, SLA and metrics accumulated up to that run, see [Execution cube](#execution-cube) |
+| `conduit.run_facts(dag_name)` | the run cube: one row per run, with version, date, origin (`trigger_source`), milestones, wall, work, parallelism, critical path, queue, tasks by status, retries and volume, see [Run cube](#run-cube) |
 | `conduit.table_layers` | tables with a registered layer or touched by active tasks: layer (NULL = not registered), tasks that write and read each one |
-| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`, `quality`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
+| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`, `quality`, `run_facts` (the 30 latest runs)); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
 | `conduit.version_impact(dag_name)` | per task and version, against the previous one: success rate, logical-task wall, p95, queue wait and an impact signal (INCREMENTAL runs only) |
 | `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition |
 | `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, when an attempt fails (retry or final failure), its error |
@@ -321,7 +322,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
 `task_performance`, `diff_versions(dag_name)`, `version_impact`, `concurrency`, `audit_trail`, `throughput`, `reliability`,
-`health_history`, `anomalies`, `alerts`, `executions`, `quality`, `occupancy`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
+`health_history`, `anomalies`, `alerts`, `executions`, `quality`, `occupancy`, `run_facts`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
 triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
 ### Execution cube
@@ -383,6 +384,48 @@ FROM conduit.quality('daily') GROUP BY run_date, layer ORDER BY run_date, layer;
 
 `conduit.diagnose` has a `quality` section: the latest check of each table × check × column,
 with its accumulated rates, lowest pass rate first.
+
+### Run cube
+
+`conduit.run_facts(dag_name)` reads `dag_medallion.gold_run_cube`, loaded by the telemetry
+step of every run (backfills included). It is an accumulating snapshot, one row per run:
+
+- **Milestones**, in order: `created_at` (the run was created), `first_task_start_at`,
+  `last_task_end_at`, `finished_at` and `loaded_at` (the Gold load). A milestone the run
+  never reached (no task started) stays NULL.
+- **Dimensions:** DAG, version, `run_date`, `day_of_week`, `month`, run type, status,
+  `origin` (`direct`, or `orchestrator` with `parent_run_id` and `parent_dag_name`) and
+  `trigger_source`.
+- **Measures**, which cannot be summed from the execution cube because wall time and
+  parallelism do not add up:
+  - `wall_ms`: run end − creation, the `duration_ms` of `conduit.runs`;
+  - `tasks_wall_ms`: last task end − first task start, the wall of `conduit.task_performance`;
+    `startup_ms`: first task start − creation;
+  - `work_ms`: the sum of the durations of every attempt; `avg_parallelism = work_ms / tasks_wall_ms`;
+  - `critical_path_ms`: the dependency chain (topology of the run's version) with the
+    largest sum of durations;
+  - `queue_ms`, tasks by final status, `retries` (attempts before the final one) and
+    `rows_processed`.
+
+`trigger_source` (also in `dag_runs` and `conduit.runs`) says who started the run:
+
+| Value | Written by |
+|---|---|
+| `manual` | `conduit.run` (and a direct call to `dag_engine.proc_run_dag`) |
+| `cron` | the DAG's pg_cron job (`dag_engine.proc_scheduled_run`) |
+| `catchup` | `conduit.catchup` |
+| `orchestrator` | `conduit.trigger_dag`, local or on a remote cluster |
+| `recovery` | a resumed orphan run: `conduit.recover_runs`, or `conduit.run` on the same day |
+
+Runs created before the column existed keep `trigger_source = NULL`: their origin was not
+recorded, and the engine does not guess it. Upgrading re-registers the pg_cron jobs of
+scheduled DAGs with the new command.
+
+```sql
+-- how much of each day's wall time the critical path explains, per origin
+SELECT run_date, trigger_source, wall_ms, critical_path_ms, avg_parallelism
+FROM conduit.run_facts('daily') ORDER BY run_date;
+```
 `dag_semantic.vw_master` and `dag_semantic.dashboard_config` were removed: the cube replaces
 the first, and nothing read the second.
 

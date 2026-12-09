@@ -54,6 +54,30 @@ BEGIN
 END;
 $$;
 
+-- ------------------------------------------------------------------------------
+-- Origem da run (#91): dag_runs.trigger_source
+-- ------------------------------------------------------------------------------
+-- fn_trigger_source: a origem de uma run que está sendo criada. Vem do GUC de sessão
+-- conduit.trigger_source, que cada ponto de entrada define (conduit.run, o job do
+-- pg_cron, conduit.catchup, conduit.trigger_dag, conduit.recover_runs). Sem ele (chamada
+-- direta a proc_run_dag): orchestrator se a run tem pai, catchup se é BACKFILL, manual
+-- nos demais casos.
+CREATE OR REPLACE FUNCTION dag_engine.fn_trigger_source(p_run_type TEXT)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_source TEXT := NULLIF(current_setting('conduit.trigger_source', true), '');
+BEGIN
+    IF v_source IS NOT NULL AND v_source NOT IN ('manual', 'cron', 'catchup', 'orchestrator', 'recovery') THEN
+        RAISE EXCEPTION 'conduit.trigger_source "%" inválido', v_source
+            USING HINT = 'Use manual, cron, catchup, orchestrator ou recovery.';
+    END IF;
+    RETURN COALESCE(v_source,
+                    CASE WHEN NULLIF(current_setting('conduit.parent_run_id', true), '') IS NOT NULL THEN 'orchestrator'
+                         WHEN p_run_type = 'BACKFILL' THEN 'catchup'
+                         ELSE 'manual' END);
+END;
+$$;
+
 -- fn_worker_dsn: DSN das sessões de worker (dispatch de tasks e conduit.trigger_dag).
 -- Configurável: ALTER DATABASE ... SET dag_engine.worker_dsn = 'host=... dbname=... user=...';
 -- Sem configuração, usa o socket Unix local (caminho explícito: a libpq no processo
@@ -765,10 +789,11 @@ BEGIN
         -- um filho sem schedule usa o do orquestrador)
         INSERT INTO dag_engine.dag_runs (dag_name, run_date, run_type, version_id, parent_run_id,
                                          coordinator_system_identifier, coordinator_timeline,
-                                         coordinator_addr, coordinator_pid)
+                                         coordinator_addr, coordinator_pid, trigger_source)
         VALUES (p_dag_name, p_data, p_run_type, v_version_id,
                 NULLIF(current_setting('conduit.parent_run_id', true), '')::INT,
-                v_me.system_identifier, v_me.timeline, inet_server_addr(), pg_backend_pid())
+                v_me.system_identifier, v_me.timeline, inet_server_addr(), pg_backend_pid(),
+                dag_engine.fn_trigger_source(p_run_type))
         RETURNING run_id INTO v_run_id;
     EXCEPTION WHEN unique_violation THEN
         v_resume := TRUE;
@@ -796,9 +821,12 @@ BEGIN
             SELECT v.version_id, v.spec INTO v_version_id, v_spec
             FROM dag_engine.dag_runs r JOIN dag_engine.dag_versions v ON v.version_id = r.version_id
             WHERE r.run_id = v_run_id;
+            -- A run retomada passa a ter origem recovery (#91), quem quer que a retome
+            -- (conduit.recover_runs ou conduit.run no mesmo dia)
             UPDATE dag_engine.dag_runs
             SET coordinator_system_identifier = v_me.system_identifier, coordinator_timeline = v_me.timeline,
-                coordinator_addr = inet_server_addr(), coordinator_pid = pg_backend_pid()
+                coordinator_addr = inet_server_addr(), coordinator_pid = pg_backend_pid(),
+                trigger_source = 'recovery'
             WHERE run_id = v_run_id;
         ELSE
             RAISE EXCEPTION 'Run já existe para "%" em %.', p_dag_name, p_data
@@ -1054,6 +1082,7 @@ BEGIN
     DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.gold_execution_cube         WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.gold_quality_cube           WHERE run_id = v_run_id;
+    DELETE FROM dag_medallion.gold_run_cube               WHERE run_id = v_run_id;   -- #91
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.dim_run                     WHERE run_id = v_run_id;
 
@@ -1101,6 +1130,7 @@ BEGIN
     DELETE FROM dag_medallion.gold_execution_cube         WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.gold_quality_cube           WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.gold_occupancy_cube         WHERE dag_name = p_dag_name;
+    DELETE FROM dag_medallion.gold_run_cube               WHERE run_id = ANY(v_runs);   -- #91
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.dim_run                     WHERE dag_name = p_dag_name;
     DELETE FROM dag_medallion.dim_dependency_edge         WHERE dag_name = p_dag_name;

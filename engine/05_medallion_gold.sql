@@ -635,6 +635,136 @@ END;
 $$;
 
 -- ============================================================
+-- GOLD: gold_run_cube — o cubo de run (#91, parte 2 do #67)
+-- ============================================================
+-- Snapshot acumulativo: uma linha por run, com os marcos da vida dela (criada, primeira
+-- task, última task, fim, carga do Gold). Carregado por run em proc_run_medallion, também
+-- em BACKFILL, a partir do Silver (fato_task_exec, dim_task) e de dag_runs; um marco que
+-- a run não atingiu (nenhuma task começou) fica NULL.
+--
+-- Dimensões: DAG, versão, data e calendário, tipo de run, status, origem (direct ou
+-- orchestrator, com a run e o DAG pai) e trigger_source (dag_runs; NULL nas runs antigas,
+-- de antes da coluna). Medidas, que não saem do cubo de execução porque wall e
+-- paralelismo não somam (o erro corrigido no #62):
+--   wall_ms          = fim − criação da run (o duration_ms de conduit.runs);
+--   tasks_wall_ms    = última task − primeira task (o wall de conduit.task_performance);
+--   startup_ms       = primeira task − criação;
+--   work_ms          = soma das durações de todas as tentativas;
+--   avg_parallelism  = work_ms / tasks_wall_ms;
+--   critical_path_ms = a cadeia de dependências (topologia da versão da run) com a maior
+--                      soma de durações, todas as tentativas de cada task;
+--   queue_ms         = soma de queue_wait_ms das execuções finais;
+--   tasks por status (execução final), retries (tentativas intermediárias) e volume.
+CREATE TABLE IF NOT EXISTS dag_medallion.gold_run_cube (
+    run_id                INT          PRIMARY KEY,
+    dag_name              VARCHAR(100),
+    version_id            INT,
+    version_tag           VARCHAR(50),
+    run_date              DATE         NOT NULL,
+    day_of_week           INT,           -- 0 = domingo
+    month                 DATE,
+    run_type              VARCHAR(20),
+    run_status            VARCHAR(20),
+    origin                VARCHAR(20),   -- direct | orchestrator
+    parent_run_id         INT,
+    parent_dag_name       VARCHAR(100),
+    trigger_source        VARCHAR(20),   -- manual | cron | catchup | orchestrator | recovery | NULL
+    created_at            TIMESTAMP,     -- marco 1: a run foi criada
+    first_task_start_at   TIMESTAMP,     -- marco 2: a primeira task começou
+    last_task_end_at      TIMESTAMP,     -- marco 3: a última task terminou
+    finished_at           TIMESTAMP,     -- a run fechou
+    loaded_at             TIMESTAMP,     -- marco 4: carga do Gold
+    wall_ms               NUMERIC,
+    startup_ms            NUMERIC,
+    tasks_wall_ms         NUMERIC,
+    work_ms               NUMERIC,
+    avg_parallelism       NUMERIC,
+    critical_path_ms      NUMERIC,
+    queue_ms              NUMERIC,
+    tasks_total           INT,
+    tasks_succeeded       INT,
+    tasks_failed          INT,
+    tasks_upstream_failed INT,
+    tasks_skipped         INT,
+    tasks_pending         INT,
+    retries               INT,
+    rows_processed        BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_gold_run_cube_dag_date ON dag_medallion.gold_run_cube (dag_name, run_date);
+
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_run_cube(p_run_id INT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_finish JSONB := '{}';   -- task → maior soma de durações de uma cadeia que termina nela
+    v_next   JSONB;
+    v_tasks  INT;
+    v_path   NUMERIC;
+BEGIN
+    DELETE FROM dag_medallion.gold_run_cube WHERE run_id = p_run_id;
+
+    -- Caminho crítico: relaxação sobre a topologia da versão da run (dim_task). Converge
+    -- em (profundidade + 1) passadas; o número de tasks é o teto.
+    SELECT count(DISTINCT task_name) INTO v_tasks FROM dag_medallion.fato_task_exec WHERE run_id = p_run_id;
+    FOR i IN 1 .. v_tasks + 1 LOOP
+        SELECT COALESCE(jsonb_object_agg(t.task_name,
+                   t.dur + COALESCE((SELECT max((v_finish->>dep)::NUMERIC) FROM unnest(t.deps) dep), 0)), '{}')
+        INTO v_next
+        FROM (SELECT f.task_name, COALESCE(sum(f.duration_ms), 0) AS dur,
+                     max(dt.dependencies) AS deps   -- a mesma linha da dim_task em toda tentativa
+              FROM dag_medallion.fato_task_exec f
+              LEFT JOIN dag_medallion.dim_task dt ON dt.task_sk = f.task_sk
+              WHERE f.run_id = p_run_id
+              GROUP BY f.task_name) t;
+        EXIT WHEN v_next = v_finish;
+        v_finish := v_next;
+    END LOOP;
+    SELECT max(e.value::NUMERIC) INTO v_path FROM jsonb_each_text(v_finish) e;
+
+    INSERT INTO dag_medallion.gold_run_cube (
+        run_id, dag_name, version_id, version_tag, run_date, day_of_week, month, run_type, run_status,
+        origin, parent_run_id, parent_dag_name, trigger_source,
+        created_at, first_task_start_at, last_task_end_at, finished_at, loaded_at,
+        wall_ms, startup_ms, tasks_wall_ms, work_ms, avg_parallelism, critical_path_ms, queue_ms,
+        tasks_total, tasks_succeeded, tasks_failed, tasks_upstream_failed, tasks_skipped, tasks_pending,
+        retries, rows_processed
+    )
+    SELECT
+        dr.run_id, dr.dag_name, dr.version_id, dv.version_tag, dr.run_date,
+        EXTRACT(DOW FROM dr.run_date)::INT, date_trunc('month', dr.run_date)::DATE, dr.run_type, dr.status,
+        CASE WHEN dr.parent_run_id IS NULL THEN 'direct' ELSE 'orchestrator' END, dr.parent_run_id, pr.dag_name,
+        dr.trigger_source,
+        dr.start_ts, f.first_start, f.last_end, dr.end_ts, clock_timestamp(),
+        EXTRACT(EPOCH FROM (dr.end_ts - dr.start_ts)) * 1000,
+        EXTRACT(EPOCH FROM (f.first_start - dr.start_ts)) * 1000,
+        EXTRACT(EPOCH FROM (f.last_end - f.first_start)) * 1000,
+        f.work,
+        round(f.work / NULLIF(EXTRACT(EPOCH FROM (f.last_end - f.first_start)) * 1000, 0), 2),
+        v_path, f.queue,
+        COALESCE(f.n_total, 0), COALESCE(f.n_ok, 0), COALESCE(f.n_failed, 0), COALESCE(f.n_upstream, 0),
+        COALESCE(f.n_skipped, 0), COALESCE(f.n_pending, 0), COALESCE(f.n_retries, 0), COALESCE(f.n_rows, 0)
+    FROM dag_engine.dag_runs dr
+    LEFT JOIN dag_engine.dag_versions dv ON dv.version_id = dr.version_id
+    LEFT JOIN dag_engine.dag_runs pr     ON pr.run_id = dr.parent_run_id
+    LEFT JOIN LATERAL (
+        SELECT min(x.start_ts)                                                    AS first_start,
+               max(x.end_ts)                                                      AS last_end,
+               sum(x.duration_ms)                                                 AS work,
+               sum(x.queue_wait_ms) FILTER (WHERE x.is_final_attempt)             AS queue,
+               count(*) FILTER (WHERE x.is_final_attempt)                         AS n_total,
+               count(*) FILTER (WHERE x.is_final_attempt AND x.final_status = 'SUCCESS')         AS n_ok,
+               count(*) FILTER (WHERE x.is_final_attempt AND x.final_status = 'FAILED')          AS n_failed,
+               count(*) FILTER (WHERE x.is_final_attempt AND x.final_status = 'UPSTREAM_FAILED') AS n_upstream,
+               count(*) FILTER (WHERE x.is_final_attempt AND x.final_status = 'SKIPPED')         AS n_skipped,
+               count(*) FILTER (WHERE x.is_final_attempt AND x.final_status IN ('PENDING', 'RUNNING')) AS n_pending,
+               count(*) FILTER (WHERE NOT x.is_final_attempt)                     AS n_retries,
+               sum(x.rows_processed) FILTER (WHERE x.is_final_attempt)            AS n_rows
+        FROM dag_medallion.fato_task_exec x WHERE x.run_id = dr.run_id
+    ) f ON TRUE
+    WHERE dr.run_id = p_run_id;
+END;
+$$;
+
+-- ============================================================
 -- O META-DAG PROCESSOR (Chamado Autônomo pelo Motor Principal da DAG)
 -- ============================================================
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_run_medallion(p_run_id INT)
@@ -652,6 +782,7 @@ BEGIN
     CALL dag_medallion.proc_upsert_fato_task_exec(p_run_id);
     CALL dag_medallion.proc_upsert_execution_cube(p_run_id);     -- cubo de execução (#67)
     CALL dag_medallion.proc_upsert_quality_cube(p_run_id);       -- cubo de qualidade (#92, engine/14)
+    CALL dag_medallion.proc_upsert_run_cube(p_run_id);           -- cubo de run (#91)
     CALL dag_medallion.proc_upsert_health_cumulative(p_run_id);  -- NOVO (DATINT)
     CALL dag_medallion.proc_upsert_health_array(p_run_id);       -- NOVO (DATINT)
     CALL dag_medallion.proc_upsert_dim_run(p_run_id);             -- dim_run Silver

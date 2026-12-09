@@ -35,6 +35,10 @@ expect_value "deploy com schedule registra o job dag_run_<dag>" "$SCHED_A|true" 
 expect_value "o job chama proc_scheduled_run com D-1 (só age no nó de controle, #102)" \
     "CALL dag_engine.proc_scheduled_run('cr_dag', CURRENT_DATE - 1)" \
     "SELECT command FROM cron.job WHERE jobname = 'dag_run_cr_dag'"
+expect_ok "o comando do job, executado como o pg_cron o executa" \
+    "$(value "SELECT command FROM cron.job WHERE jobname = 'dag_run_cr_dag'")"
+expect_value "a run do job grava trigger_source = cron (#91)" "cron" \
+    "SELECT trigger_source FROM dag_engine.dag_runs WHERE dag_name = 'cr_dag' AND run_date = CURRENT_DATE - 1"
 deploy "$(spec cr_dag "$TASKS" "\"schedule\": \"$SCHED_B\"")"
 expect_value "troca de schedule atualiza o job, sem duplicar" "$SCHED_B|true" "$(jobs_of cr_dag)"
 expect_ok "redeploy idêntico (sem versão nova) mantém o job" "$(deploy_sql "$(spec cr_dag "$TASKS" "\"schedule\": \"$SCHED_B\"")")"

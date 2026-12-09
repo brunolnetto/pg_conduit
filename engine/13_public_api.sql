@@ -117,6 +117,7 @@ BEGIN
                      p_dag_name, p_run_date;
         RETURN;
     END IF;
+    PERFORM set_config('conduit.trigger_source', 'cron', true);   -- origem da run (#91)
     CALL dag_engine.proc_run_dag(p_dag_name, p_run_date);
 END;
 $$;
@@ -157,6 +158,7 @@ CREATE OR REPLACE PROCEDURE conduit.run(
 LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.run');
+    PERFORM set_config('conduit.trigger_source', 'manual', true);   -- origem da run (#91)
     CALL dag_engine.proc_run_dag(dag_name, run_date, show_progress, 'INCREMENTAL', raise_on_failure);
 END;
 $$;
@@ -222,7 +224,9 @@ BEGIN
             CALL dag_medallion.proc_run_medallion(v_run.run_id);
             COMMIT;
         ELSE
-            -- proc_run_dag vê a run órfã do dia, a recupera (fn_recover_run) e retoma o loop
+            -- proc_run_dag vê a run órfã do dia, a recupera (fn_recover_run) e retoma o loop;
+            -- a run retomada fica com trigger_source = recovery (#91)
+            PERFORM set_config('conduit.trigger_source', 'recovery', true);
             CALL dag_engine.proc_run_dag(v_run.dag_name, v_run.run_date, show_progress,
                                          COALESCE(v_run.run_type, 'INCREMENTAL'), FALSE);
         END IF;
@@ -303,6 +307,7 @@ BEGIN
         END IF;
         -- A run filha nasce com parent_run_id (proc_run_dag lê o GUC da sessão)
         PERFORM dblink_exec(v_conn, format('SET conduit.parent_run_id = %L', COALESCE(v_parent::TEXT, '')));
+        PERFORM dblink_exec(v_conn, 'SET conduit.trigger_source = orchestrator');   -- origem da run (#91)
         PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_run_dag(%L, %L, FALSE, %L, FALSE)',
                                            v_dag, v_date, COALESCE(v_run_type, 'INCREMENTAL')));
         PERFORM dblink_exec(v_conn, format(
@@ -637,7 +642,8 @@ SELECT
     COUNT(*) FILTER (WHERE ti.status IN ('PENDING', 'RUNNING'))         AS tasks_pending,
     (array_agg(ti.task_name || ': ' || ti.error_text ORDER BY ti.end_ts)
         FILTER (WHERE ti.status = 'FAILED'))[1]                         AS first_error,
-    r.parent_run_id
+    r.parent_run_id,
+    r.trigger_source                                                    -- #91; NULL nas runs antigas
 FROM dag_engine.dag_runs r
 LEFT JOIN dag_engine.dag_versions v   ON v.version_id = r.version_id
 LEFT JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
@@ -979,6 +985,8 @@ BEGIN
                 PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_clear_run(%L, %L, FALSE)', p_dag, p_date));
             END IF;
             PERFORM dag_engine.fn_note_remote_child(v_parent, v_task, p_remote, p_dag, p_date, NULL, 'RUNNING', NULL);
+            -- Origem da run remota (#91); um remoto de versão anterior ignora o GUC
+            PERFORM dblink_exec(v_conn, 'SET conduit.trigger_source = orchestrator');
             PERFORM dblink_exec(v_conn, format('CALL dag_engine.proc_run_dag(%L, %L, FALSE, %L, FALSE)',
                                                p_dag, p_date, COALESCE(v_run_type, 'INCREMENTAL')));
         END IF;
@@ -1446,6 +1454,33 @@ LANGUAGE sql STABLE AS $$
     ORDER BY c.run_date, f.depth, c.dag_name, c.task_name, c.attempt;
 $$;
 
+-- Cubo de run (#91): uma linha por run do DAG e dos DAGs que ele dispara
+-- (dag_medallion.gold_run_cube): marcos, origem (trigger_source), wall, trabalho,
+-- paralelismo, caminho crítico, fila, tasks por status, retries e volume.
+CREATE OR REPLACE FUNCTION conduit.run_facts(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, run_id INT, run_date DATE, version TEXT, run_type TEXT, status TEXT,
+               trigger_source TEXT, origin TEXT, parent_run_id INT, parent_dag_name TEXT,
+               day_of_week INT, month DATE,
+               created_at TIMESTAMP, first_task_start_at TIMESTAMP, last_task_end_at TIMESTAMP,
+               finished_at TIMESTAMP, loaded_at TIMESTAMP,
+               wall_ms NUMERIC, startup_ms NUMERIC, tasks_wall_ms NUMERIC, work_ms NUMERIC,
+               avg_parallelism NUMERIC, critical_path_ms NUMERIC, queue_ms NUMERIC,
+               tasks_total INT, tasks_succeeded INT, tasks_failed INT, tasks_upstream_failed INT,
+               tasks_skipped INT, tasks_pending INT, retries INT, rows_processed BIGINT)
+LANGUAGE sql STABLE AS $$
+    SELECT c.dag_name::TEXT, c.run_id, c.run_date, c.version_tag::TEXT, c.run_type::TEXT, c.run_status::TEXT,
+           c.trigger_source::TEXT, c.origin::TEXT, c.parent_run_id, c.parent_dag_name::TEXT,
+           c.day_of_week, c.month,
+           c.created_at, c.first_task_start_at, c.last_task_end_at, c.finished_at, c.loaded_at,
+           c.wall_ms, c.startup_ms, c.tasks_wall_ms, c.work_ms,
+           c.avg_parallelism, c.critical_path_ms, c.queue_ms,
+           c.tasks_total, c.tasks_succeeded, c.tasks_failed, c.tasks_upstream_failed,
+           c.tasks_skipped, c.tasks_pending, c.retries, c.rows_processed
+    FROM dag_engine.fn_dag_family(run_facts.dag_name) f
+    JOIN dag_medallion.gold_run_cube c ON c.dag_name = f.dag_name
+    ORDER BY c.run_date, f.depth, c.dag_name, c.run_id;
+$$;
+
 -- Impacto de cada versão sobre cada task, contra a versão anterior: sucesso, wall da
 -- task lógica (chunks somados), p95 e fila. Só runs INCREMENTAL, como a camada semântica.
 CREATE OR REPLACE FUNCTION conduit.version_impact(dag_name TEXT)
@@ -1648,7 +1683,11 @@ BEGIN
         -- Qualidade de dados (#92): por check, a última checagem e as taxas acumuladas
         (20, 'quality',             'Qualidade de dados por check',             NULL,
              ARRAY['dag_name','layer','table_name','check_name','column_name','severity','last_run_date','last_status',
-                   'runs_evaluations','runs_pass_rate','days_evaluations','days_pass_rate'])
+                   'runs_evaluations','runs_pass_rate','days_evaluations','days_pass_rate']),
+        (21, 'run_facts',           'Fatos por run',                            NULL,   -- #91
+             ARRAY['dag_name','run_date','version','run_type','status','trigger_source','origin','wall_ms',
+                   'tasks_wall_ms','work_ms','avg_parallelism','critical_path_ms','queue_ms','tasks_total',
+                   'tasks_failed','retries'])
     ) s(ord, section, title, src, cols);
 END;
 $$;
@@ -1721,7 +1760,11 @@ BEGIN
                                              q.runs_evaluations, q.runs_pass_rate, q.days_evaluations, q.days_pass_rate
                                       FROM conduit.quality(v_dag) q
                                       ORDER BY q.dag_name, q.table_name, q.check_name, q.column_name,
-                                               q.run_date DESC, q.run_id DESC, q.attempt DESC) x))
+                                               q.run_date DESC, q.run_id DESC, q.attempt DESC) x),
+        -- Cubo de run (#91): as 30 runs mais recentes da família
+        'run_facts',           (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.run_date, x.run_id), '[]')
+                                FROM (SELECT * FROM conduit.run_facts(v_dag) r
+                                      ORDER BY r.run_date DESC, r.run_id DESC LIMIT 30) x))
     INTO v_doc;
     RETURN v_doc;
 END;
@@ -1972,6 +2015,11 @@ COMMENT ON FUNCTION conduit.executions(TEXT) IS
     'Cubo de execução do DAG e dos DAGs que ele dispara: uma linha por run × task × tentativa, com DAG, versão, '
     'data, camada, chunk, resultado, duração, fila, volume, SLA e as métricas acumuladas até aquela run em duas '
     'janelas (dias e execuções; GUCs dag_engine.analytics_window_days e analytics_window_runs).';
+COMMENT ON FUNCTION conduit.run_facts(TEXT) IS
+    'Cubo de run do DAG e dos DAGs que ele dispara (#91): uma linha por run, com versão, data, tipo, status, '
+    'origem (trigger_source; NULL nas runs anteriores à coluna) e run pai, os marcos (criada, primeira task, '
+    'última task, fim, carga do Gold), wall, wall das tasks, trabalho, paralelismo médio, caminho crítico, '
+    'fila, tasks por status, retries e volume.';
 COMMENT ON FUNCTION conduit.throughput(TEXT) IS
     'Por dia: tasks, sucesso, wall, paralelismo médio, tasks por hora de wall, média de 7 dias e variação dia a dia.';
 COMMENT ON FUNCTION conduit.alerts(TEXT) IS

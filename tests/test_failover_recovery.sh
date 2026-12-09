@@ -64,6 +64,8 @@ expect_value "run de coordenador vivo não é órfã (a de ontem já terminou)" 
 section "requeue: retoma a run sem refazer o que já deu certo"
 expect_ok "recover_runs (padrão requeue)" "CALL conduit.recover_runs()"
 expect_value "a run terminou SUCCESS" "SUCCESS" "SELECT status FROM conduit.runs WHERE run_id = $(RUN 2024-07-01)"
+expect_value "a run retomada passa a ter trigger_source = recovery (#91)" "recovery" \
+    "SELECT trigger_source FROM dag_engine.dag_runs WHERE run_id = $(RUN 2024-07-01)"
 expect_value "a rodou uma vez, b e c uma vez cada (b morreu antes de gravar)" "a=1,b=1,c=1" "$(logs 2024-07-01)"
 expect_value "b está na tentativa 2" "2" \
     "SELECT attempt FROM dag_engine.task_instances WHERE run_id = $(RUN 2024-07-01) AND task_name = 'b'"
@@ -94,6 +96,8 @@ kill_mid_run 2024-07-03
 expect_ok "conduit.run no dia da run órfã" "CALL conduit.run('fr_dag', '2024-07-03')"
 expect_value "a run terminou SUCCESS sem refazer a" "SUCCESS|a=1,b=1,c=1" \
     "SELECT (SELECT status FROM conduit.runs WHERE run_id = $(RUN 2024-07-03)) || '|' || ($(logs 2024-07-03))"
+expect_value "retomada por conduit.run também é recovery (#91)" "recovery" \
+    "SELECT trigger_source FROM dag_engine.dag_runs WHERE run_id = $(RUN 2024-07-03)"
 
 # ------------------------------------------------------------------------------
 section "conduit.run recusa a run de um coordenador vivo"
