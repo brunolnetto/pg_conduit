@@ -1047,6 +1047,7 @@ BEGIN
     DELETE FROM dag_medallion.brnz_state_transitions_snap WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.gold_execution_cube         WHERE run_id = v_run_id;
+    DELETE FROM dag_medallion.gold_quality_cube           WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.dim_run                     WHERE run_id = v_run_id;
 
@@ -1092,6 +1093,7 @@ BEGIN
     DELETE FROM dag_medallion.brnz_state_transitions_snap WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.gold_execution_cube         WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_medallion.gold_quality_cube           WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.dim_run                     WHERE dag_name = p_dag_name;
     DELETE FROM dag_medallion.dim_dependency_edge         WHERE dag_name = p_dag_name;

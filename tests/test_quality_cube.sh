@@ -55,7 +55,7 @@ expect_value "uma linha por run × tabela × check × tentativa, como em contrac
     "SELECT (SELECT count(*) FROM dag_medallion.gold_quality_cube WHERE dag_name = 'qc_main') || '|' ||
             (SELECT count(*) FROM conduit.contract_results WHERE dag_name = 'qc_main')"
 expect_value "uma reprovação entra com as linhas reprovadas" \
-    "qc_main|v1.0.0|INCREMENTAL|qc_main__contract_fato|1|true|t_qc.fato|not_null|id|error|FAIL|0|0|1|2" \
+    "qc_main|v1.0.0|INCREMENTAL|qc_main__contract_fato|1|t|t_qc.fato|not_null|id|error|FAIL|0|0|1|2" \
     "SELECT concat_ws('|', dag_name, version_tag, run_type, gate_task, attempt, is_final_attempt, table_name,
                       check_name, column_name, severity, status, passed, warned, failed, failing_rows)
      FROM dag_medallion.gold_quality_cube WHERE dag_name = 'qc_main' AND run_date = '2023-03-02' AND check_name = 'not_null'"
@@ -68,7 +68,7 @@ expect_value "aprovado: nenhuma linha reprovada" "6|6|0" \
 expect_value "dimensões de data: dia da semana e mês" "4|2023-03-01" \
     "SELECT day_of_week || '|' || month FROM dag_medallion.gold_quality_cube
      WHERE dag_name = 'qc_main' AND run_date = '2023-03-02' AND check_name = 'not_null'"
-expect_value "a camada vem de set_layer, a da hora da carga" "2023-03-01:Silver,2023-03-04:Silver,2023-03-05:Gold" \
+expect_value "a camada vem de set_layer, a da primeira carga" "2023-03-01:Silver,2023-03-04:Silver,2023-03-05:Gold" \
     "SELECT string_agg(run_date || ':' || layer, ',' ORDER BY run_date) FROM dag_medallion.gold_quality_cube
      WHERE dag_name = 'qc_main' AND check_name = 'not_null' AND run_date IN ('2023-03-01', '2023-03-04', '2023-03-05')"
 expect_value "janela por runs: aprovação acumulada até aquela run (padrão 20)" \
@@ -106,7 +106,7 @@ expect_value "as checagens do DAG" "14" "SELECT count(*) FROM conduit.quality('q
 expect_value "a mesma linha do cubo" "Gold|PASS|v1.0.0|80.00|80.00" \
     "SELECT concat_ws('|', layer, status, version, runs_pass_rate, days_pass_rate) FROM conduit.quality('qc_main')
      WHERE run_date = '2023-03-05' AND check_name = 'not_null'"
-expect_value "aprovação por camada ao longo do tempo" "2023-03-02:Silver:50.00,2023-03-05:Gold:100.00" \
+expect_value "aprovação por camada ao longo do tempo (a recarga do dia 2 manteve Silver)" "2023-03-02:Silver:50.00,2023-03-05:Gold:100.00" \
     "SELECT string_agg(run_date || ':' || layer || ':' || rate, ',' ORDER BY run_date)
      FROM (SELECT run_date, layer, round(100.0 * sum(passed) / count(*), 2) AS rate FROM conduit.quality('qc_main')
            WHERE run_date IN ('2023-03-02', '2023-03-05') GROUP BY run_date, layer) x"
