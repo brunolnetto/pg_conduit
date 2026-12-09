@@ -95,9 +95,10 @@ echo "  ℹ seções indisponíveis na réplica: $($P_STB -c "SELECT conduit.dia
 check "diagnose markdown marca as seções indisponíveis" "indisponível nesta réplica" \
     "$($P_STB -c "SELECT conduit.diagnose('rp_dag', 'markdown')" 2>&1)"
 
-# #133: task_performance responde com as runs já carregadas no cubo de execução (o ramo
-# vivo, task_instances, sai da consulta no planejamento), avisa por NOTICE, e o diagnose a
-# lista em node.partial_sections. version_performance lê dag_runs, não conduit.runs.
+# #133: as consultas da telemetria semântica deixam de citar task_instances (forma durável,
+# só o cubo): task_performance responde com as runs já carregadas no cubo de execução,
+# avisa por NOTICE, e o diagnose a lista em node.partial_sections; version_impact (só runs
+# fechadas) volta a responder. version_performance lê dag_runs, não conduit.runs.
 check_eq "task_performance na réplica UNLOGGED: as runs do cubo, sem erro" "rp_dag|load|1" \
     "$($P_STB -c "SELECT dag_name || '|' || task_name || '|' || runs FROM conduit.task_performance('rp_dag')" 2>&1)"
 check "task_performance avisa que o resultado é parcial" "réplica com o estado transitório UNLOGGED" \
@@ -105,6 +106,11 @@ check "task_performance avisa que o resultado é parcial" "réplica com o estado
 check_eq "diagnose: task_performance parcial (com as linhas), não indisponível" '["task_performance"]|false|1' \
     "$($P_STB -c "SELECT (d#>>'{node,partial_sections}') || '|' || (d#>'{node,unavailable_sections}' ? 'task_performance')::TEXT
                          || '|' || jsonb_array_length(d->'task_performance')
+                  FROM conduit.diagnose('rp_dag') d" 2>&1)"
+check_eq "diagnose: version_impact e version_performance disponíveis" "false|false|1|1" \
+    "$($P_STB -c "SELECT (d#>'{node,unavailable_sections}' ? 'version_impact')::TEXT
+                         || '|' || (d#>'{node,unavailable_sections}' ? 'version_performance')::TEXT
+                         || '|' || jsonb_array_length(d->'version_impact') || '|' || jsonb_array_length(d->'version_performance')
                   FROM conduit.diagnose('rp_dag') d" 2>&1)"
 check "diagnose markdown marca a seção parcial" "parcial nesta réplica" \
     "$($P_STB -c "SELECT conduit.diagnose('rp_dag', 'markdown')" 2>&1)"

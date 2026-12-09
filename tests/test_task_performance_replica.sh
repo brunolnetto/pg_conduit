@@ -6,15 +6,16 @@
 # que a referencia ("cannot access temporary or unlogged relations during recovery"),
 # mesmo que um filtro de execução descarte aquele ramo. conduit.task_performance lê o
 # modelo engine_task_runs: o cubo de execução para a run fechada e task_instances para a
-# que ainda não está nele (is_open). Numa réplica com o estado UNLOGGED, ela usa a
-# consulta task_performance_closed do registro (is_open = FALSE, o ramo vivo sai no
-# planejamento): responde com as runs já carregadas no cubo, avisa por NOTICE, e
-# conduit.diagnose lista a seção em node.partial_sections (não em unavailable_sections).
+# que ainda não está nele (is_open). Numa réplica com o estado UNLOGGED, as consultas do
+# motor usam a forma durável (dag_semantic.fn_engine_durable_sql: vw_engine_task_runs →
+# vw_engine_task_runs_closed, sem task_instances no texto): task_performance responde com
+# as runs já carregadas no cubo e avisa por NOTICE, conduit.diagnose lista a seção em
+# node.partial_sections (não em unavailable_sections), e version_impact (só runs
+# fechadas) volta a responder, com o mesmo resultado.
 # conduit.version_performance passa a ler dag_runs, e não conduit.runs (que conta as
 # tasks em task_instances).
 #
-# A réplica é simulada por dag_engine.test_as_replica (a escolha da consulta e o plano
-# sem task_instances); o erro do planejador só existe num hot standby de verdade, coberto
+# A réplica é simulada por dag_engine.test_as_replica (a escolha da forma da consulta); o erro do planejador só existe num hot standby de verdade, coberto
 # por ci/topologies/replica.sh.
 #
 # Cenário: tr_main (a → b), 2 runs no cubo (2024-03-01 e 02) e, numa transação desfeita,
@@ -97,22 +98,31 @@ grep -q "^md:true$" <<<"$OUT" && pass "réplica UNLOGGED: o Markdown marca a se�
     || fail "réplica UNLOGGED: o Markdown marca a seção como parcial" "$OUT"
 
 # ------------------------------------------------------------------------------
-section "A consulta da réplica não referencia task_instances no plano"
-expect_value "task_performance_closed: mesmas métricas, colunas e tipos de task_performance, só is_open = FALSE" \
-    "true|is_open = FALSE|conduit.task_performance" \
-    "SELECT ((c.metrics, c.group_by, c.types, c.grain) = (o.metrics, o.group_by, o.types, o.grain)) || '|' || c.\"where\" || '|' || c.consumer
-     FROM dag_semantic.engine_queries c, dag_semantic.engine_queries o
-     WHERE c.name = 'task_performance_closed' AND o.name = 'task_performance'"
-# Plano (texto do EXPLAIN) da consulta pronta: o ramo vivo some no planejamento
-PLAN="CREATE OR REPLACE FUNCTION pg_temp.plan(p TEXT) RETURNS TEXT LANGUAGE plpgsql AS \$f\$
-      DECLARE l TEXT; o TEXT := ''; BEGIN
-          FOR l IN EXECUTE 'EXPLAIN ' || dag_semantic.fn_engine_metrics_sql(ARRAY['tr_main'], p) LOOP o := o || l || E'\n'; END LOOP;
-          RETURN o; END \$f\$;"
-expect_value "o plano de task_performance lê task_instances; o de task_performance_closed, não" "true|false" \
-    "$PLAN SELECT (pg_temp.plan('task_performance') LIKE '%task_instances%') || '|'
-                  || (pg_temp.plan('task_performance_closed') LIKE '%task_instances%')"
-expect_value "o plano de version_impact_wall não lê task_instances (já funcionava na réplica)" "f" \
-    "$PLAN SELECT pg_temp.plan('version_impact_wall') LIKE '%task_instances%'"
+section "A consulta da réplica não cita task_instances"
+# O erro da réplica vem do planejamento: um filtro (is_open = FALSE) não basta, o texto da
+# consulta não pode citar a tabela UNLOGGED. A forma durável troca vw_engine_task_runs pela
+# parte do cubo, vw_engine_task_runs_closed.
+Q="dag_semantic.fn_engine_metrics_sql(ARRAY['tr_main'], q)"
+expect_value "fora da réplica: task_performance e version_impact_wall leem vw_engine_task_runs" "true|true" \
+    "SELECT string_agg(($Q ~ 'vw_engine_task_runs[^_]' AND $Q !~ 'vw_engine_task_runs_closed')::TEXT, '|' ORDER BY q)
+     FROM unnest(ARRAY['task_performance', 'version_impact_wall']) q"
+expect_value "réplica UNLOGGED: as duas leem só vw_engine_task_runs_closed" "true|true" \
+    "SET dag_engine.test_as_replica = on;
+     SELECT string_agg(($Q !~ 'vw_engine_task_runs[^_]' AND $Q ~ 'vw_engine_task_runs_closed')::TEXT, '|' ORDER BY q)
+     FROM unnest(ARRAY['task_performance', 'version_impact_wall']) q"
+expect_value "vw_engine_task_runs_closed não cita task_instances; vw_engine_task_runs é ela mais a parte viva" "false|true|true" \
+    "SELECT (pg_get_viewdef('dag_semantic.vw_engine_task_runs_closed') LIKE '%task_instances%') || '|'
+            || (pg_get_viewdef('dag_semantic.vw_engine_task_runs') LIKE '%vw_engine_task_runs_closed%') || '|'
+            || (pg_get_viewdef('dag_semantic.vw_engine_task_runs') LIKE '%task_instances%')"
+expect_value "fn_engine_durable_sql é idempotente e só troca a fonte viva" \
+    "FROM dag_semantic.vw_engine_task_runs_closed x, dag_semantic.vw_engine_task_run_execs y|true" \
+    "SELECT dag_semantic.fn_engine_durable_sql('FROM dag_semantic.vw_engine_task_runs x, dag_semantic.vw_engine_task_run_execs y')
+            || '|' || (dag_semantic.fn_engine_durable_sql(dag_semantic.fn_engine_durable_sql(sql)) = dag_semantic.fn_engine_durable_sql(sql))
+     FROM dag_semantic.engine_queries WHERE name = 'task_performance'"
+expect_value "réplica UNLOGGED: version_impact igual ao do primário (só runs fechadas)" "t" \
+    "CREATE TEMP TABLE vi AS SELECT array_agg(x::TEXT) a FROM conduit.version_impact('tr_main') x;
+     SET dag_engine.test_as_replica = on;
+     SELECT a IS NOT DISTINCT FROM (SELECT array_agg(x::TEXT) FROM conduit.version_impact('tr_main') x) FROM vi"
 
 # ------------------------------------------------------------------------------
 section "version_performance lê dag_runs, não conduit.runs"
