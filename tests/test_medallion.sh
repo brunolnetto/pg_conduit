@@ -372,6 +372,35 @@ expect_value "gold_data_freshness consultável; @daily/30 seconds sem deadline d
      FROM dag_medallion.gold_data_freshness WHERE dag_name IN ('md_third', 'md_fourth')"
 
 # ==============================================================================
+# Durações controladas de md_fan (#134): daqui em diante as views comparam durações entre
+# tasks e versões (caminho crítico, regressão, eficiência da wave, anomalias), e as do
+# pg_sleep variam com a carga da máquina. Como em test_semantic_observability, gravadas
+# depois das runs em fato_task_exec (fonte das views Silver/Gold; end_ts acompanha a
+# duração) e em task_instances (fonte de v_task_health/anomalias): base da task + (dia mod 5),
+# para nenhuma task ter desvio-padrão zero. Bases: md_extract 40, md_clean_a 50,
+# md_clean_b 20, md_slow 100 na v1 e 200 na v2, md_join 10.
+CTL_MS="CASE task_name WHEN 'md_extract' THEN 40 WHEN 'md_clean_a' THEN 50 WHEN 'md_clean_b' THEN 20 WHEN 'md_join' THEN 10
+                       ELSE CASE WHEN version_id = $V2 THEN 200 ELSE 100 END END
+        + EXTRACT(DAY FROM run_date)::INT % 5"
+expect_ok "durações controladas de md_fan em fato_task_exec e task_instances" "$(cat <<SQL
+WITH ctl AS (
+    SELECT f.run_id, f.task_name, f.attempt, $CTL_MS AS ms
+    FROM dag_medallion.fato_task_exec f JOIN dag_engine.dag_runs r USING (run_id, run_date)
+    WHERE r.dag_name = 'md_fan' AND f.duration_ms IS NOT NULL
+), u1 AS (
+    UPDATE dag_engine.task_instances ti SET duration_ms = c.ms
+    FROM (SELECT ti.run_id, ti.task_name, $CTL_MS AS ms
+          FROM dag_engine.task_instances ti JOIN dag_engine.dag_runs r USING (run_id)
+          WHERE r.dag_name = 'md_fan' AND ti.duration_ms IS NOT NULL) c
+    WHERE ti.run_id = c.run_id AND ti.task_name = c.task_name
+)
+UPDATE dag_medallion.fato_task_exec f
+SET duration_ms = ctl.ms, end_ts = f.start_ts + ctl.ms * INTERVAL '1 millisecond'
+FROM ctl WHERE f.run_id = ctl.run_id AND f.task_name = ctl.task_name AND f.attempt = ctl.attempt
+SQL
+)"
+
+# ==============================================================================
 section "Silver analytics"
 expect_value "silver_retry_waste: 1 retry desperdiçado por dia em md_clean_b" "30|1|true|true" \
     "SELECT COUNT(*) || '|' || MAX(num_retries) || '|' || bool_and(estimated_wasted_ms = ROUND(final_attempt_ms, 2) AND baseline_ms IS NULL)
@@ -385,6 +414,9 @@ expect_value "silver_wave_efficiency: só a wave 1 é paralela (3 tasks; 2 nos d
      FROM dag_medallion.silver_wave_efficiency WHERE run_id IN $FAN_RUNS"
 expect_value "silver_wave_efficiency: a task mais longa da wave é md_slow (≥ 100 ms)" "t" \
     "SELECT bool_and(max_task_ms >= 100) FROM dag_medallion.silver_wave_efficiency WHERE run_id IN $FAN_RUNS AND tasks_in_wave = 3"
+expect_value "silver_wave_efficiency: wave 1 de 2023-03-10 (md_slow 100, md_clean_a 50, md_clean_b 20 ms)" "100.00|170.00|58.82" \
+    "SELECT max_task_ms || '|' || sum_task_ms || '|' || parallelism_pct FROM dag_medallion.silver_wave_efficiency
+     WHERE run_id = $(run_of 2023-03-10) AND wave = 1"
 expect_value "silver_error_recurrence: TIMEOUT de md_side_sink fica SISTEMÁTICO no 5º dia" \
     "1|🟢 ESPORÁDICO;3|🟡 RECORRENTE;5|🔴 SISTEMÁTICO" \
     "SELECT string_agg(recurrence_last_7_runs || '|' || recurrence_label, ';' ORDER BY run_date)
@@ -455,8 +487,9 @@ expect_value "gold_error_taxonomy: percentuais somam 100" "100.00" \
 expect_value "gold_critical_path: md_slow é a task mais cara do md_fan" "md_slow" \
     "SELECT task_name FROM dag_medallion.gold_critical_path WHERE task_name IN ('md_extract','md_clean_a','md_clean_b','md_slow','md_join')
      ORDER BY pct_pipeline_time DESC LIMIT 1"
-expect_value "gold_critical_path: md_slow média entre 100 e 225 ms; é o único CRITICAL PATH de md_fan" "true|md_slow" \
-    "SELECT (SELECT avg_duration_ms BETWEEN 100 AND 225 AND avg_cumulative_ms > avg_duration_ms FROM dag_medallion.gold_critical_path WHERE task_name = 'md_slow')
+# md_slow: 25 runs da v1 (100 + dia mod 5 → 2550 ms) e 5 da v2 (200 + dia mod 5 → 1010 ms): 3560 / 30
+expect_value "gold_critical_path: md_slow média 118.67 ms; é o único CRITICAL PATH de md_fan" "118.67|true|md_slow" \
+    "SELECT (SELECT avg_duration_ms || '|' || (avg_cumulative_ms > avg_duration_ms) FROM dag_medallion.gold_critical_path WHERE task_name = 'md_slow')
      || '|' || (SELECT string_agg(task_name, ',') FROM dag_medallion.gold_critical_path WHERE dag_name = 'md_fan' AND critical_flag = '⭐ CRITICAL PATH')"
 
 expect_value "gold_blast_radius: md_extract derruba 4 tasks em até 2 hops, sem falhas" "4|2|0|0.00" \
@@ -478,8 +511,9 @@ expect_value "gold_performance_timelapse: 1ª run sem dia anterior; só SUCCESS"
     "SELECT (SELECT COALESCE(day_over_day_pct::TEXT, '') FROM dag_medallion.gold_performance_timelapse WHERE task_name = 'md_slow' AND run_date = '2023-03-01')
      || '|' || (SELECT COUNT(*) FROM dag_medallion.gold_performance_timelapse WHERE task_name = 'md_join')"
 
-expect_value "gold_version_regression: md_slow compara v1 (25 runs) com a v2 (5 runs)" "v1.0.0|$V2TAG|5|true" \
+expect_value "gold_version_regression: md_slow compara v1 (25 runs, 102 ms) com a v2 (5 runs, 202 ms)" "v1.0.0|$V2TAG|5|true|102.00|202.00" \
     "SELECT prev_version || '|' || curr_version || '|' || curr_run_count || '|' || (curr_avg_ms > prev_avg_ms AND delta_pct > 0)
+            || '|' || prev_avg_ms || '|' || curr_avg_ms
      FROM dag_medallion.gold_version_regression WHERE task_name = 'md_slow'"
 expect_true "gold_version_regression: médias, σ e label recalculados das runs por versão" \
     "WITH v AS (SELECT r.version_id, AVG(f.duration_ms) a, STDDEV(f.duration_ms) sd FROM dag_medallion.fato_task_exec f

@@ -112,6 +112,13 @@ expect_value "conduit.report: falha só no DAG que falhou" "sc_a:0|sc_b:1" \
 YESTERDAY=$(value "SELECT current_date - 1")
 expect_ok "sc_a lenta ontem" "CALL conduit.run('sc_a', '$YESTERDAY')"
 expect_ok "sc_b lenta ontem" "CALL conduit.run('sc_b', '$YESTERDAY')"
+# Durações controladas (#134): o SLA automático é o p95 dos sucessos, e o breach de ontem
+# não pode depender de as runs rápidas terem ficado abaixo dos 0,3 s do pg_sleep sob carga
+expect_ok "durações controladas de carregar: 10 ms, 300 ms ontem" \
+    "UPDATE dag_medallion.fato_task_exec
+     SET duration_ms = CASE WHEN run_date = '$YESTERDAY' THEN 300 ELSE 10 END,
+         end_ts = start_ts + CASE WHEN run_date = '$YESTERDAY' THEN 300 ELSE 10 END * INTERVAL '1 millisecond'
+     WHERE task_name = 'carregar' AND dag_name IN ('sc_a', 'sc_b') AND final_status = 'SUCCESS'"
 sql "DELETE FROM dag_engine.alert_log WHERE task_name = 'carregar'" >/dev/null
 expect_ok "verificação de alertas" "SELECT dag_engine.fn_check_alerts(0, 60)"
 expect_value "um SLA_BREACH por DAG no mesmo dia (o cooldown não confunde as tasks)" "sc_a:sc_a|sc_b:sc_b" \
