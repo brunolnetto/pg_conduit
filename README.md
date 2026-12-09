@@ -103,6 +103,9 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── test_extension.sh       # Extension upgrade (ALTER EXTENSION UPDATE) and pg_dump/restore
 │   ├── psql_cmd.sh             # Uses the psql binary directly instead of Debian's pg_wrapper
 │   ├── bench_workers.sql       # Dispatch overhead per task (short tasks, serial and wide DAGs)
+│   ├── profile_suite.sh        # Test suite under pg_stat_statements + auto_explain → Markdown report
+│   ├── profile_report.py       # Builds that report (statements, routines, plans from the server log)
+│   ├── compare_timings.py      # CI test time budget: per-file timings vs. main's artifact
 │   └── validate_all.sh         # End-to-end validation (reset → engine ×2 → all examples → invariants → engine tests)
 ├── tests/
 │   ├── run.sh                  # Test runner: throwaway database, all test files, coverage gate
@@ -1256,6 +1259,10 @@ tests/run.sh tests/test_execution.sh   # one file, no coverage gate
 KEEP_DB=1 tests/run.sh                 # keep the test database for inspection
 ```
 
+Each run writes the duration of every test file to `test_timings.json` (`TIMINGS_JSON`);
+see [Profiling the test suite](#profiling-the-test-suite) and
+[Test time budget in CI](#test-time-budget-in-ci).
+
 CI (`.github/workflows/tests.yml`) runs `validate_all.sh` — examples plus the engine suite
 and its coverage gate — on PostgreSQL 14, 15 and 16 for every pull request.
 
@@ -1761,6 +1768,60 @@ The test suite can also run against the extension (`make install` first):
 `INSTALL=extension tests/run.sh` ends with `DROP EXTENSION`, which must remove every
 engine schema; `scripts/test_extension.sh <git-ref> <version>` checks an upgrade from the
 version built at `<git-ref>` and a `pg_dump`/restore.
+
+### Profiling the test suite
+
+Some slowdowns only show up with the volume the whole suite accumulates (in #120,
+`conduit.diagnose` spent ~20 s per call JIT-compiling one large query, and CI went from
+~2 to 8–10 minutes). `scripts/profile_suite.sh` runs `tests/run.sh` (the whole suite, or
+the files given) in its own database (`TEST_DB`, default `conduit_profile`) with the
+instrumentation switched on for that database only (`ALTER DATABASE ... SET`):
+
+- `track_functions = all` (the suite already sets it): self time per routine;
+- `pg_stat_statements` with `track = all`, so statements nested in functions are counted,
+  filtered by the database's `dbid` (it must be in `shared_preload_libraries`);
+- `auto_explain` (`session_preload_libraries`) with `log_analyze`, `log_nested_statements`,
+  `log_verbose` and `log_format = json`, for statements over `AUTO_EXPLAIN_MIN_MS` (50).
+
+```bash
+PSQL="psql -h localhost -p 5432 -U conduit -d conduit" ./scripts/profile_suite.sh
+./scripts/profile_suite.sh tests/test_diagnostics.sh     # only some files
+```
+
+It needs a superuser and `python3`, and writes `profile_report.md` (`PROFILE_REPORT`) with:
+
+1. the slowest test files;
+2. the top `TOP_N` (20) statements by total time, with calls, mean and max, and the engine
+   routine they come from (the routine whose body contains the longest constant-free
+   fragment of the statement; *nível superior* means the test sent it);
+3. the top routines by self time (`pg_stat_user_functions`);
+4. the slowest `auto_explain` plan of each of those statements, matched by query id,
+   with the routine from the log's `CONTEXT` line and the JIT time, if any.
+
+`auto_explain` writes to the server log, which the script reads from `SERVER_LOG_CMD` if
+set (e.g. `docker logs --since 30m my_container`), else from the `logging_collector`
+file (`pg_read_file`, from where it was at the start), else from `docker logs` of
+`CONTAINER_NAME`; only stderr-format logs are parsed. Without an accessible log, without
+`pg_stat_statements` or without `auto_explain`, the report says so and keeps the other
+sections. `log_analyze` inflates timings: compare them with each other, not with CI.
+
+### Test time budget in CI
+
+`tests/run.sh` writes each test file's duration to `TIMINGS_JSON` (default
+`test_timings.json`; `INSTALL=none` runs against an empty database). The `validate (16)`
+job uploads it as the `test-timings` artifact and, on pull requests, compares it with the
+latest artifact from `main` (`scripts/compare_timings.py`; no artifact yet means only the
+total budget is checked):
+
+| condition | default | effect |
+|---|---|---|
+| a file is slower than on `main` by more than `TIMING_WARN_PCT`% **and** `TIMING_WARN_SECONDS` s | 50%, 5 s | `::warning` annotation |
+| a file is slower than on `main` by more than `TIMING_FAIL_PCT`% **and** `TIMING_FAIL_SECONDS` s | 200%, 30 s | job fails |
+| the whole suite takes more than `TIMING_TOTAL_BUDGET` s | 360 s | job fails |
+
+The limits can be changed with repository variables of the same names. Both conditions
+must hold for a file, which keeps runner noise on short and long files out. To compare two
+local runs: `scripts/compare_timings.py base.json head.json [--warn-pct N ...]`.
 
 ### Releasing to PGXN
 
