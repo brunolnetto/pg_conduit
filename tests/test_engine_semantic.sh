@@ -292,7 +292,7 @@ expect_true "a materialização da consulta desativada foi apagada" \
     "SELECT to_regclass('dag_medallion.gold_sq_es_sq_extra') IS NULL
             AND NOT EXISTS (SELECT 1 FROM dag_semantic.saved_query_materializations WHERE name = 'es_sq_extra')"
 expect_value "um alerta SEMANTIC_DEACTIVATED por item do usuário desativado, com o motivo" \
-    "metric:es_extra_dobro:true,saved_query:es_sq_extra:true" \
+    "metric:es_extra_dobro:t,saved_query:es_sq_extra:t" \
     "SELECT string_agg(concat_ws(':', payload->>'kind', payload->>'name', payload->>'reason' LIKE '%engine_es_extra%'), ','
                        ORDER BY payload->>'name')
      FROM dag_engine.alert_log WHERE alert_type = 'SEMANTIC_DEACTIVATED' AND payload->>'name' LIKE 'es\_%'"
