@@ -41,8 +41,8 @@ cat <<'SQL'
 -- ==============================================================================
 -- pg_dump: as tabelas do motor guardam dados do usuário (specs versionados, runs,
 -- telemetria, registro de camadas). Tabelas de extensão ficam fora do dump, a menos
--- que marcadas aqui; as sequences dos SERIAL vão junto. Fica de fora a tabela que o
--- próprio script popula (dim_error_class): o restore a recria.
+-- que marcadas aqui; as sequences dos SERIAL vão junto. Ficam de fora as tabelas que o
+-- próprio script popula (dim_error_class, time_spine): o restore as recria.
 -- ==============================================================================
 DO $$
 DECLARE r RECORD;
@@ -51,7 +51,7 @@ BEGIN
         SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname IN ('dag_engine', 'dag_medallion', 'dag_semantic', 'conduit')
           AND c.relkind IN ('r', 'S')
-          AND c.relname NOT IN ('dim_error_class', 'dim_error_class_error_class_sk_seq')
+          AND c.relname NOT IN ('dim_error_class', 'dim_error_class_error_class_sk_seq', 'time_spine')
         ORDER BY c.relkind DESC, c.oid
     LOOP
         PERFORM pg_catalog.pg_extension_config_dump(r.oid::regclass, '');

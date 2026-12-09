@@ -26,6 +26,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - [Orchestration across clusters](#orchestration-across-clusters)
 - [Multi-primary clusters: the control node](#multi-primary-clusters-the-control-node)
 - [Multi-primary: collision-free IDs](#multi-primary-collision-free-ids)
+- [Multi-primary: run claims](#multi-primary-run-claims)
 - [Important Caveats](#important-caveats)
 - [Development Workflow](#development-workflow)
 - [License](#license)
@@ -78,7 +79,9 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 12_proactive_observability.sql  # Queue depth, throughput, alerts
 │   ├── 13_public_api.sql       # pg_conduit schema: the public, documented API
 │   ├── 14_data_contracts.sql   # Data contracts: deploy checks, gate tasks, results
-│   └── 15_node_ids.sql         # Multi-primary: interleaved sequences (configure_node)
+│   ├── 15_node_ids.sql         # Multi-primary: interleaved sequences (configure_node)
+│   ├── 16_semantic_layer.sql   # Semantic layer: semantic models, metrics, versioned deploy, metric queries
+│   └── 99_finalize.sql         # Always last: steps that need the whole engine (re-applies configure_node)
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
 │   ├── <domain>/
 │   │   ├── setup.sql           # Raw data: the source system's schema + seed (the only input)
@@ -275,6 +278,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Run a DAG on another pg_conduit cluster | `SELECT conduit.set_remote(name, dsn)`, then `"trigger": "<dag>", "remote": "<name>"` in the task; `conduit.unset_remote(name)`, see [Orchestration across clusters](#orchestration-across-clusters) |
 | Make this node the control node of a multi-primary cluster | `SELECT conduit.set_control_node()`, `conduit.unset_control_node()`, see [Multi-primary clusters](#multi-primary-clusters-the-control-node) |
 | Accept writes on several primaries without ID collisions | `SELECT * FROM conduit.configure_node(node_index, node_count)` on each node, see [Multi-primary: collision-free IDs](#multi-primary-collision-free-ids) |
+| Declare semantic models and metrics (versioned, independent of DAG deploys) | `CALL conduit.deploy_semantic(conduit.semantic_model(...) \| conduit.metric(...) \| jsonb array of them)`; dry run: `SELECT * FROM conduit.validate_semantic(spec)`, see [Semantic layer](#semantic-layer) |
 | Report rows processed, from inside a task | `PERFORM conduit.report_rows(n)` |
 | Run date, from inside a task (error outside a run) | `conduit.run_date()` |
 | Previous scheduled date, from inside a task | `conduit.prev_run_date(d DEFAULT conduit.run_date())` |
@@ -289,6 +293,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
 | `conduit.control_node` | the designated control node (`system_identifier`, `set_at`, `is_this_node`); empty = single node ([details](#multi-primary-clusters-the-control-node)) |
+| `conduit.run_claims` | which node each (DAG, date) belongs to (`system_identifier`, `claimed_at`, `is_this_node`) and its run (`run_id` NULL while the run does not exist here) ([details](#multi-primary-run-claims)) |
 | `conduit.coordinators` | one row per run in progress: the coordinator that owns it (node `system_identifier`, timeline, pid), lease expiry, time remaining and `expired` ([details](#coordinator-lease-and-fencing)) |
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
@@ -318,6 +323,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
 | `conduit.quality(dag_name)` | the data quality cube: one row per run × table × check × attempt, with version, date, table layer, severity, pass/warn/fail, failing rows and pass rates accumulated up to that run, see [Data quality cube](#data-quality-cube) |
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
+| `conduit.metrics(metrics, group_by, "where", grain, fill_gaps)`, `conduit.metrics_rows(...)`, `conduit.explain_metrics(...)` | semantic layer queries: metrics × dimensions × filter × grain as JSONB, as rows, or the generated SQL; `conduit.semantic_models`, `conduit.semantic_metrics`, `conduit.semantic_versions`, `conduit.diff_semantic(from_version_id, to_version_id)`, see [Semantic layer](#semantic-layer) |
 | `conduit.occupancy(dag_name, from_ts, to_ts, grain DEFAULT '1 minute')` | the occupancy cube: per interval of the grain, tasks running and queued (mean and peak), worker occupancy, time with a queue and time with a queue and no free slot; intervals with no activity show zero, see [Occupancy cube](#occupancy-cube) |
 | `conduit.changes(dag_name)` | the change cube: one row per published version, with bump, `deployed_by`, change types, tasks added/removed/changed, contracts tightened/loosened, lead time and whether it failed in its first N runs, see [Change and incident cubes, DORA](#change-and-incident-cubes-dora) |
 | `conduit.incidents(dag_name)` | the incident cube: one row per incident, from the first alert to the first healthy run after it, with task, alert type, version, alerts absorbed and time to recover |
@@ -534,6 +540,72 @@ SELECT version, bump, change_types, lead_time_ms FROM conduit.changes('daily') W
 
 `conduit.diagnose` has a `dora` section with the default window.
 
+### Semantic layer
+
+Metrics are defined once, over **semantic models**, and the SQL is generated (inspired by
+MetricFlow; phase 1 of #71). A semantic model binds a table or view to:
+
+- **entities**: keys, `primary` (one row per value; at most one per model, and an entity is
+  `primary` in one model only), `unique` or `foreign`. `primary`/`unique` are checked
+  against the data (or a single-column unique index) at deploy time;
+- **dimensions**: `categorical` (default) or `time`, with a minimum `grain` (`day`, `week`, `month`);
+- **measures**: `sum`, `count`, `count_distinct`, `avg`, `min`, `max`, `percentile` (`p`)
+  and `sum_boolean`, each with its time dimension of aggregation (`agg_time_dimension`:
+  the measure's, the model's, or the model's only time dimension). Measure names are unique
+  across models.
+
+`expr` (default: the column with the item's name; `count` without `expr` counts rows) is
+either one word, a column, quoted for you, or a scalar SQL expression over one row, written
+by whoever deploys (like `call_fn`): no `;`, comments, `$` or `\`, balanced quotes and
+parentheses, compiled against the table at deploy time.
+
+**Metrics** are `simple` (one measure, optional `filter`) or `ratio` (`numerator` ÷
+`denominator`, two measures of the same model and time dimension, `NULL` on a zero
+denominator). `derived` and `cumulative` come in phase 2.
+
+```sql
+CALL conduit.deploy_semantic(jsonb_build_array(
+    conduit.semantic_model('orders', source => 'shop.orders',
+        entities   => '{"order": {"type": "primary", "expr": "order_id"}, "customer": {"type": "foreign", "expr": "customer_id"}}',
+        dimensions => '{"ordered_at": {"type": "time", "grain": "day"}, "status": {}, "channel": {}}',
+        measures   => '{"orders": {"agg": "count"}, "revenue": {"agg": "sum", "expr": "amount"},
+                        "paid": {"agg": "sum_boolean", "expr": "status = ''PAID''"}}'),
+    conduit.metric('revenue', measure => 'revenue'),
+    conduit.metric('web_revenue', measure => 'revenue', filter => 'channel = ''web'''),
+    conduit.metric('paid_rate', type => 'ratio', numerator => 'paid', denominator => 'orders')));
+
+SELECT conduit.metrics(ARRAY['revenue', 'paid_rate'], ARRAY['metric_time', 'channel'],
+                       'status <> ''CANCELLED''', 'week');                     -- JSONB: [{...}, ...]
+SELECT * FROM conduit.metrics_rows(ARRAY['revenue'], ARRAY['metric_time'], grain => 'month')
+    AS r(metric_time date, revenue numeric);                                 -- rows
+SELECT conduit.explain_metrics(ARRAY['web_revenue'], ARRAY['channel']);      -- the SQL
+```
+
+- **Deploy** (`conduit.deploy_semantic(spec, summary)`): one definition or a JSONB array
+  (models first, then metrics). Each model and each metric has its own semver history in
+  `conduit.semantic_versions`, independent of DAG deploys. The stored definition is
+  normalized, so the same model written differently is not a new version. Bump: an item
+  removed, a `type`, the `source` or a coarser grain is MAJOR; an item added, `expr`, `agg`,
+  `p`, `agg_time_dimension`, a finer grain or a metric's measure/filter is MINOR;
+  `description`/`label` is PATCH. A model cannot drop a measure an active metric uses.
+  `conduit.validate_semantic(spec)` runs the deploy and rolls it back; `conduit.diff_semantic`
+  compares two versions.
+- **Query** (`metrics`, `group_by`, `"where"`, `grain` = `day`, `fill_gaps` = false): the
+  metrics of one model (joins between models come in phase 2). `group_by` takes dimensions,
+  entities and `metric_time` (each measure's time dimension, truncated to `grain`); time
+  dimensions are truncated to `grain` too, which cannot be finer than their own. Columns:
+  `group_by` in order, then the metrics; metric values are `numeric` (`min`/`max` keep the
+  expression's type) and time keys are `date`. Rows are ordered by the `group_by` columns.
+  `fill_gaps => true` (needs `metric_time`) adds the empty periods from the time spine
+  (`dag_semantic.time_spine`, 2000–2099) for every combination of the other keys, with `NULL` metrics.
+- **`where` and `filter` are not SQL.** They come from whoever queries, so they accept only
+  a restricted format, parsed and regenerated (values quoted with `quote_literal`):
+  `name op value`, `name IS [NOT] NULL`, `name [NOT] IN (v, ...)`, `name [NOT] BETWEEN v AND v`,
+  `name [NOT] LIKE|ILIKE 'text'`, combined with `AND`, `OR`, `NOT` and parentheses. `name`
+  is a dimension, an entity or `metric_time` (the untruncated time); `op` is
+  `= <> != < <= > >=`; values are `'text'` (`''` inside), numbers, `TRUE`, `FALSE`. Anything
+  else (`;`, comments, functions, subqueries, other columns) is an error.
+
 ### Manifest
 
 ```sql
@@ -739,7 +811,8 @@ A contract declares what a table must look like: a table the DAG writes, checked
 tasks that write it (`"role": "producer"`, the default), or a table the DAG only reads, a
 source or another DAG's output, checked at the start of the run (`"role": "consumer"`). The
 deploy checks it against the catalog; every run checks it against the data, before the
-tasks that read the table.
+tasks that read the table. A table on a [remote executor](#remote-executors) is written
+`"<executor>:schema.table"`: the catalog and the data are checked there.
 
 ```sql
 CALL conduit.deploy('{
@@ -1193,6 +1266,10 @@ A requeued run rebuilds its tasks from its version's spec, and all of them run a
 Each recovery is logged as a `FAILOVER_RECOVERY` alert (`conduit.alerts`, `NOTIFY dag_alerts`),
 and the `RUNNING → PENDING` transitions show in `conduit.audit_trail`.
 
+A task that was running on a [remote executor](#remote-executors) is cancelled there first
+(its backend's pid is in `dag_engine.async_workers`), so the resent attempt never overlaps
+the old one; the alert lists it in `cancelled_remote`.
+
 `conduit.run` on a day whose run is orphaned recovers it (requeue) instead of failing. If the
 run's coordinator is alive, it fails with `já está RUNNING em ..., coordenada por ...`.
 
@@ -1247,20 +1324,43 @@ CALL conduit.deploy('{"name": "nightly", "tasks": [
   `CALL` or `SELECT` from its own catalog.
 - **`conduit.install_executor(name)`** installs `conduit_executor.run_task` on the
   executor. It applies the run's context to the session before calling the routine, so
-  the routine can use `conduit.run_date()`, `conduit.run_id()`, `conduit.dag_name()`,
-  `conduit.in_chunk()`, `conduit.chunk_window()` and `conduit.report_rows()` (on an
-  executor without pg_conduit it also creates these functions). Without it, remote tasks
+  the routine can use `conduit.run_date()`, `conduit.prev_run_date()`, `conduit.run_id()`,
+  `conduit.dag_name()`, `conduit.in_chunk()`, `conduit.chunk_window()` and
+  `conduit.report_rows()` (on an executor without pg_conduit it also creates these
+  functions). `prev_run_date()` comes computed in the run's context (the schedule of the
+  run's version, or of the orchestrator that triggered it); `prev_run_date(d)` applies the
+  same schedule to another date. Without it, remote tasks
   still run: the routine gets its arguments, and a function that returns an integer
   reports it as the volume.
 - **Deploy.** The routine is checked in the executor's catalog: a missing routine or a
   wrong arity is an error. If the executor does not answer, the deploy goes on with a
   `WARNING` and the run fails while it stays down. Arguments are evaluated on the
   executor, so they are not prepared on the coordinator. When `call_args` is omitted, the
-  coordinator's catalog can't resolve the arity: a remote routine gets `["$1"]`; declare
-  `"call_args": []` for one that takes no argument.
+  arity is resolved in the executor's catalog with the local rule (`["$1"]` for a routine
+  that takes the date, `[]` for one without parameters, a `WARNING` for a single parameter
+  that is not a date) and kept in `dag_engine.executor_routines`; if the executor has
+  never answered, the task gets `["$1"]`.
+- **Data contracts.** A contract can check a table on an executor:
+  `"table": "<executor>:schema.table"`, the lineage notation. The deploy checks the table,
+  columns, types and expressions in the executor's catalog (a `WARNING` if it does not
+  answer), the writers come from the remote lineage, and the gate task runs every check
+  on the executor through one connection and records the results on the coordinator
+  (`conduit.contract_results`). `references` point to a table on the same executor.
 - **Failures.** An error in the remote routine is the task's error (the remote message).
   An executor that can't be reached fails the attempt with `executor "<name>"
   indisponível: ...`; retries apply, and there is no fallback to local execution.
+- **Coordinator failover.** The dispatch records the remote backend's pid in
+  `dag_engine.async_workers` (with the executor and the task), which replicates with the
+  run. `conduit.recover_runs` cancels that backend on the executor (`pg_cancel_backend`,
+  then `pg_terminate_backend` after `dag_engine.executor_cancel_wait`, default 5 s) over a
+  new connection before it resends the task, so two attempts never overlap; the
+  `FAILOVER_RECOVERY` alert lists them in `cancelled_remote`. As a second line, pool
+  connections to an executor carry `dag_engine.executor_conn_options` (default
+  `-c client_connection_check_interval=10s` and `tcp_keepalives_*`): an orphaned query
+  stops by itself once its backend notices the coordinator is gone. The check needs
+  PostgreSQL 14+ on the executor; for an older one, drop it from the setting. A DSN that
+  already sets `options`, or a URI DSN, is left as is; set the setting to `''` to turn it
+  off.
 - **Lineage.** The executor's routines and tables are read from its catalog and shown as
   `<executor>:schema.table`, so `conduit.lineage_check` and `conduit.mermaid` see remote
   reads and writes without mixing them with local tables of the same name.
@@ -1335,7 +1435,8 @@ SELECT * FROM conduit.control_node;  -- system_identifier, set_at, is_this_node
 - The pg_cron jobs stay registered on every node but act only on the control node; on the
   others they return at once: a DAG's schedule (`dag_run_<dag>`, which calls
   `dag_engine.proc_scheduled_run`), `dag_alert_check` and `dag_recover_runs`.
-- `conduit.run`, `catchup` and `clear_run` still run on any node, and every query works
+- `conduit.run`, `catchup` and `clear_run` still run on any node (two nodes cannot both
+  run the same DAG and date: see [run claims](#multi-primary-run-claims)), and every query works
   everywhere. `conduit.diagnose` reports `is_control_node` and `control_node` under `node`.
 - To move the role (the control node is down), run `conduit.set_control_node()` on the new
   one; `conduit.unset_control_node()` goes back to single-node behavior. A promoted
@@ -1394,6 +1495,50 @@ SELECT * FROM conduit.configure_node(1, 2);   -- on node B
   with the same keys (1 to 7) on every node, so leave it out of the publication too, or
   let replication keep the existing row. Classes you add by hand take keys from the
   interleaved sequence.
+
+## Multi-primary: run claims
+
+With several primaries, `conduit.run` (or a schedule, a catchup, a `trigger_dag`) on two
+nodes for the same DAG and date would create two runs: the advisory locks and the
+[coordinator lease](#coordinator-lease-and-fencing) do not cross nodes, and with
+interleaved IDs the two runs get different `run_id`s. So before creating a run, the
+coordinator **claims** its natural key, `(dag_name, run_date)`, for its node in
+`dag_engine.run_claims`, a replicated table (shown by `conduit.run_claims`):
+
+```sql
+SELECT dag_name, run_date, system_identifier, claimed_at, is_this_node, run_id, run_status
+FROM conduit.run_claims;
+```
+
+- **A claim from another node is refused** at once: `pg_conduit: a run de <dag> em <date>
+  pertence ao nó <system_identifier>, reivindicada em ...`, nothing is created. If that node
+  is gone for good, `CALL conduit.clear_run(dag, date)` frees the date (it also works on
+  a claim without a run).
+- **Settle window.** After claiming, the coordinator commits the claim, waits
+  `dag_engine.claim_settle` and reads it again; it creates the run (and dispatches the
+  first task) only if the claim is still its own. The window must exceed the replication
+  lag between primaries. Default: **2 seconds when `node_count > 1`** in
+  `conduit.configure_node`, and **zero on a single node**, so the common case does not
+  wait. Setting the GUC always wins (`'0'` turns it off):
+  `ALTER DATABASE conduit SET dag_engine.claim_settle = '5s';`
+- **Tie-break.** When replication applies two claims of the same date, the one with the
+  smaller `(claimed_at, system_identifier)` must win; configure the conflict resolution of
+  the replication extension to keep it.
+- **During the run**, the coordinator checks on every loop turn, next to the lease, that
+  the claim is still its node's. If a conflict applied later gave the date to another node,
+  it stops with `pg_conduit: a reivindicação da run ... passou ao nó ...`, like a lost
+  lease. Such a run is not an orphan: `recover_runs` does not take it back.
+- **Lifecycle.** The claim stays after the run ends (the date is done there).
+  `clear_run` and `reset_dag` remove it; `recover_runs` (or `conduit.run` on the same day)
+  moves the claim of an orphan run to the node that resumes it, so a run left by a
+  primary that went down can be finished on another one.
+- `catchup` skips a date claimed by another node (neither cleared nor rerun) and reports
+  it as a failure of the range; `trigger_dag` fails the task instead of clearing and
+  rerunning the other node's run. A `trigger_dag` to a remote cluster leaves the claims
+  to that cluster: its own `proc_run_dag` claims the date there and refuses another node's
+  claim, but a `FAILED` run there is cleared first, like `clear_run`, whichever node of
+  that cluster claimed it (remotes of earlier versions have no claims to check).
+- Runs created before claims existed have none; they behave as before.
 
 ## Important Caveats
 

@@ -61,6 +61,21 @@ CREATE TABLE IF NOT EXISTS dag_engine.coordinator_lease (
     expires_at        TIMESTAMP NOT NULL
 );
 
+-- Reivindicação de run por chave natural (#103, multi-primário #76): a data de um DAG
+-- é do nó que a reivindicou. proc_run_dag grava a reivindicação antes de criar a run:
+-- entre primários, o lock e o lease não se cruzam e os run_id intercalados (#101) não
+-- colidem, então é ela que impede duas runs do mesmo (DAG, data). LOGGED de propósito:
+-- replicada. Em conflito de replicação fica a de menor (claimed_at, system_identifier),
+-- regra que a resolução de conflitos da replicação precisa preservar. Sem FK para
+-- dag_runs: a reivindicação vem antes da run (e a run de outro nó chega depois dela).
+CREATE TABLE IF NOT EXISTS dag_engine.run_claims (
+    dag_name          TEXT      NOT NULL,
+    run_date          DATE      NOT NULL,
+    system_identifier BIGINT,     -- nó dono (fn_node_identity); NULL sem acesso ao pg_control
+    claimed_at        TIMESTAMP NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (dag_name, run_date)
+);
+
 CREATE TABLE IF NOT EXISTS dag_engine.task_instances (
     instance_id SERIAL PRIMARY KEY,
     run_id INT REFERENCES dag_engine.dag_runs(run_id),

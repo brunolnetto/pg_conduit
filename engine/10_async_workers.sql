@@ -49,6 +49,13 @@ CREATE TABLE IF NOT EXISTS dag_engine.async_workers (
 ALTER TABLE dag_engine.async_workers
     ADD COLUMN IF NOT EXISTS executor    TEXT,
     ADD COLUMN IF NOT EXISTS remote_mode TEXT;
+-- Backend da task no executor (#88): pid e início da sessão de lá (pg_stat_activity),
+-- lidos no despacho. Num failover do coordenador, conduit.recover_runs cancela esse
+-- backend antes de reenviar a task (fn_cancel_remote_tasks); o início da sessão evita
+-- cancelar outro backend que tenha herdado o pid.
+ALTER TABLE dag_engine.async_workers
+    ADD COLUMN IF NOT EXISTS remote_pid           INT,
+    ADD COLUMN IF NOT EXISTS remote_backend_start TIMESTAMPTZ;
 
 -- 9.3.0 Executores remotos (#77): servidores onde tasks com "executor" rodam. O
 -- coordenador abre a conexão com o DSN registrado (conduit.set_executor), chama a
@@ -61,6 +68,19 @@ CREATE TABLE IF NOT EXISTS dag_engine.executors (
     updated_at TIMESTAMP NOT NULL DEFAULT clock_timestamp()
 );
 -- (dag_engine.tasks.executor e task_instances.executor: engine/01 e engine/02)
+
+-- 9.3.0.0 Aridade de rotinas remotas (#88): call_args de uma task remota que não os
+-- declara, resolvidos no catálogo do executor pelo deploy (fn_refresh_remote_arity) com a
+-- regra local (fn_default_call_args). A normalização do spec lê daqui, sem consultar o
+-- executor: o resultado não muda com o executor fora do ar (fica o último conhecido, ou
+-- ["$1"] se nunca foi lido).
+CREATE TABLE IF NOT EXISTS dag_engine.executor_routines (
+    executor   TEXT NOT NULL REFERENCES dag_engine.executors (name) ON DELETE CASCADE,
+    call_fn    TEXT NOT NULL,
+    call_args  JSONB NOT NULL,
+    checked_at TIMESTAMP NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (executor, call_fn)
+);
 
 -- 9.3.0.1 Remotos (#79): outras instalações do pg_conduit, alvo de {"trigger": "dag",
 -- "remote": "<nome>"} e fonte de conduit.federated_runs. pg_conduit_version: extversion
@@ -104,10 +124,36 @@ RETURNS VOID LANGUAGE sql AS $$
           NOT IN ('on', 'true', '1');
 $$;
 
+-- fn_run_schedule: o schedule que vale para uma run: o da versão que ela executa ou,
+-- num DAG sem schedule (filho de um DAG de DAGs), o do orquestrador que o disparou
+-- (parent_run_id, subindo enquanto não houver schedule). NULL sem schedule em nenhum
+-- nível. conduit.prev_run_date e o contexto da task (fn_task_context) o usam.
+CREATE OR REPLACE FUNCTION dag_engine.fn_run_schedule(p_run_id INT)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_schedule TEXT;
+BEGIN
+    WITH RECURSIVE chain AS (
+        SELECT r.run_id, r.parent_run_id, v.spec->>'schedule' AS schedule, 1 AS depth
+        FROM dag_engine.dag_runs r
+        LEFT JOIN dag_engine.dag_versions v ON v.version_id = r.version_id
+        WHERE r.run_id = p_run_id
+        UNION ALL
+        SELECT r.run_id, r.parent_run_id, v.spec->>'schedule', c.depth + 1
+        FROM chain c
+        JOIN dag_engine.dag_runs r ON r.run_id = c.parent_run_id
+        LEFT JOIN dag_engine.dag_versions v ON v.version_id = r.version_id
+        WHERE c.schedule IS NULL AND c.depth < 32
+    )
+    SELECT schedule INTO v_schedule FROM chain WHERE schedule IS NOT NULL ORDER BY depth LIMIT 1;
+    RETURN v_schedule;
+END;
+$$;
+
 -- 9.4 Contexto e desfecho de uma task, comuns à execução local e à remota (#77)
 -- fn_task_context: as configurações de sessão que a task enxerga (conduit.run_id,
--- conduit.run_date, conduit.dag_name, conduit.in_chunk, conduit.chunk_window,
--- conduit.report_rows). fn_bgw_task as aplica na sessão do worker; num executor
+-- conduit.run_date, conduit.prev_run_date, conduit.dag_name, conduit.in_chunk,
+-- conduit.chunk_window, conduit.report_rows). fn_bgw_task as aplica na sessão do worker; num executor
 -- remoto, conduit_executor.run_task as recebe prontas, porque lá não há dag_runs.
 CREATE OR REPLACE FUNCTION dag_engine.fn_task_context(p_run_id INT, p_task_name TEXT)
 RETURNS JSONB LANGUAGE sql STABLE AS $$
@@ -116,6 +162,10 @@ RETURNS JSONB LANGUAGE sql STABLE AS $$
         'conduit.current_task',       ti.task_name::TEXT,
         'conduit.current_run_date',   r.run_date::TEXT,
         'conduit.current_dag_name',   COALESCE(r.dag_name::TEXT, ''),
+        -- conduit.prev_run_date (#88): calculado aqui, onde estão as versões e as runs
+        -- pai; o schedule vai junto para prev_run_date(d) com outra data
+        'conduit.current_schedule',   COALESCE(s.schedule, ''),
+        'conduit.prev_run_date',      dag_engine.fn_prev_scheduled_date(s.schedule, r.run_date)::TEXT,
         'conduit.rows_processed',     '',      -- acumulado por conduit.report_rows
         -- Chunk corrente (conduit.in_chunk, conduit.chunk_window), da topologia fixada na run
         'conduit.chunk_index',        COALESCE(ti.chunk_index::TEXT, ''),
@@ -128,6 +178,7 @@ RETURNS JSONB LANGUAGE sql STABLE AS $$
                                            THEN COALESCE(ti.chunk_index::TEXT, '') ELSE '' END)
     FROM dag_engine.task_instances ti
     JOIN dag_engine.dag_runs r ON r.run_id = ti.run_id
+    CROSS JOIN LATERAL (SELECT dag_engine.fn_run_schedule(ti.run_id) AS schedule) s
     WHERE ti.run_id = p_run_id AND ti.task_name = p_task_name;
 $$;
 

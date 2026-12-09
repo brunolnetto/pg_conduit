@@ -27,3 +27,6 @@
 \ir engine/13_public_api.sql
 \ir engine/14_data_contracts.sql
 \ir engine/15_node_ids.sql
+\ir engine/16_semantic_layer.sql
+-- Sempre o último: passos que dependem de todo o motor
+\ir engine/99_finalize.sql

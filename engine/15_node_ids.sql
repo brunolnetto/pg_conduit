@@ -13,8 +13,8 @@
 -- tabelas UNLOGGED também (a replicação lógica não as envia; ajustá-las é inofensivo).
 --
 -- A configuração fica em dag_engine.node_config, local de cada nó: não a inclua na
--- publicação da replicação lógica. Este é o último módulo: a reinstalação do motor
--- (pg_conduit.sql reaplicado, ALTER EXTENSION UPDATE) a reaplica no fim, alcançando
+-- publicação da replicação lógica. A reinstalação do motor (pg_conduit.sql reaplicado,
+-- ALTER EXTENSION UPDATE) a reaplica no fim, em engine/99_finalize.sql, alcançando
 -- sequências criadas por módulos novos.
 -- ==============================================================================
 
@@ -124,14 +124,3 @@ END;
 $$;
 COMMENT ON FUNCTION conduit.configure_node(INT, INT) IS
     'Multi-primário: intercala as sequências do motor (INCREMENT BY node_count, próximo valor ≡ node_index mod node_count, acima do maior usado). Configuração local, reaplicada pela reinstalação; configure_node(0, 1) volta a um nó só.';
-
--- Reinstalação: reaplica a configuração (inclusive a sequências novas deste motor)
-DO $$
-DECLARE
-    c RECORD;
-BEGIN
-    SELECT * INTO c FROM dag_engine.node_config;
-    IF FOUND THEN
-        PERFORM dag_engine.fn_apply_node_config(c.node_index, c.node_count);
-    END IF;
-END $$;

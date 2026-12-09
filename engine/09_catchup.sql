@@ -25,6 +25,7 @@ DECLARE
     v_status  VARCHAR(20);
     v_falhas  TEXT[] := '{}';
     v_parou   TEXT;
+    v_outro   TEXT;
 BEGIN
     PERFORM dag_engine.fn_assert_not_in_transaction('proc_catchup');
 
@@ -55,16 +56,23 @@ BEGIN
             v_parou := format('run de %s está RUNNING (fantasma); resolva com proc_clear_run', v_date);
             EXIT;
         ELSE
-            IF v_status IS NOT NULL THEN CALL dag_engine.proc_clear_run(p_dag_name, v_date, p_verbose); END IF;
-            IF p_verbose THEN RAISE NOTICE '📅 Catch-up: rodando % (Regime BACKFILL)', v_date; END IF;
-            COMMIT;
-            PERFORM set_config('conduit.trigger_source', 'catchup', true);   -- origem da run (#91)
-            CALL dag_engine.proc_run_dag(p_dag_name, v_date, p_verbose, 'BACKFILL', FALSE, p_version);
+            -- Data reivindicada por outro nó (multi-primário, #103): é dele; não é limpa
+            -- nem refeita aqui, e conta como falha do intervalo
+            v_outro := dag_engine.fn_claim_conflict(p_dag_name, v_date);
+            IF v_outro IS NOT NULL THEN
+                v_falhas := v_falhas || format('%s (%s)', v_date, v_outro);
+            ELSE
+                IF v_status IS NOT NULL THEN CALL dag_engine.proc_clear_run(p_dag_name, v_date, p_verbose); END IF;
+                IF p_verbose THEN RAISE NOTICE '📅 Catch-up: rodando % (Regime BACKFILL)', v_date; END IF;
+                COMMIT;
+                PERFORM set_config('conduit.trigger_source', 'catchup', true);   -- origem da run (#91)
+                CALL dag_engine.proc_run_dag(p_dag_name, v_date, p_verbose, 'BACKFILL', FALSE, p_version);
 
-            SELECT status INTO v_status FROM dag_engine.dag_runs
-            WHERE dag_name = p_dag_name AND run_date = v_date;
-            IF v_status <> 'SUCCESS' THEN
-                v_falhas := v_falhas || format('%s (%s)', v_date, v_status);
+                SELECT status INTO v_status FROM dag_engine.dag_runs
+                WHERE dag_name = p_dag_name AND run_date = v_date;
+                IF v_status <> 'SUCCESS' THEN
+                    v_falhas := v_falhas || format('%s (%s)', v_date, v_status);
+                END IF;
             END IF;
         END IF;
 

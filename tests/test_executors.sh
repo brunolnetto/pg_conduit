@@ -7,8 +7,9 @@
 # ==============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-EXDB=conduit_test_exec
-PLAINDB=conduit_test_exec_plain
+# Bancos auxiliares com o nome do banco de teste: execuções paralelas não colidem
+EXDB="$(value "SELECT current_database()")_exec"
+PLAINDB="${EXDB}_plain"
 EXQ="$PSQL -d $EXDB"          # o último -d vale
 PLAINQ="$PSQL -d $PLAINDB"
 dsn_for() { echo "replace(dag_engine.fn_worker_dsn(), 'dbname=' || current_database(), 'dbname=$1')"; }
