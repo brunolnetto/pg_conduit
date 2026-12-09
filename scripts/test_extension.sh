@@ -12,8 +12,11 @@
 #      nova passa; redeploy do mesmo manifest não cria versão;
 #   3. os objetos da extensão atualizada são os mesmos de uma instalação nova
 #      (mesma lista de membros e mesmo corpo de cada rotina e view);
-#   4. pg_dump do banco atualizado e restore num banco vazio (com triggers desligados,
-#      como o README orienta) trazem specs, runs e telemetria, e uma run nova passa.
+#   4. a reinstalação (ALTER EXTENSION UPDATE para um script igual) mantém e reaplica a
+#      configuração de nó do multi-primário (conduit.configure_node, #101);
+#   5. pg_dump do banco atualizado e restore num banco vazio (com triggers desligados,
+#      como o README orienta) trazem specs, runs, telemetria e a configuração de nó, e
+#      uma run nova passa.
 # Requer `make install` da versão atual e escrita em $(pg_config --sharedir)/extension.
 # ==============================================================================
 set -euo pipefail
@@ -30,7 +33,7 @@ NEW=$(sed -n "s/^default_version = '\(.*\)'/\1/p" "$ROOT/pg_conduit.control")
 
 WORK=$(mktemp -d)
 cleanup() {
-    rm -rf "$WORK" "$EXTDIR/pg_conduit--$OLD.sql" "$EXTDIR/pg_conduit--$OLD--$NEW.sql"
+    rm -rf "$WORK" "$EXTDIR/pg_conduit--$OLD.sql" "$EXTDIR/pg_conduit--$OLD--$NEW.sql" "$EXTDIR/pg_conduit--$NEW--$NEW.reapply.sql"
     for db in conduit_upg conduit_new conduit_rst; do $PSQL -X -q -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null 2>&1 || true; done
 }
 trap cleanup EXIT
@@ -95,7 +98,18 @@ db conduit_upg -c "$MEMBERS" > "$WORK/upg.txt"
 db conduit_new -c "$MEMBERS" > "$WORK/new.txt"
 check "mesmos objetos de uma instalação nova ($(wc -l < "$WORK/new.txt") membros; $OLD_BODIES rotinas substituídas)" "" "$(diff "$WORK/new.txt" "$WORK/upg.txt" | head -10)"
 
+echo "◆ reinstalação mantém a configuração de nó (#101)"
+# Uma sequência fora do intercalamento simula a de uma tabela nova do motor
+cp "$EXTDIR/pg_conduit--$NEW.sql" "$EXTDIR/pg_conduit--$NEW--$NEW.reapply.sql"
+db conduit_new -c "SELECT count(*) FROM conduit.configure_node(1, 2)" >/dev/null
+db conduit_new -c "ALTER SEQUENCE dag_engine.dag_runs_run_id_seq INCREMENT BY 1" >/dev/null
+db conduit_new -c "ALTER EXTENSION pg_conduit UPDATE TO '$NEW.reapply'" >/dev/null 2>"$WORK/reapply.log" \
+    || { echo "    ❌ ALTER EXTENSION UPDATE (reinstalação) falhou"; grep -E "ERROR|LINE" "$WORK/reapply.log" | head -5; exit 1; }
+check "configuração mantida e toda sequência do motor intercalada de novo" "1|2|true" \
+    "$(db conduit_new -c "SELECT node_index || '|' || node_count || '|' || ids_interleaved FROM dag_engine.fn_node_ids_status()")"
+
 echo "◆ pg_dump/restore"
+db conduit_upg -c "SELECT count(*) FROM conduit.configure_node(1, 2)" >/dev/null
 COUNTS="SELECT (SELECT count(*) FROM dag_engine.dag_versions) || '|' || (SELECT count(*) FROM dag_engine.dag_runs)
                || '|' || (SELECT count(*) FROM dag_engine.state_transitions) || '|' || (SELECT count(*) FROM dag_medallion.fato_task_exec)"
 BEFORE=$(db conduit_upg -c "$COUNTS")
@@ -106,5 +120,12 @@ check "restore traz versões, runs, transições e telemetria ($BEFORE)" "$BEFOR
 db conduit_rst -c "CALL conduit.run('upg_pai', '2024-01-03')" >/dev/null 2>&1 || true
 check "uma run nova passa no banco restaurado" "SUCCESS,SUCCESS" \
     "$(db conduit_rst -c "SELECT string_agg(status, ',' ORDER BY dag_name) FROM dag_engine.dag_runs WHERE run_date = '2024-01-03'")"
+# O dump de uma extensão traz o valor das sequências, não o INCREMENT BY: configure_node
+# de novo (com a configuração restaurada) volta a intercalá-las
+check "a configuração de nó vem no dump" "1|2" \
+    "$(db conduit_rst -c "SELECT node_index || '|' || node_count FROM dag_engine.node_config")"
+db conduit_rst -c "SELECT count(*) FROM conduit.configure_node(1, 2)" >/dev/null
+check "configure_node a reaplica no banco restaurado" "t" \
+    "$(db conduit_rst -c "SELECT ids_interleaved FROM dag_engine.fn_node_ids_status()")"
 
-[[ $FAILED -eq 0 ]] && echo "✅ extensão ok (upgrade $OLD → $NEW, dump/restore)" || { echo "❌ testes da extensão com falhas"; exit 1; }
+[[ $FAILED -eq 0 ]] && echo "✅ extensão ok (upgrade $OLD → $NEW, reinstalação, dump/restore)" || { echo "❌ testes da extensão com falhas"; exit 1; }

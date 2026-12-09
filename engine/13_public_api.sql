@@ -1669,7 +1669,10 @@ BEGIN
                                    -- Multi-primário (#102): o nó de controle (NULL = não definido)
                                    'system_identifier', (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n),
                                    'is_control_node',   dag_engine.fn_is_control_node(),
-                                   'control_node',      (SELECT c.system_identifier FROM dag_engine.control_node c)),
+                                   'control_node',      (SELECT c.system_identifier FROM dag_engine.control_node c))
+                               -- Multi-primário (#101): índice e quantidade de nós (0 de 1 sem
+                               -- configuração) e se as sequências do motor estão intercaladas
+                               || (SELECT to_jsonb(n) FROM dag_engine.fn_node_ids_status() n),
         'dag',                 (SELECT to_jsonb(d) FROM conduit.dags d WHERE d.dag_name = v_dag),
         'report',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.report(v_dag) x),
         'run_profile',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.run_profile(v_dag) x),
@@ -1744,6 +1747,12 @@ BEGIN
     IF NOT (v_doc#>>'{node,is_control_node}')::BOOLEAN THEN
         v_out := v_out || format(E'\nGerado fora do nó de controle (system_identifier %s): deploy, agendamento e '
                                  'jobs globais agem só nele.\n', v_doc#>>'{node,control_node}');
+    END IF;
+    IF (v_doc#>>'{node,node_count}')::INT > 1 OR NOT (v_doc#>>'{node,ids_interleaved}')::BOOLEAN THEN
+        v_out := v_out || format(E'\nGerado no nó %s de %s (multi-primário).%s\n',
+                                 v_doc#>>'{node,node_index}', v_doc#>>'{node,node_count}',
+                                 CASE WHEN NOT (v_doc#>>'{node,ids_interleaved}')::BOOLEAN
+                                      THEN ' Há sequências do motor fora do intercalamento: rode conduit.configure_node de novo.' ELSE '' END);
     END IF;
     FOR s IN SELECT * FROM dag_engine.fn_diagnose_sections() ORDER BY ord LOOP
         v_out := v_out || format(E'\n## %s\n\n', s.title);
