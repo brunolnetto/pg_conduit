@@ -300,7 +300,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Query | Returns |
 |---|---|
 | `conduit.dags` | one row per DAG: active version, schedule, task count, last run |
-| `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id`, `trigger_source` (on a replica with the transient state UNLOGGED, task counts and first error only for the runs already loaded into the fact table, 0 for the others, with a `NOTICE`) |
+| `conduit.runs` | one row per run: status, version, duration, tasks by state, first error, `parent_run_id`, `trigger_source` (reads the live task state: unavailable on a replica with the transient state UNLOGGED) |
 | `conduit.remotes`, `conduit.remote_runs`, `conduit.federated_runs` | registered remote clusters (DSN masked); the remote child run each task triggered; the runs of this cluster and of every remote in one view, see [Orchestration across clusters](#orchestration-across-clusters) |
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
@@ -1870,8 +1870,8 @@ FROM conduit.run_claims;
   (`dag_medallion.brnz_task_instances_snap`, `brnz_state_transitions_snap`) are LOGGED by
   default, so a replica reads them and a failover keeps them.
   `CALL conduit.set_unlogged_state(true)` makes them UNLOGGED: less WAL per run, but a
-  replica cannot read them (`conduit.diagnose` returns the sections that need them as NULL,
-  listed in `node.unavailable_sections`), and a failover
+  replica cannot read them (`conduit.runs` fails there, and `conduit.diagnose` returns the
+  sections that need them as NULL, listed in `node.unavailable_sections`), and a failover
   hands them to the new primary empty. PostgreSQL rejects such a query while planning it,
   even when a filter would skip the UNLOGGED table, so the semantic telemetry queries switch
   to a form that reads only the cubes there: `conduit.task_performance` answers with the runs
@@ -1879,15 +1879,16 @@ FROM conduit.run_claims;
   are left out), raises a `NOTICE` saying so, and is listed in `node.partial_sections` of
   `conduit.diagnose`; `conduit.version_impact` (finished runs only) gives the same result as
   on the primary. `conduit.version_performance` reads `dag_runs` and works there too.
-  `conduit.runs`, `report`, `run_profile` and `anomalies` read the tasks through
+  `report`, `run_profile` and `anomalies` read the tasks through
   `dag_engine.fn_task_instances`, which picks the source at run time: `task_instances` on the
   primary (same result as before), and on such a replica the final attempt of each task of the
   runs already loaded into `dag_medallion.fato_task_exec` (a run in progress, or finished but
-  not loaded yet, shows no tasks: zero counts in `conduit.runs`, no rows in `run_profile`, left
-  out of the z-scores of `report` and `anomalies`). Each raises a `NOTICE` (once per query) and
-  the last three are listed in `node.partial_sections`. `concurrency` and `audit_trail` read
-  the live state transitions, which have no durable copy, and stay unavailable there (listed in
-  `node.unavailable_sections`). `CALL conduit.set_unlogged_state(false)` goes back.
+  not loaded yet, shows no rows in `run_profile` and is left out of the z-scores of `report`
+  and `anomalies`). Each raises a `NOTICE` and is listed in `node.partial_sections`.
+  `concurrency` and `audit_trail` read the live state transitions, which have no durable copy,
+  and stay unavailable there (listed in `node.unavailable_sections`); so does `conduit.runs`,
+  whose task counts come from `task_instances` (there, `conduit.run_facts(dag_name)` has the
+  runs already loaded into the run cube, with tasks by status). `CALL conduit.set_unlogged_state(false)` goes back.
   Both rewrite the tables and refuse while a run is `RUNNING`. The choice is stored per node
   in `dag_engine.state_storage` and reapplied every time the engine is loaded
   (`pg_conduit.sql` or `ALTER EXTENSION UPDATE`). After a `pg_dump`/restore of the

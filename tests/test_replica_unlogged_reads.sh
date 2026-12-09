@@ -4,14 +4,16 @@
 # ==============================================================================
 # Uma réplica não lê tabela UNLOGGED, e o PostgreSQL recusa já no planejamento a consulta
 # que a cita ("cannot access temporary or unlogged relations during recovery"), mesmo com
-# um filtro constante. conduit.runs, report, anomalies e run_profile liam task_instances
-# (direto ou por dag_engine.v_task_health). Agora leem dag_engine.fn_task_instances, que
+# um filtro constante. report, anomalies e run_profile liam task_instances (direto ou por
+# dag_engine.v_task_health). Agora leem dag_engine.fn_task_instances, que
 # no primário devolve as linhas de task_instances (resultado idêntico ao de antes) e numa
 # réplica com o estado UNLOGGED devolve a tentativa final de cada task das runs já
 # carregadas na fato (dag_medallion.fato_task_exec): a run em andamento, ou terminada à
-# espera da carga, fica de fora. As quatro avisam por NOTICE, e conduit.diagnose as lista
-# em node.partial_sections. concurrency e audit_trail leem as transições vivas, que não
-# têm cópia durável: seguem indisponíveis na réplica (cobertas por ci/topologies/replica.sh).
+# espera da carga, fica de fora. As três avisam por NOTICE, e conduit.diagnose as lista
+# (com task_performance, #133) em node.partial_sections. concurrency e audit_trail leem as
+# transições vivas, que não têm cópia durável, e conduit.runs segue lendo task_instances
+# numa consulta só (a escolha por run custava no primário): as três ficam indisponíveis
+# na réplica (cobertas por ci/topologies/replica.sh).
 #
 # A réplica é simulada por dag_engine.test_as_replica (a escolha da fonte); o erro do
 # planejador só existe num hot standby de verdade, coberto por ci/topologies/replica.sh.
@@ -58,18 +60,8 @@ $OPEN_RUN
 -- das runs carregadas (com durações de milissegundos, o arredondamento de média e desvio
 -- em v_task_health pode virar o sinal)
 CREATE TEMP TABLE prim ON COMMIT DROP AS
-SELECT 'rp02' AS k, (SELECT array_agg(ROW(x.dag_name, x.task_name, x.status, x.attempt, x.start_offset_ms, x.queue_wait_ms, x.duration_ms, x.rows_processed, x.sla_status)::TEXT ORDER BY x.task_name) FROM conduit.run_profile('ru_main', '2024-03-02') x) AS v
-UNION ALL
-SELECT 'runs', (SELECT array_agg(x::TEXT ORDER BY x.run_id) FROM conduit.runs x
-                WHERE x.dag_name = 'ru_main' AND x.run_date < '2024-03-03');
+SELECT 'rp02' AS k, (SELECT array_agg(ROW(x.dag_name, x.task_name, x.status, x.attempt, x.start_offset_ms, x.queue_wait_ms, x.duration_ms, x.rows_processed, x.sla_status)::TEXT ORDER BY x.task_name) FROM conduit.run_profile('ru_main', '2024-03-02') x) AS v;
 $1
-SELECT 'runs:' || string_agg(x.run_date || '=' || x.status || ':' || x.tasks_total || '/' || x.tasks_succeeded || '/'
-                             || x.tasks_pending, ',' ORDER BY x.run_date)
-       || '|fechadas_iguais:' || ((SELECT array_agg(y::TEXT ORDER BY y.run_id) FROM conduit.runs y
-                                   WHERE y.dag_name = 'ru_main' AND y.run_date < '2024-03-03')
-                                  = (SELECT v FROM prim WHERE k = 'runs'))
-FROM conduit.runs x WHERE x.dag_name = 'ru_main';
-SELECT 'runs2:' || count(*) FROM conduit.runs x WHERE x.dag_name = 'ru_main';
 SELECT 'rep:' || run_status || '|' || (anomaly_detail IS NOT NULL) FROM conduit.report('ru_main');
 SELECT 'anom03:' || count(*) FROM conduit.anomalies('ru_main') WHERE run_date = '2024-03-03' AND kind = 'duration';
 SELECT 'rp:' || count(*) FROM conduit.run_profile('ru_main');
@@ -101,8 +93,6 @@ hasnt() { grep -qE -- "$2" <<<"$OUT" && fail "$1" "$OUT" || pass "$1"; }
 
 # Resultado completo (estado vivo legível): a run em andamento conta em todas
 full_checks() {  # full_checks <rótulo>
-    has "$1: conduit.runs conta as tasks da run em andamento" \
-        "^runs:2024-03-01=SUCCESS:2/2/0,2024-03-02=SUCCESS:2/2/0,2024-03-03=RUNNING:2/1/1\|fechadas_iguais:true$"
     has "$1: report da run em andamento, com a anomalia de a (1 s)" "^rep:RUNNING\|true$"
     has "$1: anomalies inclui a run em andamento" "^anom03:1$"
     has "$1: run_profile da última run (em andamento)" "^rp:2$"
@@ -126,11 +116,6 @@ full_checks "primário UNLOGGED"
 # ------------------------------------------------------------------------------
 section "Estado UNLOGGED numa réplica: só as runs carregadas na fato, com aviso"
 OUT=$(probe "$R")
-has "réplica UNLOGGED: conduit.runs traz todas as runs; as contagens só das carregadas (iguais às do primário)" \
-    "^runs:2024-03-01=SUCCESS:2/2/0,2024-03-02=SUCCESS:2/2/0,2024-03-03=RUNNING:0/0/0\|fechadas_iguais:true$"
-n=$(grep -cE "$(notice_re runs)" <<<"$OUT")
-[[ "$n" == 2 ]] && pass "réplica UNLOGGED: conduit.runs avisa uma vez por consulta (2 consultas de várias linhas, 2 NOTICEs)" \
-    || fail "réplica UNLOGGED: conduit.runs avisa uma vez por consulta (2 consultas de várias linhas, 2 NOTICEs)" "obtido: $n"$'\n'"$OUT"
 has "réplica UNLOGGED: report da última run, sem a run em andamento nas anomalias" "^rep:RUNNING\|false$"
 has "réplica UNLOGGED: anomalies sem a run em andamento" "^anom03:0$"
 has "réplica UNLOGGED: run_profile da run em andamento vazio, sem erro" "^rp:0$"
@@ -214,14 +199,21 @@ section "As consultas não citam task_instances"
 # O erro da réplica vem do planejamento: o texto da consulta não pode citar a tabela
 # UNLOGGED. A escolha da fonte fica dentro de dag_engine.fn_task_instances (plpgsql: só o
 # ramo executado é planejado).
-expect_value "conduit.runs, v_task_health, vw_anomaly_feed, rpt_oncall_handoff e rpt_historical_incidents" \
-    "false|false|false|false|false" \
+expect_value "v_task_health, vw_anomaly_feed, rpt_oncall_handoff e rpt_historical_incidents" \
+    "false|false|false|false" \
     "SELECT string_agg((pg_get_viewdef(v::regclass) ~ '\\mtask_instances')::TEXT, '|' ORDER BY o)
-     FROM unnest(ARRAY['conduit.runs', 'dag_engine.v_task_health', 'dag_semantic.vw_anomaly_feed',
+     FROM unnest(ARRAY['dag_engine.v_task_health', 'dag_semantic.vw_anomaly_feed',
                        'dag_semantic.rpt_oncall_handoff', 'dag_semantic.rpt_historical_incidents']) WITH ORDINALITY u(v, o)"
 expect_value "run_profile, report e anomalies" "false|false|false" \
     "SELECT string_agg((p.prosrc ~ '\\mtask_instances')::TEXT, '|' ORDER BY p.proname DESC)
      FROM pg_proc p WHERE p.pronamespace = 'conduit'::regnamespace AND p.proname IN ('run_profile', 'report', 'anomalies')"
+
+# conduit.runs fica de fora de propósito: escolher a fonte por run (LATERAL numa função
+# plpgsql) deixava a varredura completa 4x mais lenta no primário (PR #141). Ela segue
+# numa consulta só sobre task_instances e fica indisponível na réplica UNLOGGED.
+expect_value "conduit.runs segue lendo task_instances numa consulta só" "true|false" \
+    "SELECT (pg_get_viewdef('conduit.runs'::regclass) ~ '\\mtask_instances') || '|'
+            || (pg_get_viewdef('conduit.runs'::regclass) ~ 'fn_task_instances')"
 
 cleanup
 finish

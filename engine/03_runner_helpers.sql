@@ -77,15 +77,15 @@ COMMENT ON FUNCTION dag_engine.fn_live_state_readable() IS
     'Falso numa réplica com o estado transitório UNLOGGED: as consultas da telemetria semântica leem só os cubos (#133) e as leituras por task, só a fato (#138).';
 
 -- As tasks das runs (todas, ou as de p_run_id) para as leituras que respondem também numa
--- réplica (#138): conduit.runs, run_profile e, por v_task_health, report e anomalies.
+-- réplica (#138): run_profile e, por v_task_health, report e anomalies.
 -- O PostgreSQL recusa no planejamento uma consulta que cite tabela UNLOGGED durante a
 -- recuperação, mesmo com filtro constante; aqui a escolha é feita em tempo de execução, e
 -- só o ramo executado é planejado. No primário (ou com o estado LOGGED), as linhas de
 -- task_instances. Numa réplica com o estado UNLOGGED, a tentativa final de cada task das
 -- runs já carregadas na fato (mesmos valores: a fato copia task_instances na carga); a run
--- em andamento, ou terminada à espera da carga, fica de fora, e p_caller (a rotina
--- pública) recebe o NOTICE de resultado parcial.
-CREATE OR REPLACE FUNCTION dag_engine.fn_task_instances(p_run_id INT DEFAULT NULL, p_caller TEXT DEFAULT NULL)
+-- em andamento, ou terminada à espera da carga, fica de fora (as rotinas públicas avisam
+-- com dag_engine.fn_notice_cube_only).
+CREATE OR REPLACE FUNCTION dag_engine.fn_task_instances(p_run_id INT DEFAULT NULL)
 RETURNS TABLE (instance_id INT, run_id INT, task_name VARCHAR, status VARCHAR, attempt INT, start_ts TIMESTAMP,
                end_ts TIMESTAMP, duration_ms NUMERIC, rows_processed BIGINT, error_text TEXT)
 LANGUAGE plpgsql STABLE AS $$
@@ -102,9 +102,6 @@ BEGIN
         END IF;
         RETURN;
     END IF;
-    IF p_caller IS NOT NULL THEN
-        PERFORM dag_engine.fn_notice_cube_only(p_caller);
-    END IF;
     IF p_run_id IS NULL THEN
         RETURN QUERY SELECT f.exec_sk, f.run_id, f.task_name, f.final_status, f.attempt, f.start_ts, f.end_ts,
                             f.duration_ms, f.rows_processed, f.error_text
@@ -116,9 +113,9 @@ BEGIN
     END IF;
 END;
 $$;
-COMMENT ON FUNCTION dag_engine.fn_task_instances(INT, TEXT) IS
+COMMENT ON FUNCTION dag_engine.fn_task_instances(INT) IS
     'Tasks das runs (todas ou as de uma run): task_instances; numa réplica com o estado transitório UNLOGGED, a tentativa '
-    'final de cada task das runs carregadas na fato, com NOTICE para p_caller (#138).';
+    'final de cada task das runs carregadas na fato (#138).';
 
 -- ==============================================================================
 -- NOVO: 4.2. VIEW DE ANOMALIAS E CRITICAL PATH (Health & Performance Z-Score)

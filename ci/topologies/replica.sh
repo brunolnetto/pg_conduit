@@ -117,15 +117,15 @@ check "diagnose markdown marca a seção parcial" "parcial nesta réplica" \
 check_eq "version_performance na réplica UNLOGGED" "1|100.0" \
     "$($P_STB -c "SELECT runs || '|' || success_rate FROM conduit.version_performance('rp_dag')" 2>&1)"
 
-# #138: conduit.runs, report, anomalies e run_profile leem dag_engine.fn_task_instances,
-# que aqui devolve a tentativa final de cada task das runs já carregadas na fato (sem citar
-# task_instances no texto das consultas), avisam por NOTICE e saem em node.partial_sections.
-# concurrency e audit_trail leem as transições vivas, sem cópia durável: indisponíveis.
-check_eq "conduit.runs na réplica UNLOGGED: contagens da fato" "SUCCESS|1|1|" \
-    "$($P_STB -c "SELECT status || '|' || tasks_total || '|' || tasks_succeeded || '|' || COALESCE(first_error, '')
-                  FROM conduit.runs WHERE dag_name = 'rp_dag'" 2>&1)"
-check "conduit.runs avisa que o resultado é parcial" "conduit.runs: réplica com o estado transitório UNLOGGED" \
-    "$(PGOPTIONS='-c client_min_messages=notice' $P_STB -c "SELECT count(*) FROM conduit.runs" 2>&1)"
+# #138: report, anomalies e run_profile leem dag_engine.fn_task_instances, que aqui devolve
+# a tentativa final de cada task das runs já carregadas na fato (sem citar task_instances
+# no texto das consultas), avisam por NOTICE e saem em node.partial_sections.
+# concurrency e audit_trail leem as transições vivas, sem cópia durável, e conduit.runs
+# segue lendo task_instances numa consulta só (sem custo no primário): indisponíveis.
+check "conduit.runs segue indisponível na réplica UNLOGGED" "cannot access temporary or unlogged relations during recovery" \
+    "$($P_STB -c "SELECT count(*) FROM conduit.runs" 2>&1)"
+check_eq "run_facts (cubo de run) traz as runs carregadas, com as tasks" "SUCCESS|1" \
+    "$($P_STB -c "SELECT status || '|' || tasks_total FROM conduit.run_facts('rp_dag')" 2>&1)"
 check_eq "report na réplica UNLOGGED" "rp_dag|SUCCESS|1" \
     "$($P_STB -c "SELECT dag_name || '|' || run_status || '|' || total_tasks FROM conduit.report('rp_dag')" 2>&1)"
 check "report avisa que o resultado é parcial" "conduit.report: réplica com o estado transitório UNLOGGED" \
@@ -178,9 +178,7 @@ check_eq "a réplica recebeu a run RUNNING com o lease" "RUNNING" "$seen"
 # #133: a run em andamento não está no cubo e task_instances não é legível aqui: sem linhas, sem erro
 check_eq "task_performance da run em andamento na réplica: vazio, sem erro" "0" \
     "$($P_STB -c "SELECT count(*) FROM conduit.task_performance('rp_long')" 2>&1)"
-# #138: idem para conduit.runs (a run aparece, sem as contagens) e run_profile (vazio)
-check_eq "conduit.runs da run em andamento na réplica: a run, sem as contagens, sem erro" "RUNNING|0" \
-    "$($P_STB -c "SELECT status || '|' || tasks_total FROM conduit.runs WHERE dag_name = 'rp_long'" 2>&1)"
+# #138: idem para run_profile (vazio)
 check_eq "run_profile da run em andamento na réplica: vazio, sem erro" "0" \
     "$($P_STB -c "SELECT count(*) FROM conduit.run_profile('rp_long')" 2>&1)"
 docker kill $PRI >/dev/null

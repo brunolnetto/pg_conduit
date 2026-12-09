@@ -37,17 +37,11 @@ $$;
 -- dag_engine.fn_live_state_readable e fn_task_instances: engine/03 (#133, #138)
 
 -- Aviso das funções que, nessa réplica, respondem só com o que já está carregado na fato e
--- nos cubos (#133, #138). Uma vez por consulta e rotina: conduit.runs chama por run
--- (dag_engine.fn_task_instances), e o GUC dag_engine.notice_cube_only guarda a última
--- (consulta, rotina) avisada.
+-- nos cubos (#133, #138)
 CREATE OR REPLACE FUNCTION dag_engine.fn_notice_cube_only(p_routine TEXT)
 RETURNS VOID LANGUAGE plpgsql STABLE AS $$
-DECLARE
-    v_key TEXT := statement_timestamp()::TEXT || '|' || p_routine;
 BEGIN
-    IF NOT dag_engine.fn_live_state_readable()
-       AND current_setting('dag_engine.notice_cube_only', true) IS DISTINCT FROM v_key THEN
-        PERFORM set_config('dag_engine.notice_cube_only', v_key, true);
+    IF NOT dag_engine.fn_live_state_readable() THEN
         RAISE NOTICE '%: réplica com o estado transitório UNLOGGED; só as runs já carregadas na fato e nos cubos '
                      '(as em andamento, ou à espera da carga, ficam de fora)', p_routine
             USING HINT = 'Consulte o primário para incluir as runs em andamento.';
@@ -55,8 +49,7 @@ BEGIN
 END;
 $$;
 COMMENT ON FUNCTION dag_engine.fn_notice_cube_only(TEXT) IS
-    'NOTICE de resultado parcial (só a fato e os cubos) numa réplica com o estado transitório UNLOGGED, uma vez por '
-    'consulta e rotina (#133, #138).';
+    'NOTICE de resultado parcial (só a fato e os cubos) numa réplica com o estado transitório UNLOGGED (#133, #138).';
 
 -- Nó de controle (#102, multi-primário #76): num cluster em que todo nó aceita escrita,
 -- o deploy (números de versão), a configuração global (camadas, executores, remotos) e
@@ -668,9 +661,10 @@ SELECT
     r.trigger_source                                                    -- #91; NULL nas runs antigas
 FROM dag_engine.dag_runs r
 LEFT JOIN dag_engine.dag_versions v   ON v.version_id = r.version_id
--- fn_task_instances, não task_instances (#138): no primário, as mesmas linhas; numa réplica
--- com o estado UNLOGGED, as da fato (runs carregadas), com NOTICE
-LEFT JOIN LATERAL dag_engine.fn_task_instances(r.run_id, 'conduit.runs') ti ON TRUE
+-- Lê task_instances direto, numa consulta só (#138): numa réplica com o estado transitório
+-- UNLOGGED a view fica indisponível. Uma view não escolhe a fonte em tempo de execução, e
+-- as alternativas custavam no primário (ver o PR #141).
+LEFT JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
 GROUP BY r.run_id, v.version_tag;
 
 -- Leases de coordenador (#75): quem coordena cada run em andamento (nó, timeline, pid)
@@ -2218,8 +2212,8 @@ COMMENT ON VIEW conduit.dags IS
     'Um registro por DAG deployado: versão ativa, schedule, número de tasks e última run.';
 COMMENT ON VIEW conduit.runs IS
     'Um registro por run: status, versão, duração, contagem de tasks por estado, primeiro erro e, '
-    'para runs disparadas por conduit.trigger_dag, a run do orquestrador (parent_run_id). Numa réplica com o estado '
-    'transitório UNLOGGED, contagens e primeiro erro só das runs carregadas na fato (as demais com 0), com NOTICE (#138).';
+    'para runs disparadas por conduit.trigger_dag, a run do orquestrador (parent_run_id). Lê task_instances: '
+    'indisponível numa réplica com o estado transitório UNLOGGED (#138).';
 COMMENT ON VIEW conduit.executors IS
     'Executores remotos registrados (#77): nome e DSN (senha mascarada). Tasks com "executor" rodam neles.';
 COMMENT ON FUNCTION conduit.set_executor(TEXT, TEXT) IS
