@@ -54,8 +54,11 @@ probe() {  # probe <SET LOCAL ... ou vazio>
 \pset format unaligned
 BEGIN;
 $OPEN_RUN
+-- run_profile de uma run carregada: tudo menos a anomalia, cujo z-score na réplica sai só
+-- das runs carregadas (com durações de milissegundos, o arredondamento de média e desvio
+-- em v_task_health pode virar o sinal)
 CREATE TEMP TABLE prim ON COMMIT DROP AS
-SELECT 'rp02' AS k, (SELECT array_agg(x::TEXT ORDER BY x.task_name) FROM conduit.run_profile('ru_main', '2024-03-02') x) AS v
+SELECT 'rp02' AS k, (SELECT array_agg(ROW(x.dag_name, x.task_name, x.status, x.attempt, x.start_offset_ms, x.queue_wait_ms, x.duration_ms, x.rows_processed, x.sla_status)::TEXT ORDER BY x.task_name) FROM conduit.run_profile('ru_main', '2024-03-02') x) AS v
 UNION ALL
 SELECT 'runs', (SELECT array_agg(x::TEXT ORDER BY x.run_id) FROM conduit.runs x
                 WHERE x.dag_name = 'ru_main' AND x.run_date < '2024-03-03');
@@ -70,10 +73,10 @@ SELECT 'runs2:' || count(*) FROM conduit.runs x WHERE x.dag_name = 'ru_main';
 SELECT 'rep:' || run_status || '|' || (anomaly_detail IS NOT NULL) FROM conduit.report('ru_main');
 SELECT 'anom03:' || count(*) FROM conduit.anomalies('ru_main') WHERE run_date = '2024-03-03' AND kind = 'duration';
 SELECT 'rp:' || count(*) FROM conduit.run_profile('ru_main');
-SELECT 'rp02_igual:' || ((SELECT array_agg(x::TEXT ORDER BY x.task_name) FROM conduit.run_profile('ru_main', '2024-03-02') x)
+SELECT 'rp02_igual:' || ((SELECT array_agg(ROW(x.dag_name, x.task_name, x.status, x.attempt, x.start_offset_ms, x.queue_wait_ms, x.duration_ms, x.rows_processed, x.sla_status)::TEXT ORDER BY x.task_name) FROM conduit.run_profile('ru_main', '2024-03-02') x)
                          = (SELECT v FROM prim WHERE k = 'rp02'));
 SELECT 'rp02_dif: primário ' || p.v::TEXT || ' / agora ' || a.v::TEXT
-FROM prim p, (SELECT array_agg(x::TEXT ORDER BY x.task_name) v FROM conduit.run_profile('ru_main', '2024-03-02') x) a
+FROM prim p, (SELECT array_agg(ROW(x.dag_name, x.task_name, x.status, x.attempt, x.start_offset_ms, x.queue_wait_ms, x.duration_ms, x.rows_processed, x.sla_status)::TEXT ORDER BY x.task_name) v FROM conduit.run_profile('ru_main', '2024-03-02') x) a
 WHERE p.k = 'rp02' AND p.v IS DISTINCT FROM a.v;
 SELECT 'parcial:' || (d#>>'{node,partial_sections}') || '|indisponivel:' || (d#>>'{node,unavailable_sections}')
 FROM conduit.diagnose('ru_main') d;
@@ -131,8 +134,8 @@ n=$(grep -cE "$(notice_re runs)" <<<"$OUT")
 has "réplica UNLOGGED: report da última run, sem a run em andamento nas anomalias" "^rep:RUNNING\|false$"
 has "réplica UNLOGGED: anomalies sem a run em andamento" "^anom03:0$"
 has "réplica UNLOGGED: run_profile da run em andamento vazio, sem erro" "^rp:0$"
-grep -q "^rp02_igual:true$" <<<"$OUT" && pass "réplica UNLOGGED: run_profile de uma run carregada igual ao do primário" \
-    || fail "réplica UNLOGGED: run_profile de uma run carregada igual ao do primário" "$(grep "^rp02" <<<"$OUT")"
+grep -q "^rp02_igual:true$" <<<"$OUT" && pass "réplica UNLOGGED: run_profile de uma run carregada igual ao do primário (exceto a anomalia)" \
+    || fail "réplica UNLOGGED: run_profile de uma run carregada igual ao do primário (exceto a anomalia)" "$(grep "^rp02" <<<"$OUT")"
 for f in report anomalies run_profile; do
     has "réplica UNLOGGED: NOTICE de conduit.$f" "$(notice_re "$f")"
 done
