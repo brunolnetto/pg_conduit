@@ -308,7 +308,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.run_claims` | which node each (DAG, date) belongs to (`system_identifier`, `claimed_at`, `is_this_node`), its run (`run_id` NULL while the run does not exist here) and how many nodes claimed it (`claims`) ([details](#multi-primary-run-claims)) |
 | `conduit.coordinators` | one row per run in progress: the coordinator that owns it (node `system_identifier`, timeline, pid), lease expiry, time remaining and `expired` ([details](#coordinator-lease-and-fencing)) |
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
-| `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
+| `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG; each task with executions gets the class of its `conduit.health` label: `health_ok` (healthy), `health_warn` (attention), `health_critical` (critical), `health_calibrating` (fewer than 10 executions) |
 | `conduit.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
 | `conduit.report(dag_name)` | on-call summary of the latest run: status, failures, retries, SLA breaches, anomalies (reads the live task state: unavailable on a replica with the transient state UNLOGGED) |
 | `conduit.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly (reads the live task state: unavailable on a replica with the transient state UNLOGGED) |

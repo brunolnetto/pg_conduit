@@ -512,17 +512,19 @@ expect_value "a task calibrando fica de fora (hr_one); a de 10 execuções entra
 
 # ------------------------------------------------------------------------------
 section "Cores de saúde do Mermaid (engine/08)"
-# A referência: o laço de fn_dag_to_mermaid sobre a view, com o mesmo CASE (os rótulos
-# de hoje não casam com ANOMALIA/MODERADO, então toda task com execução fica health_ok;
-# comportamento mantido). A ordem das linhas não era definida: compara-se o conjunto.
+# A referência: o laço de fn_dag_to_mermaid sobre a view. Até a #145 o CASE procurava
+# ANOMALIA/MODERADO, que os rótulos nunca têm, e toda task com execução ficava health_ok.
+# Desde a #145 cada rótulo tem a sua classe (tests/test_mermaid_health.sh): a referência
+# usa o mesmo mapeamento sobre os rótulos da view. Compara-se o conjunto de linhas.
 for dag in hr_main hr_bad hr_orq; do
-    expect_value "linhas class … health_* de $dag = implementação anterior" "" \
+    expect_value "linhas class … health_* de $dag = view antiga com as classes da #145" "" \
         "WITH novo AS (SELECT m[1] AS l FROM regexp_matches(dag_engine.fn_dag_to_mermaid('$dag'),
                                                            '^(    class \\S+ health_\\w+)\$', 'gn') m),
               antigo AS (SELECT '    class ' || replace(replace(t.task_name, '-', '_'), '.', '_') || ' '
-                                || CASE WHEN g.health_label LIKE '%ANOMALIA%' THEN 'health_critical'
-                                        WHEN g.health_label LIKE '%MODERADO%' THEN 'health_warn'
-                                        ELSE 'health_ok' END AS l
+                                || CASE g.health_label WHEN '🔴 CRÍTICO'    THEN 'health_critical'
+                                                       WHEN '🟡 ATENÇÃO'    THEN 'health_warn'
+                                                       WHEN '🔵 CALIBRANDO' THEN 'health_calibrating'
+                                                       ELSE 'health_ok' END AS l
                          FROM dag_engine.vw_topological_sort t
                          JOIN t_hr.old_gold_pipeline_health g ON g.dag_name = '$dag' AND g.task_name = t.task_name
                          WHERE t.dag_name = '$dag')
