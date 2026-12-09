@@ -51,7 +51,7 @@ DO $$
 DECLARE r RECORD;
 BEGIN
     FOR r IN
-        SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        SELECT c.oid, n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname IN ('dag_engine', 'dag_medallion', 'dag_semantic', 'conduit')
           AND c.relkind IN ('r', 'S')
           AND c.relname NOT IN ('dim_error_class', 'dim_error_class_error_class_sk_seq', 'time_spine', 'engine_queries')
@@ -60,9 +60,10 @@ BEGIN
         ORDER BY c.relkind DESC, c.oid
     LOOP
         -- Versões semânticas: só as do usuário; as do motor (engine_*, version_id < 0) o
-        -- próprio script recria no restore
+        -- próprio script recria no restore. Pelo nome (não ::regclass): o script de uma
+        -- versão antiga, sem a tabela, sai do mesmo gerador (scripts/test_extension.sh)
         PERFORM pg_catalog.pg_extension_config_dump(r.oid::regclass,
-            CASE WHEN r.oid = 'dag_semantic.semantic_versions'::regclass THEN 'WHERE version_id > 0' ELSE '' END);
+            CASE WHEN (r.nspname, r.relname) = ('dag_semantic', 'semantic_versions') THEN 'WHERE version_id > 0' ELSE '' END);
     END LOOP;
 END $$;
 SQL
