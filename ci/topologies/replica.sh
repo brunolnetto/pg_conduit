@@ -120,9 +120,11 @@ check_eq "version_performance na réplica UNLOGGED" "1|100.0" \
 # #138: as leituras que dependem do estado vivo ficam indisponíveis aqui, com o erro do
 # PostgreSQL (servi-las pelos cubos custaria no primário); diagnose as lista em
 # node.unavailable_sections. As funções sobre a fato e os cubos respondem.
-for q in "SELECT count(*) FROM conduit.runs" "SELECT count(*) FROM conduit.report('rp_dag')" \
-         "SELECT count(*) FROM conduit.anomalies('rp_dag')" "SELECT count(*) FROM conduit.run_profile('rp_dag')" \
-         "SELECT count(*) FROM conduit.concurrency('rp_dag')" "SELECT count(*) FROM conduit.audit_trail('rp_dag')"; do
+# Linhas inteiras (x::TEXT): com count(*), o planejador remove o LEFT JOIN das anomalias de
+# report e a consulta passa sem ler v_task_health
+for q in "SELECT x::TEXT FROM conduit.runs x" "SELECT x::TEXT FROM conduit.report('rp_dag') x" \
+         "SELECT x::TEXT FROM conduit.anomalies('rp_dag') x" "SELECT x::TEXT FROM conduit.run_profile('rp_dag') x" \
+         "SELECT x::TEXT FROM conduit.concurrency('rp_dag') x" "SELECT x::TEXT FROM conduit.audit_trail('rp_dag') x"; do
     check "indisponível na réplica UNLOGGED: $q" "cannot access temporary or unlogged relations during recovery" \
         "$($P_STB -c "$q" 2>&1)"
 done
