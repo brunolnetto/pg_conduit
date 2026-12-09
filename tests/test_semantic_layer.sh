@@ -197,8 +197,8 @@ expect_value "conduit.semantic_metrics lista as métricas ativas com o modelo" "
     "SELECT name || '|' || type || '|' || model || '|' || version FROM conduit.semantic_metrics WHERE name = 'st_paid_rate'"
 expect_error "métrica sobre medida inexistente é recusada" 'métrica "st_bad": medida "lucro" não existe' \
     "CALL conduit.deploy_semantic(conduit.metric('st_bad', measure => 'lucro'))"
-expect_error "tipo de métrica desconhecido é recusado" 'métrica "st_bad": type "derived" ainda não suportado' \
-    "CALL conduit.deploy_semantic(conduit.metric('st_bad', type => 'derived', measure => 'revenue'))"
+expect_error "tipo de métrica ainda não suportado é recusado" 'métrica "st_bad": type "conversion" ainda não suportado' \
+    "CALL conduit.deploy_semantic(conduit.metric('st_bad', type => 'conversion', measure => 'revenue'))"
 expect_error "ratio sem denominador é recusada" 'métrica "st_bad": ratio exige numerator e denominator' \
     "CALL conduit.deploy_semantic(conduit.metric('st_bad', type => 'ratio', numerator => 'revenue'))"
 expect_error "filtro de métrica com dimensão inexistente é recusado" 'métrica "st_bad": filter: "regiao" não é dimensão nem entidade do modelo "st_orders"' \
@@ -225,8 +225,8 @@ expect_error "a mesma entidade primary em dois modelos é ambígua" 'entidade "o
         entities => '{\"order\": {\"type\": \"primary\", \"expr\": \"order_id\"}}'))"
 expect_error "nome de medida repetido em outro modelo é recusado" 'medida "orders" já existe no modelo "st_orders"' \
     "CALL conduit.deploy_semantic(conduit.semantic_model('st_dup', 'st.customers', measures => '{\"orders\": {\"agg\": \"count\"}}'))"
-expect_error "ratio entre modelos diferentes é recusada (fase 1)" 'métrica "st_bad": numerator e denominator devem ser do mesmo modelo' \
-    "CALL conduit.deploy_semantic(conduit.metric('st_bad', type => 'ratio', numerator => 'revenue', denominator => 'customer_count'))"
+expect_value "ratio entre modelos diferentes é aceita (joins por entidades, #96)" "INITIAL" \
+    "SELECT bump FROM conduit.validate_semantic(conduit.metric('st_bad', type => 'ratio', numerator => 'revenue', denominator => 'customer_count'))"
 
 # ------------------------------------------------------------------------------
 section "Time spine"
@@ -321,8 +321,9 @@ expect_match "o SQL gerado lê a tabela do modelo e cita os literais" 'channel I
 section "Consulta: erros e where restrito"
 expect_error "métrica inexistente" 'métrica "st_nada" não existe' \
     "SELECT conduit.metrics(ARRAY['st_nada'])"
-expect_error "métricas de modelos diferentes (fase 1: um modelo por consulta)" 'métricas de mais de um modelo' \
-    "SELECT conduit.metrics(ARRAY['st_revenue', 'st_customer_count'])"
+same "métricas de modelos diferentes na mesma consulta (#96)" \
+    "SELECT sum(amount), (SELECT count(*) FROM st.customers)::NUMERIC FROM st.orders" \
+    "SELECT * FROM conduit.metrics_rows(ARRAY['st_revenue', 'st_customer_count']) AS r(r NUMERIC, c NUMERIC)"
 expect_error "group_by desconhecido" '"regiao" não é dimensão nem entidade do modelo "st_orders"' \
     "SELECT conduit.metrics(ARRAY['st_revenue'], ARRAY['regiao'])"
 expect_error "grão inválido" 'grain "year" inválido' \
