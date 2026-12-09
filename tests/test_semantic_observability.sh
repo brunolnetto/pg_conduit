@@ -432,7 +432,7 @@ expect_true "DEGRADATION_STREAK de so_alert_fail (>= 3 dias degradado na versão
 
 sql "CALL conduit.run('so_alert', DATE '2025-01-10', raise_on_failure => false)" >/dev/null
 expect_value "so_alert_fail sai da calibração com 10 runs e score crítico" "10|🔴 CRÍTICO|t" \
-    "SELECT total_runs, health_label, health_score < 70 FROM dag_medallion.gold_pipeline_health WHERE task_name = 'so_alert_fail'"
+    "SELECT total_runs, health_label, health_score < 70 FROM conduit.health('so_alert') WHERE task_name = 'so_alert_fail'"
 sql "SELECT dag_engine.fn_check_alerts(0, 60)" >/dev/null
 expect_value "threshold 0: nenhum HEALTH_DEGRADED; streak e SLA não repetem (cooldown / por run_date)" "0|1|1" \
     "SELECT $(alerts HEALTH_DEGRADED so_alert_fail), $(alerts DEGRADATION_STREAK so_alert_fail), $(alerts SLA_BREACH so_report)"

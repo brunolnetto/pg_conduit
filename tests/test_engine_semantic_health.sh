@@ -9,7 +9,7 @@
 #     física (engine_executions, engine_execution_duration_*_ms);
 #   - o score composto, os arredondamentos e o rótulo continuam na função;
 #   - resultado idêntico ao de antes: comparado com a implementação anterior
-#     (dag_medallion.gold_pipeline_health), copiada aqui como referência.
+#     (dag_medallion.gold_pipeline_health, que saiu na #142), copiada aqui como referência.
 #
 # Cenário (datas de 2021-06, para o contador de t.flaky não colidir com outros testes):
 #   hl_main  a (duração bimodal: o desvio passa de p50/2 e o score é penalizado)
@@ -32,6 +32,52 @@ cleanup
 
 out=$(sql_script <<'SQL'
 CREATE SCHEMA t_hl;
+-- dag_medallion.gold_pipeline_health (engine/05), que saiu na #142
+CREATE VIEW t_hl.old_gold_pipeline_health AS
+WITH base AS (
+    SELECT
+        f.task_name,
+        MAX(dt.topological_layer)                                        AS topological_layer,
+        COUNT(*)                                                         AS total_runs,
+        ROUND(100.0 * SUM(CASE WHEN f.final_status = 'SUCCESS' THEN 1 ELSE 0 END) / COUNT(*), 2)
+                                                                         AS success_rate,
+        ROUND(100.0 * SUM(CASE WHEN f.had_retry THEN 1 ELSE 0 END) / COUNT(*), 2)
+                                                                         AS retry_rate,
+        ROUND(AVG(f.duration_ms), 2)                                     AS avg_ms,
+        ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY f.duration_ms)::NUMERIC, 2)
+                                                                         AS p50_ms,
+        ROUND(STDDEV(f.duration_ms), 2)                                  AS stddev_ms,
+        ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY f.duration_ms)::NUMERIC, 2)
+                                                                         AS p95_ms,
+        f.dag_name                                                       -- task_name é único só no DAG (#28)
+    FROM dag_medallion.fato_task_exec f
+    JOIN dag_medallion.dim_task dt ON dt.task_sk = f.task_sk
+    WHERE f.is_final_attempt                                             -- execuções, não tentativas
+    GROUP BY f.dag_name, f.task_name
+),
+scored AS (
+    SELECT *,
+        ROUND(
+            ( (success_rate * 0.60)
+              + ((100 - retry_rate) * 0.20)
+              + CASE 
+                  WHEN COALESCE(stddev_ms, 0) > (p50_ms * 0.5) THEN 
+                      (100 * 0.20 / (1 + (stddev_ms - (p50_ms * 0.5)) / NULLIF(p50_ms, 0)))
+                  ELSE 20.00 
+                END
+            ) * CASE WHEN total_runs < 10 THEN (total_runs::NUMERIC / 10) ELSE 1.0 END
+        , 2) AS health_score
+    FROM base
+)
+SELECT *,
+    CASE
+        WHEN total_runs < 10    THEN '🔵 CALIBRANDO'
+        WHEN health_score >= 95 THEN '🟢 SAUDÁVEL'
+        WHEN health_score >= 70 THEN '🟡 ATENÇÃO'
+        ELSE                        '🔴 CRÍTICO'
+    END AS health_label
+FROM scored
+ORDER BY topological_layer ASC;
 -- conduit.health antes da #125 (engine/13), a referência de equivalência
 CREATE FUNCTION t_hl.old_health(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, task_name TEXT, total_runs BIGINT, success_rate NUMERIC, retry_rate NUMERIC,
@@ -40,7 +86,7 @@ LANGUAGE sql STABLE AS $$
     SELECT ft.dag_name, h.task_name::TEXT, h.total_runs::BIGINT, h.success_rate::NUMERIC, h.retry_rate::NUMERIC,
            h.p50_ms::NUMERIC, h.p95_ms::NUMERIC, h.health_score::NUMERIC, h.health_label::TEXT
     FROM dag_engine.fn_dag_family_tasks(old_health.dag_name) ft
-    JOIN dag_medallion.gold_pipeline_health h ON h.dag_name = ft.dag_name AND h.task_name = ft.task_name
+    JOIN t_hl.old_gold_pipeline_health h ON h.dag_name = ft.dag_name AND h.task_name = ft.task_name
     ORDER BY ft.dag_name, h.health_score, h.task_name;
 $$;
 -- t.flaky sucede de primeira nas datas ímpares (o contador já passou do limite)
@@ -86,7 +132,7 @@ expect_true "o cenário cobre desvio acima de p50/2, retry, falha, chunks, desvi
         AND bool_or(task_name = 'b' AND success_rate < 100)
         AND bool_or(task_name = 'c_chunk_1')
         AND bool_or(dag_name = 'hl_one' AND stddev_ms IS NULL AND health_label LIKE '%CALIBRANDO')
-     FROM dag_medallion.gold_pipeline_health WHERE dag_name IN ('hl_main', 'hl_one')"
+     FROM t_hl.old_gold_pipeline_health WHERE dag_name IN ('hl_main', 'hl_one')"
 
 # ------------------------------------------------------------------------------
 section "Resultado idêntico ao de antes (colunas, tipos, ordem, arredondamento, NULLs)"

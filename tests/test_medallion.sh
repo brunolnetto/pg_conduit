@@ -164,10 +164,10 @@ expect_value "nenhuma linha de saúde para runs BACKFILL" "0|0" \
             (SELECT COUNT(*) FROM dag_medallion.task_health_array_mensal WHERE version_id = $V1)"
 
 # ==============================================================================
-# O bitmap de saúde registra, a cada run INCREMENTAL, se gold_pipeline_health considerava a
-# task saudável (score ≥ 95 e fora de calibração). O score tem um termo de estabilidade
-# (stddev vs p50) sensível a ruído de tempo da máquina, então capturamos o veredito do gold
-# logo após cada run (t_medallion.health_seen) e verificamos que bitmap, datas_saudavel,
+# O bitmap de saúde registra, a cada run INCREMENTAL, se a saúde por task (conduit.health;
+# era a view gold_pipeline_health até a #142) considerava a task saudável (score ≥ 95 e
+# fora de calibração). O score tem um termo de estabilidade (stddev vs p50) sensível a
+# ruído de tempo da máquina, então capturamos o veredito logo após cada run (t_medallion.health_seen) e verificamos que bitmap, datas_saudavel,
 # streaks e array mensal o refletem exatamente. Onde o veredito independe do tempo
 # (md_clean_b com 100% de retry; md_clean_a nos dias 21–23) o valor esperado é fixo.
 sql "CREATE TABLE t_medallion.health_seen (version_id INT, d DATE, task_name TEXT, healthy BOOLEAN, score NUMERIC,
@@ -177,7 +177,7 @@ run_and_capture() {  # $1 = data, $2 = version_id
     sql "DELETE FROM t_medallion.health_seen WHERE version_id = $2 AND d = '$1';
          INSERT INTO t_medallion.health_seen
          SELECT $2, '$1', task_name, health_score >= 95 AND health_label <> '🔵 CALIBRANDO', health_score
-         FROM dag_medallion.gold_pipeline_health
+         FROM conduit.health('md_fan')
          WHERE task_name IN ('md_extract','md_clean_a','md_clean_b','md_slow','md_join')" >/dev/null
 }
 # Bitmap esperado: bit (31 - dias_atrás) ligado para cada dia saudável capturado
@@ -442,24 +442,26 @@ expect_value "silver_throughput: rows_per_ms = rows / duration" "t" \
 
 # ==============================================================================
 section "Gold views"
-expect_value "gold_pipeline_health: md_extract 30 runs, 100% sucesso, sem retry" "30|100.00|0.00" \
-    "SELECT total_runs || '|' || success_rate || '|' || retry_rate FROM dag_medallion.gold_pipeline_health WHERE task_name = 'md_extract'"
-expect_true "gold_pipeline_health: score = 0.6·sucesso + 0.2·(100-retry) + estabilidade; label coerente" \
+# Saúde por task: a view gold_pipeline_health saiu na #142; conduit.health e a função
+# interna dag_semantic.fn_engine_health (com o desvio) leem as métricas do motor
+expect_value "saúde: md_extract 30 runs, 100% sucesso, sem retry" "30|100.00|0.00" \
+    "SELECT total_runs || '|' || success_rate || '|' || retry_rate FROM conduit.health('md_fan') WHERE task_name = 'md_extract'"
+expect_true "saúde: score = 0.6·sucesso + 0.2·(100-retry) + estabilidade; label coerente" \
     "SELECT bool_and(health_score = ROUND(success_rate * 0.60 + (100 - retry_rate) * 0.20
                                           + CASE WHEN COALESCE(stddev_ms, 0) > p50_ms * 0.5
                                                  THEN 100 * 0.20 / (1 + (stddev_ms - p50_ms * 0.5) / p50_ms) ELSE 20 END, 2)
                      AND health_label = CASE WHEN health_score >= 95 THEN '🟢 SAUDÁVEL' WHEN health_score >= 70 THEN '🟡 ATENÇÃO' ELSE '🔴 CRÍTICO' END)
-     FROM dag_medallion.gold_pipeline_health WHERE task_name IN ('md_extract','md_clean_a','md_clean_b','md_slow','md_join')"
-expect_value "gold_pipeline_health: md_clean_b penalizado por retry (score ≤ 80, não saudável)" "100.00|100.00|true|true" \
+     FROM dag_semantic.fn_engine_health(ARRAY['md_fan']) WHERE task_name IN ('md_extract','md_clean_a','md_clean_b','md_slow','md_join')"
+expect_value "saúde: md_clean_b penalizado por retry (score ≤ 80, não saudável)" "100.00|100.00|true|true" \
     "SELECT success_rate || '|' || retry_rate || '|' || (health_score <= 80) || '|' || (health_label IN ('🟡 ATENÇÃO', '🔴 CRÍTICO'))
-     FROM dag_medallion.gold_pipeline_health WHERE task_name = 'md_clean_b'"
-expect_value "gold_pipeline_health: md_clean_a 28/30 sucesso" "93.33" \
-    "SELECT success_rate FROM dag_medallion.gold_pipeline_health WHERE task_name = 'md_clean_a'"
-expect_value "gold_pipeline_health: < 10 runs → CALIBRANDO com score proporcional" "7|0.00|🔵 CALIBRANDO|true" \
+     FROM conduit.health('md_fan') WHERE task_name = 'md_clean_b'"
+expect_value "saúde: md_clean_a 28/30 sucesso" "93.33" \
+    "SELECT success_rate FROM conduit.health('md_fan') WHERE task_name = 'md_clean_a'"
+expect_value "saúde: < 10 runs → CALIBRANDO com score proporcional" "7|0.00|🔵 CALIBRANDO|true" \
     "SELECT total_runs || '|' || success_rate || '|' || health_label || '|' || (health_score <= 50)
-     FROM dag_medallion.gold_pipeline_health WHERE task_name = 'md_side_sink'"
-expect_value "gold_pipeline_health: percentis ordenados" "t" \
-    "SELECT bool_and(p50_ms <= p95_ms AND topological_layer IS NOT NULL) FROM dag_medallion.gold_pipeline_health WHERE task_name LIKE 'md\_%'"
+     FROM conduit.health('md_side') WHERE task_name = 'md_side_sink'"
+expect_value "saúde: percentis ordenados" "t" \
+    "SELECT bool_and(p50_ms <= p95_ms) FROM conduit.health('md_fan')"
 
 expect_value "gold_sla_breach: sla_ms_override=1 em md_extract → toda run é CRÍTICA e manual" "30|true|🔴 SLA CRÍTICO (>2x)|1" \
     "SELECT COUNT(*) || '|' || bool_and(is_manual_sla AND breach_ms > 0) || '|' || MAX(sla_status) || '|' || MAX(sla_target_ms)
@@ -564,12 +566,7 @@ expect_value "gold_cross_run_correlation: pares só com task_a < task_b" "0" \
 # ==============================================================================
 section "Materialized views e refresh"
 expect_ok "proc_refresh_gold_views" "CALL dag_medallion.proc_refresh_gold_views()"
-expect_value "mgold_pipeline_health = gold_pipeline_health" "0" \
-    "SELECT COUNT(*) FROM ((SELECT task_name, total_runs, health_score FROM dag_medallion.mgold_pipeline_health
-                            EXCEPT SELECT task_name, total_runs, health_score FROM dag_medallion.gold_pipeline_health)
-                           UNION ALL
-                           (SELECT task_name, total_runs, health_score FROM dag_medallion.gold_pipeline_health
-                            EXCEPT SELECT task_name, total_runs, health_score FROM dag_medallion.mgold_pipeline_health)) d"
+# mgold_pipeline_health saiu na #142 (a saúde por task lê o cubo de execução)
 expect_value "mgold_sla_breach materializa as breaches de md_extract" "30" \
     "SELECT COUNT(*) FROM dag_medallion.mgold_sla_breach WHERE task_name = 'md_extract' AND sla_status = '🔴 SLA CRÍTICO (>2x)'"
 expect_true "mgold_version_regression = gold_version_regression (md_slow)" \

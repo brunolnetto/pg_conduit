@@ -71,9 +71,9 @@ expect_value "fato_task_exec aponta para o dim_task do próprio DAG" "0" \
      WHERE f.dag_name IS DISTINCT FROM dt.dag_name"
 
 section "Views gold/semantic agrupam por (DAG, task)"
-expect_value "gold_pipeline_health" "sc_a:4:100.00|sc_b:4:75.00" \
+expect_value "saúde por task (conduit.health; era gold_pipeline_health, #142)" "sc_a:4:100.00|sc_b:4:75.00" \
     "SELECT string_agg(dag_name || ':' || total_runs || ':' || success_rate, '|' ORDER BY dag_name)
-     FROM dag_medallion.gold_pipeline_health WHERE task_name = 'carregar' AND dag_name IN ('sc_a', 'sc_b')"
+     FROM (SELECT * FROM conduit.health('sc_a') UNION ALL SELECT * FROM conduit.health('sc_b')) h WHERE task_name = 'carregar'"
 expect_value "gold_sla_breach: uma linha por (DAG, task, dia) — 4 + 3 sucessos" "7" \
     "SELECT count(*) FROM dag_medallion.gold_sla_breach WHERE task_name = 'carregar' AND dag_name IN ('sc_a', 'sc_b')"
 expect_value "gold_performance_timelapse" "sc_a:4|sc_b:3" \
