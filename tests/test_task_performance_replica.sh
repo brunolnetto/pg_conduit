@@ -91,7 +91,8 @@ grep -q "^tp:a=2,b=2$" <<<"$OUT" && pass "réplica UNLOGGED: task_performance s�
     || fail "réplica UNLOGGED: task_performance só com as runs do cubo" "$OUT"
 grep -qE "$NOTICE_RE" <<<"$OUT" && pass "réplica UNLOGGED: NOTICE avisa que o resultado é parcial" \
     || fail "réplica UNLOGGED: NOTICE avisa que o resultado é parcial" "$OUT"
-grep -q '^parcial:\["task_performance"\]|indisponivel:\[\]|tp:2$' <<<"$OUT" \
+# #138: report, run_profile e anomalies também saem parciais
+grep -q '^parcial:\[.*"task_performance".*\]|indisponivel:\[\]|tp:2$' <<<"$OUT" \
     && pass "réplica UNLOGGED: diagnose lista task_performance em node.partial_sections, com as linhas" \
     || fail "réplica UNLOGGED: diagnose lista task_performance em node.partial_sections, com as linhas" "$OUT"
 grep -q "^md:true$" <<<"$OUT" && pass "réplica UNLOGGED: o Markdown marca a seção como parcial" \
