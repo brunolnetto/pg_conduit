@@ -72,6 +72,9 @@ SELECT 'anom03:' || count(*) FROM conduit.anomalies('ru_main') WHERE run_date = 
 SELECT 'rp:' || count(*) FROM conduit.run_profile('ru_main');
 SELECT 'rp02_igual:' || ((SELECT array_agg(x::TEXT ORDER BY x.task_name) FROM conduit.run_profile('ru_main', '2024-03-02') x)
                          = (SELECT v FROM prim WHERE k = 'rp02'));
+SELECT 'rp02_dif: primário ' || p.v::TEXT || ' / agora ' || a.v::TEXT
+FROM prim p, (SELECT array_agg(x::TEXT ORDER BY x.task_name) v FROM conduit.run_profile('ru_main', '2024-03-02') x) a
+WHERE p.k = 'rp02' AND p.v IS DISTINCT FROM a.v;
 SELECT 'parcial:' || (d#>>'{node,partial_sections}') || '|indisponivel:' || (d#>>'{node,unavailable_sections}')
 FROM conduit.diagnose('ru_main') d;
 SELECT 'md:' || (length(m) - length(replace(m, 'parcial nesta réplica', ''))) / length('parcial nesta réplica')
@@ -128,7 +131,8 @@ n=$(grep -cE "$(notice_re runs)" <<<"$OUT")
 has "réplica UNLOGGED: report da última run, sem a run em andamento nas anomalias" "^rep:RUNNING\|false$"
 has "réplica UNLOGGED: anomalies sem a run em andamento" "^anom03:0$"
 has "réplica UNLOGGED: run_profile da run em andamento vazio, sem erro" "^rp:0$"
-has "réplica UNLOGGED: run_profile de uma run carregada igual ao do primário" "^rp02_igual:true$"
+grep -q "^rp02_igual:true$" <<<"$OUT" && pass "réplica UNLOGGED: run_profile de uma run carregada igual ao do primário" \
+    || fail "réplica UNLOGGED: run_profile de uma run carregada igual ao do primário" "$(grep "^rp02" <<<"$OUT")"
 for f in report anomalies run_profile; do
     has "réplica UNLOGGED: NOTICE de conduit.$f" "$(notice_re "$f")"
 done
