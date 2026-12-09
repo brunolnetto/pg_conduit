@@ -28,6 +28,16 @@ ALTER TABLE dag_engine.dag_runs
     ADD COLUMN IF NOT EXISTS coordinator_timeline          INT,
     ADD COLUMN IF NOT EXISTS coordinator_addr              INET,
     ADD COLUMN IF NOT EXISTS coordinator_pid               INT;
+-- Origem da run (#91): quem a criou. Gravada por proc_run_dag a partir do GUC de sessão
+-- conduit.trigger_source (dag_engine.fn_trigger_source): manual (conduit.run), cron (job
+-- do pg_cron), catchup (conduit.catchup), orchestrator (conduit.trigger_dag, local ou
+-- remoto) e recovery (run órfã retomada: conduit.recover_runs, ou conduit.run no dia).
+-- Runs anteriores a esta coluna ficam NULL: a origem delas não foi registrada.
+ALTER TABLE dag_engine.dag_runs ADD COLUMN IF NOT EXISTS trigger_source VARCHAR(20);
+DO $$ BEGIN
+    ALTER TABLE dag_engine.dag_runs ADD CONSTRAINT dag_runs_trigger_source_check
+        CHECK (trigger_source IN ('manual', 'cron', 'catchup', 'orchestrator', 'recovery'));
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
     ALTER TABLE dag_engine.dag_runs DROP CONSTRAINT IF EXISTS dag_runs_run_date_key;
 EXCEPTION WHEN OTHERS THEN NULL; END $$;

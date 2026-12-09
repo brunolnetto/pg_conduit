@@ -58,6 +58,7 @@ BEGIN
             IF v_status IS NOT NULL THEN CALL dag_engine.proc_clear_run(p_dag_name, v_date, p_verbose); END IF;
             IF p_verbose THEN RAISE NOTICE '📅 Catch-up: rodando % (Regime BACKFILL)', v_date; END IF;
             COMMIT;
+            PERFORM set_config('conduit.trigger_source', 'catchup', true);   -- origem da run (#91)
             CALL dag_engine.proc_run_dag(p_dag_name, v_date, p_verbose, 'BACKFILL', FALSE, p_version);
 
             SELECT status INTO v_status FROM dag_engine.dag_runs

@@ -78,7 +78,7 @@ expect_true "os marcos são preenchidos na ordem: criada, primeira task, última
 expect_value "o wall do cubo é o de conduit.runs" "0" \
     "SELECT count(*) FROM dag_medallion.gold_run_cube c JOIN conduit.runs r USING (run_id)
      WHERE c.dag_name LIKE 'rc\_%' AND round(c.wall_ms)::BIGINT IS DISTINCT FROM r.duration_ms"
-expect_value "o wall das tasks é o de task_performance (chunks: do primeiro início ao último fim)" "t|t" \
+expect_value "o wall das tasks é o de task_performance (chunks: do primeiro início ao último fim)" "true|true" \
     "SELECT (round(c.tasks_wall_ms, 1) = p.avg_wall_ms) || '|' || (round(c.work_ms, 1) = p.avg_work_ms)
      FROM dag_medallion.gold_run_cube c, conduit.task_performance('rc_chunk') p WHERE c.dag_name = 'rc_chunk'"
 expect_true "wall não é soma: as tasks em paralelo fazem o trabalho passar do wall" \
@@ -110,7 +110,7 @@ expect_value "dimensões: versão, data, tipo de run, origem e trigger_source" \
     "SELECT concat_ws('|', dag_name, version_tag, run_date, day_of_week, month, run_type, origin,
                       COALESCE(parent_dag_name, ''), trigger_source)
      FROM dag_medallion.gold_run_cube WHERE run_id = $(run_of rc_dag 2023-03-01)"
-expect_value "origem orchestrator: a run do orquestrador" "orchestrator|rc_orq|orchestrator|true" \
+expect_value "origem orchestrator: a run do orquestrador" "orchestrator|rc_orq|orchestrator|t" \
     "SELECT concat_ws('|', origin, parent_dag_name, trigger_source, parent_run_id = $(run_of rc_orq 2023-03-01))
      FROM dag_medallion.gold_run_cube WHERE dag_name = 'rc_kid'"
 expect_value "BACKFILL também carrega o cubo" "3|BACKFILL|catchup" \
