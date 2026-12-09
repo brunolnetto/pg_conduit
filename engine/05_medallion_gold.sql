@@ -799,7 +799,7 @@ END;
 $$;
 
 -- Partes da telemetria que não dependem de uma run: arestas de dependência, views gold
--- materializadas e a carga incremental do cubo de ocupação. Chamada por proc_run_medallion (runs não-BACKFILL)
+-- materializadas, a carga incremental do cubo de ocupação e as consultas salvas materializadas. Chamada por proc_run_medallion (runs não-BACKFILL)
 -- e uma vez no fim de proc_catchup.
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_refresh_global_telemetry()
 LANGUAGE plpgsql AS $$
@@ -808,6 +808,7 @@ BEGIN
     CALL dag_medallion.proc_refresh_gold_views();                -- refresh das mat views gold
     CALL dag_medallion.proc_upsert_occupancy_cube();             -- cubo de ocupação (#94): só os minutos novos
     CALL dag_medallion.proc_upsert_incident_cube();              -- cubo de incidentes (#93): só os novos e os abertos
+    CALL dag_semantic.proc_refresh_materializations();            -- consultas salvas materializadas (#97, engine/17)
 END;
 $$;
 

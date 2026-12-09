@@ -30,8 +30,8 @@
 --     literais, regerado com %L. Nada do texto do usuário chega ao SQL sem passar por ele.
 --
 -- Fases seguintes (#96–#98): derived/cumulative, joins por entidades (as entidades
--- primary já são únicas no motor e nos dados), consultas salvas materializadas (nova
--- kind em semantic_versions) e a telemetria do motor declarada aqui.
+-- primary já são únicas no motor e nos dados), consultas salvas materializadas (kind
+-- saved_query em semantic_versions, engine/17) e a telemetria do motor declarada aqui.
 -- ==============================================================================
 
 CREATE TABLE IF NOT EXISTS dag_semantic.semantic_versions (
@@ -348,13 +348,16 @@ RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE
     v_kind TEXT := p_spec->>'kind';
 BEGIN
-    IF jsonb_typeof(p_spec) IS DISTINCT FROM 'object' OR v_kind IS NULL OR v_kind NOT IN ('semantic_model', 'metric') THEN
-        RAISE EXCEPTION 'Semantic Error: definição sem kind válido (semantic_model ou metric)'
-            USING HINT = 'Monte a definição com conduit.semantic_model(...) ou conduit.metric(...).';
+    IF jsonb_typeof(p_spec) IS DISTINCT FROM 'object' OR v_kind IS NULL OR v_kind NOT IN ('semantic_model', 'metric', 'saved_query') THEN
+        RAISE EXCEPTION 'Semantic Error: definição sem kind válido (semantic_model, metric ou saved_query)'
+            USING HINT = 'Monte a definição com conduit.semantic_model(...), conduit.metric(...) ou conduit.saved_query(...).';
     END IF;
     PERFORM dag_semantic.fn_sem_check_name('Semantic Error', p_spec->>'name');
     IF v_kind = 'semantic_model' THEN
         RETURN dag_semantic.fn_normalize_model(p_spec, format('modelo "%s"', p_spec->>'name'));
+    END IF;
+    IF v_kind = 'saved_query' THEN   -- engine/17
+        RETURN dag_semantic.fn_normalize_saved_query(p_spec, format('consulta salva "%s"', p_spec->>'name'));
     END IF;
     RETURN dag_semantic.fn_normalize_metric(p_spec, format('métrica "%s"', p_spec->>'name'));
 END;
@@ -767,8 +770,9 @@ BEGIN
     ),
     top AS (SELECT k FROM jsonb_object_keys(p_old) k UNION SELECT k FROM jsonb_object_keys(p_new) k),
     all_changes AS (
-        SELECT CASE WHEN t.k IN ('description', 'label') THEN 'PATCH'
-                    WHEN t.k IN ('type', 'source') THEN 'MAJOR' ELSE 'MINOR' END AS b,
+        SELECT CASE WHEN t.k IN ('description', 'label', 'materialize') THEN 'PATCH'
+                    -- consulta salva (engine/17): métricas, chaves e grão mudam o formato do resultado
+                    WHEN t.k IN ('type', 'source', 'metrics', 'group_by', 'grain') THEN 'MAJOR' ELSE 'MINOR' END AS b,
                'CHANGED' AS c, t.k AS i,
                format('%s → %s', COALESCE(p_old->>t.k, 'null'), COALESCE(p_new->>t.k, 'null')) AS d
         FROM top t
@@ -819,9 +823,9 @@ DECLARE
     r          RECORD;
 BEGIN
     IF jsonb_typeof(p_spec) = 'array' THEN
-        -- Modelos antes das métricas: a métrica valida contra os modelos já ativos
+        -- Modelos, depois métricas, depois consultas salvas: cada uma valida contra as já ativas
         v_items := ARRAY(SELECT e FROM jsonb_array_elements(p_spec) WITH ORDINALITY x(e, i)
-                         ORDER BY (e->>'kind' = 'metric'), i);
+                         ORDER BY CASE e->>'kind' WHEN 'semantic_model' THEN 0 WHEN 'metric' THEN 1 ELSE 2 END, i);
     ELSE
         v_items := ARRAY[p_spec];
     END IF;
@@ -835,6 +839,8 @@ BEGIN
         v_name := v_spec->>'name';
         IF v_kind = 'semantic_model' THEN
             PERFORM dag_semantic.fn_validate_semantic_model(v_spec);
+        ELSIF v_kind = 'saved_query' THEN
+            PERFORM dag_semantic.fn_validate_saved_query(v_spec);   -- engine/17
         ELSE
             PERFORM dag_semantic.fn_validate_metric(v_spec);
         END IF;
@@ -848,7 +854,7 @@ BEGIN
         IF v_cur_hash = v_hash THEN
             IF p_notify THEN
                 RAISE WARNING '⚠️  % "%": definição idêntica à ativa (%). Nenhuma versão criada.',
-                    CASE v_kind WHEN 'metric' THEN 'métrica' ELSE 'modelo' END, v_name, v_cur_tag;
+                    CASE v_kind WHEN 'metric' THEN 'métrica' WHEN 'saved_query' THEN 'consulta salva' ELSE 'modelo' END, v_name, v_cur_tag;
             END IF;
             bump := 'NONE'; suggested_version := v_cur_tag; version_id := v_cur_id;
             diff_summary := 'Definição idêntica à ativa.';
@@ -876,7 +882,7 @@ BEGIN
 
         IF p_notify THEN
             RAISE NOTICE '✅ % "%" publicado como % (bump: %) — version_id %',
-                CASE v_kind WHEN 'metric' THEN 'métrica' ELSE 'modelo' END, v_name, v_tag, v_bump, v_id;
+                CASE v_kind WHEN 'metric' THEN 'métrica' WHEN 'saved_query' THEN 'consulta salva' ELSE 'modelo' END, v_name, v_tag, v_bump, v_id;
             FOREACH v_line IN ARRAY string_to_array(v_diff, E'\n') LOOP
                 RAISE NOTICE '%', v_line;
             END LOOP;
@@ -884,6 +890,8 @@ BEGIN
         bump := v_bump; suggested_version := v_tag; diff_summary := v_diff; version_id := v_id;
         RETURN NEXT;
     END LOOP;
+    -- Consultas salvas ativas continuam válidas; as materializadas acompanham (engine/17)
+    PERFORM dag_semantic.fn_saved_queries_after_deploy(p_notify);
 END;
 $$;
 
@@ -1221,7 +1229,9 @@ CREATE OR REPLACE FUNCTION conduit.explain_metrics(
     grain TEXT DEFAULT 'day', fill_gaps BOOLEAN DEFAULT FALSE)
 RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
 BEGIN
-    RETURN dag_semantic.fn_metrics_sql($1, $2, $3, $4, $5);
+    -- Consulta salva materializada que coincide (engine/17): o SQL que a lê, com o motivo
+    RETURN COALESCE(dag_semantic.fn_materialized_sql($1, $2, $3, $4, $5, TRUE),
+                    dag_semantic.fn_metrics_sql($1, $2, $3, $4, $5));
 END;
 $$;
 
@@ -1235,7 +1245,8 @@ BEGIN
     EXECUTE format('SELECT COALESCE(jsonb_agg(to_jsonb(q)%s), ''[]'') FROM (%s) q',
                    COALESCE(' ORDER BY ' || (SELECT string_agg(format('q.%I', g), ', ' ORDER BY n)
                                              FROM unnest($2) WITH ORDINALITY x(g, n)), ''),
-                   dag_semantic.fn_metrics_sql($1, $2, $3, $4, $5))
+                   COALESCE(dag_semantic.fn_materialized_sql($1, $2, $3, $4, $5, FALSE),   -- engine/17
+                            dag_semantic.fn_metrics_sql($1, $2, $3, $4, $5)))
     INTO v_out;
     RETURN v_out;
 END;
@@ -1246,7 +1257,8 @@ CREATE OR REPLACE FUNCTION conduit.metrics_rows(
     grain TEXT DEFAULT 'day', fill_gaps BOOLEAN DEFAULT FALSE)
 RETURNS SETOF RECORD LANGUAGE plpgsql STABLE AS $$
 BEGIN
-    RETURN QUERY EXECUTE dag_semantic.fn_metrics_sql($1, $2, $3, $4, $5);
+    RETURN QUERY EXECUTE COALESCE(dag_semantic.fn_materialized_sql($1, $2, $3, $4, $5, FALSE),   -- engine/17
+                                  dag_semantic.fn_metrics_sql($1, $2, $3, $4, $5));
 END;
 $$;
 

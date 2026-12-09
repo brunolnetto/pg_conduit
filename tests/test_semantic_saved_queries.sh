@@ -76,13 +76,14 @@ END $$;
 SQL
 ) || { echo "falha ao montar o cenário: $out"; exit 1; }
 
+DIMS='{"ordered_at": {"type": "time"}, "shipped_on": {"type": "time"}, "status": {}, "channel": {}}'
+# Modelo de pedidos; $1 = dimensões (JSON), padrão $DIMS
 model() {
     echo "conduit.semantic_model('sq_orders',
         source     => 'sq.orders',
         entities   => '{\"sq_order\": {\"type\": \"primary\", \"expr\": \"order_id\"},
                         \"sq_customer\": {\"type\": \"foreign\", \"expr\": \"customer_id\"}}',
-        dimensions => '{\"ordered_at\": {\"type\": \"time\"}, \"shipped_on\": {\"type\": \"time\"},
-                        \"status\": {}, \"channel\": {}${1:-}}',
+        dimensions => '${1:-$DIMS}',
         measures   => '{\"sq_orders\": {\"agg\": \"count\"},
                         \"sq_revenue\": {\"agg\": \"sum\", \"expr\": \"amount\"},
                         \"sq_paid\": {\"agg\": \"sum_boolean\", \"expr\": \"status = ''PAID''\"},
@@ -144,7 +145,7 @@ expect_value "nada foi gravado pelos deploys recusados" "0" \
 
 # ------------------------------------------------------------------------------
 section "Deploy versionado (kind saved_query)"
-expect_value "validate_semantic simula sem gravar nem materializar" "saved_query|sq_weekly|INITIAL|v1.0.0|0|f" \
+expect_value "validate_semantic simula sem gravar nem materializar" "saved_query|sq_weekly|INITIAL|v1.0.0|0|false" \
     "SELECT v.kind || '|' || v.name || '|' || v.bump || '|' || v.suggested_version || '|'
             || (SELECT count(*) FROM dag_semantic.semantic_versions WHERE name = 'sq_weekly') || '|'
             || (to_regclass('dag_medallion.gold_sq_sq_weekly') IS NOT NULL)::TEXT
@@ -158,7 +159,7 @@ expect_ok "redeploy com where escrito de outro jeito é a mesma consulta (where 
 expect_value "ainda uma versão" "v1.0.0" \
     "SELECT string_agg(version, ',' ORDER BY version_id) FROM conduit.semantic_versions WHERE name = 'sq_weekly'"
 expect_value "conduit.semantic_saved_queries mostra a consulta, sem materialização" \
-    "sq_weekly|v1.0.0|week|f||not_materialized" \
+    "sq_weekly|v1.0.0|week|false||not_materialized" \
     "SELECT name || '|' || version || '|' || grain || '|' || materialize || '|' || COALESCE(materialized_table, '') || '|' || status
      FROM conduit.semantic_saved_queries WHERE name = 'sq_weekly'"
 expect_true "sem materialização, explain_metrics não cita materialização" \
@@ -238,11 +239,11 @@ expect_true "refreshed_at avançou com a run" \
 
 sql "ALTER TABLE sq.orders RENAME TO orders_off" >/dev/null
 expect_ok "refresh global com a origem quebrada não falha (só avisa)" "CALL dag_medallion.proc_refresh_global_telemetry()"
-expect_value "o erro fica no registro" "error|t" \
+expect_value "o erro fica no registro" "error|true" \
     "SELECT status || '|' || (last_error IS NOT NULL) FROM conduit.semantic_saved_queries WHERE name = 'sq_weekly'"
 sql "ALTER TABLE sq.orders_off RENAME TO orders" >/dev/null
 expect_ok "refresh de todas as materializadas" "CALL conduit.refresh_saved_query()"
-expect_value "o próximo refresh limpa o erro" "fresh|t" \
+expect_value "o próximo refresh limpa o erro" "fresh|true" \
     "SELECT status || '|' || (last_error IS NULL) FROM conduit.semantic_saved_queries WHERE name = 'sq_weekly'"
 
 # ------------------------------------------------------------------------------
@@ -279,12 +280,9 @@ expect_ok "refresh resolve" "CALL conduit.refresh_saved_query('sq_weekly')"
 expect_value "status fresh" "fresh" "SELECT status FROM conduit.semantic_saved_queries WHERE name = 'sq_weekly'"
 
 expect_error "o modelo não pode remover uma dimensão usada por consulta salva ativa" \
-    'consulta salva "sq_weekly": group_by: "channel" não é dimensão nem entidade' \
-    "CALL conduit.deploy_semantic(conduit.semantic_model('sq_orders', source => 'sq.orders',
-        entities   => '{\"sq_order\": {\"type\": \"primary\", \"expr\": \"order_id\"}, \"sq_customer\": {\"type\": \"foreign\", \"expr\": \"customer_id\"}}',
-        dimensions => '{\"ordered_at\": {\"type\": \"time\"}, \"shipped_on\": {\"type\": \"time\"}, \"status\": {}}',
-        measures   => (SELECT measures FROM conduit.semantic_models WHERE name = 'sq_orders'),
-        agg_time_dimension => 'ordered_at'))"
+    'consulta salva "sq_weekly": where: "status" não é dimensão nem entidade' \
+    "CALL conduit.deploy_semantic($(model '{"ordered_at": {"type": "time"}, "shipped_on": {"type": "time"}, "channel": {}}'))"
+expect_value "e nada mudou no modelo" "v1.0.0" "SELECT version FROM conduit.semantic_models WHERE name = 'sq_orders'"
 
 # Uma consulta sem group_by também materializa (uma linha)
 expect_ok "consulta salva sem group_by materializada" \
@@ -295,15 +293,15 @@ same_json "sem group_by: idêntica ao calculado na hora" "ARRAY['sq_orders', 'sq
 section "Remoção"
 expect_ok "materialize => false apaga a tabela" \
     "CALL conduit.deploy_semantic(conduit.saved_query('sq_totals', ARRAY['sq_orders', 'sq_revenue']))"
-expect_value "tabela e registro saem" "f|0" \
+expect_value "tabela e registro saem" "false|0" \
     "SELECT (to_regclass('dag_medallion.gold_sq_sq_totals') IS NOT NULL)::TEXT || '|'
          || (SELECT count(*) FROM dag_semantic.saved_query_materializations WHERE name = 'sq_totals')"
 expect_ok "drop_saved_query remove a consulta salva" "CALL conduit.drop_saved_query('sq_weekly')"
-expect_value "sem versão ativa, tabela e registro" "0|f|0|2" \
+expect_value "sem versão ativa, tabela e registro; o histórico fica" "0|false|0|3" \
     "SELECT (SELECT count(*) FROM dag_semantic.semantic_versions WHERE name = 'sq_weekly' AND is_active) || '|'
          || (to_regclass('dag_medallion.gold_sq_sq_weekly') IS NOT NULL)::TEXT || '|'
          || (SELECT count(*) FROM dag_semantic.saved_query_materializations WHERE name = 'sq_weekly') || '|'
-         || (SELECT count(*) FROM conduit.semantic_versions WHERE name = 'sq_weekly' AND version LIKE 'v2%')"
+         || (SELECT count(*) FROM conduit.semantic_versions WHERE name = 'sq_weekly')"
 same_json "a consulta segue respondendo, calculada na hora" "$N_ARGS"
 expect_error "drop de consulta inexistente" 'consulta salva "sq_weekly" não existe' \
     "CALL conduit.drop_saved_query('sq_weekly')"
