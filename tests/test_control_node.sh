@@ -43,7 +43,7 @@ expect_value "grava e devolve o system_identifier deste nó" "$ME" "SELECT condu
 expect_value "reaplicar é idempotente" "$ME" "SELECT conduit.set_control_node()"
 expect_value "conduit.control_node: uma linha, este nó" "1|$ME|true" \
     "SELECT count(*) || '|' || max(system_identifier) || '|' || bool_and(is_this_node) FROM conduit.control_node"
-other expect_value "visto de outro nó, is_this_node é falso" "false" \
+other expect_value "visto de outro nó, is_this_node é falso" "f" \
     "SELECT is_this_node FROM conduit.control_node"
 
 # ------------------------------------------------------------------------------
@@ -95,10 +95,10 @@ expect_value "o job agendado cria a run" "SUCCESS" \
     "SELECT status FROM conduit.runs WHERE dag_name = 'cn_dag' AND run_date = '2024-07-03'"
 expect_ok "check_alerts" "SELECT conduit.check_alerts()"
 expect_value "set_layer e unset_layer" "1|1" \
-    "SELECT conduit.set_layer('Gold', 't_cn.out') || '|' || conduit.unset_layer('t_cn.out')"
-expect_value "set_executor e unset_executor" "true" \
-    "SELECT conduit.set_executor('cn_x', 'host=x'); SELECT conduit.unset_executor('cn_x')"
-expect_value "unset_remote" "false" "SELECT conduit.unset_remote('cn_r')"
+    "SET client_min_messages = warning; SELECT conduit.set_layer('Gold', 't_cn.out') || '|' || conduit.unset_layer('t_cn.out')"
+expect_ok "set_executor" "SELECT conduit.set_executor('cn_x', 'host=x')"
+expect_true "unset_executor" "SELECT conduit.unset_executor('cn_x')"
+expect_value "unset_remote" "f" "SELECT conduit.unset_remote('cn_r')"
 expect_value "diagnose: é o nó de controle" "true|$ME" \
     "SELECT (d->'node'->>'is_control_node') || '|' || (d->'node'->>'control_node') FROM conduit.diagnose('cn_dag') d"
 

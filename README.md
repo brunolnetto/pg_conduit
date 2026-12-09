@@ -24,6 +24,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - [Async Execution Notes](#async-execution-notes)
 - [Remote executors](#remote-executors)
 - [Orchestration across clusters](#orchestration-across-clusters)
+- [Multi-primary clusters: the control node](#multi-primary-clusters-the-control-node)
 - [Important Caveats](#important-caveats)
 - [Development Workflow](#development-workflow)
 - [License](#license)
@@ -266,6 +267,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
 | Run a task on another PostgreSQL server | `SELECT conduit.set_executor(name, dsn)`, `conduit.install_executor(name)`, then `"executor": "<name>"` in the task; `conduit.unset_executor(name)`, see [Remote executors](#remote-executors) |
 | Run a DAG on another pg_conduit cluster | `SELECT conduit.set_remote(name, dsn)`, then `"trigger": "<dag>", "remote": "<name>"` in the task; `conduit.unset_remote(name)`, see [Orchestration across clusters](#orchestration-across-clusters) |
+| Make this node the control node of a multi-primary cluster | `SELECT conduit.set_control_node()`, `conduit.unset_control_node()`, see [Multi-primary clusters](#multi-primary-clusters-the-control-node) |
 | Report rows processed, from inside a task | `PERFORM conduit.report_rows(n)` |
 | Run date, from inside a task (error outside a run) | `conduit.run_date()` |
 | Previous scheduled date, from inside a task | `conduit.prev_run_date(d DEFAULT conduit.run_date())` |
@@ -279,6 +281,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.remotes`, `conduit.remote_runs`, `conduit.federated_runs` | registered remote clusters (DSN masked); the remote child run each task triggered; the runs of this cluster and of every remote in one view, see [Orchestration across clusters](#orchestration-across-clusters) |
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
+| `conduit.control_node` | the designated control node (`system_identifier`, `set_at`, `is_this_node`); empty = single node ([details](#multi-primary-clusters-the-control-node)) |
 | `conduit.coordinators` | one row per run in progress: the coordinator that owns it (node `system_identifier`, timeline, pid), lease expiry, time remaining and `expired` ([details](#coordinator-lease-and-fencing)) |
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
@@ -1123,6 +1126,36 @@ CALL conduit.deploy('{"name": "global_daily", "schedule": "0 3 * * *", "tasks": 
   `remote_dags`, and `conduit.mermaid` draws them as `remote:dag` nodes.
 - **Security.** The DSN is stored in `dag_engine.remotes` as written; prefer a `.pgpass`
   file and a role on the remote that can run its DAGs. `conduit.remotes` masks passwords.
+
+## Multi-primary clusters: the control node
+
+In a multi-primary cluster (BDR/PGD, pgEdge, Spock) every node accepts writes and the
+engine state is replicated asynchronously. Deploying on two nodes at once would create two
+versions with the same number, and the pg_cron jobs, registered on every node, would fire
+on all of them. So the global work happens on one **control node**, identified by its
+`system_identifier` (`pg_control_system()`):
+
+```sql
+SELECT conduit.set_control_node();   -- run on the chosen node; returns its system_identifier
+SELECT * FROM conduit.control_node;  -- system_identifier, set_at, is_this_node
+```
+
+- The designation is a one-row table (`dag_engine.control_node`), replicated with the rest
+  of the state. **Without it, every node acts as the control node**: the single-node
+  behavior, unchanged.
+- On any other node, `deploy`, `reset_dag`, `set_layer`/`unset_layer`,
+  `set_executor`/`unset_executor`, `set_remote`/`unset_remote` and `check_alerts` fail at
+  once with `pg_conduit: este nó não é o nó de controle (system_identifier ...); execute
+  conduit.deploy no nó de controle (system_identifier ...)`.
+- The pg_cron jobs stay registered on every node but act only on the control node; on the
+  others they return at once: a DAG's schedule (`dag_run_<dag>`, which calls
+  `dag_engine.proc_scheduled_run`), `dag_alert_check` and `dag_recover_runs`.
+- `conduit.run`, `catchup` and `clear_run` still run on any node, and every query works
+  everywhere. `conduit.diagnose` reports `is_control_node` and `control_node` under `node`.
+- To move the role (the control node is down), run `conduit.set_control_node()` on the new
+  one; `conduit.unset_control_node()` goes back to single-node behavior. A promoted
+  physical standby keeps the `system_identifier` of its primary, so it stays the control
+  node after a failover.
 
 ## Citus
 
