@@ -129,6 +129,13 @@ SET duration_ms = ctl.ms, end_ts = f.start_ts + ctl.ms * INTERVAL '1 millisecond
 FROM ctl WHERE f.run_id = ctl.run_id AND f.task_name = ctl.task_name AND f.is_final_attempt
 SQL
 )"
+# #126: version_impact lê o cubo de execução (carregado do fato no fim da run): as mesmas
+# durações controladas entram nele, como entrariam se a run as tivesse produzido
+expect_ok "durações controladas também no cubo de execução" \
+    "UPDATE dag_medallion.gold_execution_cube c SET duration_ms = f.duration_ms, end_ts = f.end_ts
+     FROM dag_medallion.fato_task_exec f
+     WHERE f.run_id = c.run_id AND f.task_name = c.task_name AND f.attempt = c.attempt
+       AND f.dag_name = 'so_main' AND f.is_final_attempt"
 expect_ok "materialized views recalculadas" "CALL dag_medallion.proc_refresh_gold_views()"
 
 # so_alert: task que sempre falha, 10 runs INCREMENTAL (a 10ª sai de calibração)

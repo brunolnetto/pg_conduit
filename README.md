@@ -93,7 +93,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   │   ├── executar.sql        # Runs and backfill through the orchestrator
 │   │   ├── analise/            # Read-only queries per DAG + verificacoes.sql (assertions)
 │   │   └── run_all.sql         # setup → procedures → dags → executar → analise
-│   ├── varejo/                 # Retail DW (each domain ends with a tour/ of engine features)
+│   ├── varejo/                 # Retail DW (each domain ends with a tour/ of engine features and its semantic layer)
 │   ├── saude/                  # Multi-valued fact allocation (bridge vs arrays)
 │   ├── social/                 # Social network as a graph + recommendations
 │   └── run_all.sql             # All three domains
@@ -314,17 +314,17 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly |
 | `conduit.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score and label |
 | `conduit.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
-| `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations) |
+| `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations); finished runs from the execution cube, runs in progress from the live task state |
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
 | `conduit.executions(dag_name)` | the execution cube: one row per run × task × attempt, with version, date, topology, chunk, outcome, duration, queue wait, volume, SLA and metrics accumulated up to that run, see [Execution cube](#execution-cube) |
 | `conduit.run_facts(dag_name)` | the run cube: one row per run, with version, date, origin (`trigger_source`), milestones, wall, work, parallelism, critical path, queue, tasks by status, retries and volume, see [Run cube](#run-cube) |
 | `conduit.table_layers` | tables with a registered layer or touched by active tasks: layer (NULL = not registered), tasks that write and read each one |
 | `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`, `quality`, `run_facts` (the 30 latest runs), `dora` (the last `dag_engine.analytics_window_days` days)); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
-| `conduit.version_impact(dag_name)` | per task and version, against the previous one: success rate, logical-task wall, p95, queue wait and an impact signal (INCREMENTAL runs only) |
+| `conduit.version_impact(dag_name)` | per task and version, against the previous one: success rate, logical-task wall, p95, queue wait and an impact signal (finished INCREMENTAL runs only, from the execution cube) |
 | `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition |
 | `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, when an attempt fails (retry or final failure), its error |
 | `conduit.throughput(dag_name)` | per day: tasks, success rate, wall, average parallelism, tasks per wall hour, 7-day average and day-over-day change |
-| `conduit.reliability(dag_name)` | weekly (against the previous 4 weeks) and monthly (× SLA) reliability, INCREMENTAL runs only |
+| `conduit.reliability(dag_name)` | weekly (against the previous 4 weeks) and monthly (× SLA) reliability, finished INCREMENTAL runs only (run cube: a run in progress is not counted) |
 | `conduit.health_history(dag_name)` | streaks of healthy/degraded days per task and version, with a 32-day bitmap on the current streak |
 | `conduit.anomalies(dag_name)` | out-of-normal durations (z-score) and volumes, and incidents classified by topology |
 | `conduit.alerts(dag_name)` | alerts fired: low health, SLA, continuous degradation |
@@ -736,11 +736,11 @@ percentiles, wall times and DORA figures are metrics. They are installed with th
 
 | Model | Source | Metrics (examples) |
 |---|---|---|
-| `engine_executions` | `gold_execution_cube` | `engine_executions`, `engine_execution_success_rate`, `engine_execution_retry_rate`, `engine_execution_p50_ms`, `engine_execution_p95_ms`, `engine_rows_processed` |
-| `engine_runs` | `gold_run_cube` | `engine_run_wall_ms`, `engine_run_wall_p95_ms`, `engine_run_parallelism`, `engine_run_critical_path_ms`, `engine_run_queue_ms` |
-| `engine_run_log` | `dag_engine.dag_runs` | `engine_run_count`, `engine_run_ok_count`, `engine_run_success_rate` (`conduit.reliability`) |
-| `engine_task_runs` | `dag_semantic.vw_engine_task_runs` | `engine_task_chunks`, `engine_task_ok_runs`, `engine_task_wall_ms`, `engine_task_wall_median_ms`, `engine_task_work_ms` (`conduit.task_performance`) |
-| `engine_task_executions`, `engine_task_run_execs` | `dag_semantic.vw_engine_task_executions`, `vw_engine_task_run_execs` | `engine_task_success_rate`, `engine_task_p95_ms`, `engine_task_queue_wait_ms`, `engine_task_exec_wall_ms` (`conduit.version_impact`) |
+| `engine_executions` | `gold_execution_cube` | `engine_executions`, `engine_execution_success_rate`, `engine_execution_retry_rate`, `engine_execution_p50_ms`, `engine_execution_p95_ms`, `engine_execution_queue_wait_ms`, `engine_execution_tasks`, `engine_rows_processed` (`conduit.version_impact`) |
+| `engine_runs` | `gold_run_cube` | `engine_run_count`, `engine_run_ok_count`, `engine_run_success_rate` (`conduit.reliability`), `engine_run_wall_ms`, `engine_run_wall_p95_ms`, `engine_run_parallelism`, `engine_run_critical_path_ms`, `engine_run_queue_ms` |
+| `engine_task_runs` | `dag_semantic.vw_engine_task_runs`: run × logical task, from `gold_execution_cube`, or from `task_instances` while the run is not in the cube yet (`is_open`) | `engine_task_chunks`, `engine_task_ok_runs`, `engine_task_wall_ms`, `engine_task_wall_median_ms`, `engine_task_work_ms` (`conduit.task_performance`; the wall of `conduit.version_impact`) |
+| `engine_run_log` | `dag_engine.dag_runs` (every run, in progress included) | measures only |
+| `engine_task_executions`, `engine_task_run_execs` | `dag_semantic.vw_engine_task_executions`, `vw_engine_task_run_execs` (over `gold_execution_cube`) | `engine_task_success_rate`, `engine_task_p95_ms`, `engine_task_queue_wait_ms`, `engine_task_exec_wall_ms` (kept for compatibility) |
 | `engine_quality` | `gold_quality_cube` | `engine_contract_checks`, `engine_contract_pass_rate`, `engine_contract_failing_rows` |
 | `engine_occupancy` | `gold_occupancy_cube` | `engine_running_task_seconds`, `engine_queued_task_seconds`, `engine_saturated_seconds`, `engine_running_peak` |
 | `engine_changes` | `dag_semantic.vw_engine_changes` | `engine_deployments`, `engine_lead_time_median_ms`, `engine_change_failure_rate` (`conduit.dora`, `conduit.changes`) |
@@ -760,6 +760,16 @@ SELECT * FROM conduit.metrics_rows(ARRAY['engine_execution_p95_ms'], ARRAY['task
   a metric means the same thing in a function and in `conduit.metrics`. Their queries are
   compiled when the semantic catalog changes (`dag_semantic.engine_queries`), not on each
   call, and filter the DAG family (`dag_name IN (...)`) before aggregating.
+- **The cubes are the source.** The per-DAG functions read the cubes, which are durable
+  (they survive a failover with `conduit.set_unlogged_state(true)`, where the new primary
+  gets the transient task state empty) and complete: reloading the engine loads into them
+  the runs that are in `fato_task_exec` but not in the cubes, i.e. the history of an
+  installation upgraded from a version without the cubes
+  (`dag_medallion.proc_load_missing_cubes`). The live state only covers what the cube does
+  not have yet: `conduit.task_performance` adds the runs in progress from `task_instances`
+  (`engine_task_runs`, `is_open`). `version_impact` and `reliability` count finished runs
+  only, so a run in progress no longer counts as a run without success. There is one wall
+  per logical task (`engine_task_wall_ms`) for both `task_performance` and `version_impact`.
 - **The `engine_` prefix is reserved.** `conduit.deploy_semantic` and `validate_semantic`
   refuse a model, metric or measure named `engine_*` and an `engine_*` entity declared
   `primary` or `unique`, so the engine's definitions cannot be replaced. A user model can
@@ -790,6 +800,27 @@ SELECT * FROM conduit.metrics_rows(ARRAY['engine_execution_p95_ms'], ARRAY['task
     function declares `numeric`) is refused when the queries are compiled, naming the
     metric, the function and both types, and the whole deploy is rolled back. User metrics
     declare no type and are not checked.
+
+#### Semantic layer in the examples
+
+Each example domain ends its tour with `examples/<domain>/tour/semantic.sql` (phase 5 of
+#71): semantic models over the tables its DAGs produce, metrics, `conduit.metrics` and
+`metrics_rows`, `explain_metrics` and a materialized saved query, checked against the raw
+seed at the end. `scripts/validate_all.sh` runs them on a clean database and requires each
+saved query to be materialized and `fresh`.
+
+| Domain | Models over | Metrics | Saved query (materialized) |
+|---|---|---|---|
+| `varejo` | `varejo.fato_vendas`, the customer SCD2 (segment on the day of the sale), the product SCD3, the purchase activity fact | revenue, number of sales, average ticket (`ratio`), active customers (`count_distinct`), revenue per active customer (`derived`, two models), month-to-date revenue (`cumulative`) | `varejo_receita_semanal`: revenue, average ticket and active customers by segment and week |
+| `saude` | `saude.alocacao_bridge`, `saude.alocacao_array`, the consultation fact, the diagnosis dimension (joined by the `diagnostico` entity) | allocated value via bridge and via arrays, their difference (`derived`), allocated ÷ consultation value (`ratio`) | `saude_alocacao_por_diagnostico`: bridge × array by diagnosis |
+| `social` | `social.grafo_arestas`, `social.grafo_vertices` (as edge origin and as destination), `social.recomendacoes_amigos` | readings, recommendations, average rating, recommendation rate (`derived`), cumulative readings; interested readers and catalog books by genre | `social_interesse_por_genero`: interested readers and books by genre |
+
+The `varejo` tour also queries the `engine_*` metrics of its own DAGs (runs, success rate,
+executions, p95) and a user metric over an engine measure (`varejo_runs_orquestrador`,
+runs of the orchestrator) in the same `conduit.metrics` call as the revenue: one API for
+business and operations. In `social` a book has several genres, so readings by genre
+would count a reading once per genre: the tour shows the engine refusing that query
+(fanout) and keeps genre-level metrics to the facts with one genre per row.
 
 ### Manifest
 

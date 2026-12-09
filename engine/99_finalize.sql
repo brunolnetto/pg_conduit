@@ -17,6 +17,10 @@ BEGIN
     END IF;
 END $$;
 
+-- Cubos de execução e de run (#126): as funções por DAG os leem, então as runs que estão no
+-- fato e não neles (instalação atualizada de uma versão sem os cubos) são carregadas aqui.
+CALL dag_medallion.proc_load_missing_cubes();
+
 -- Estado transitório de execução: task_instances, state_transitions, async_workers e os
 -- snapshots do Bronze (brnz_task_instances_snap, brnz_state_transitions_snap). LOGGED por
 -- padrão: réplicas de leitura veem o estado por task (conduit.runs, report, diagnose) e o

@@ -25,7 +25,7 @@ examples/<domínio>/
 │   ├── <dag>.sql        # consultas didáticas, só leitura
 │   ├── verificacoes.sql # assertions das quais a validação depende
 │   └── _all.sql
-├── tour/                # versioning e chunking do domínio (cada domínio tem o seu)
+├── tour/                # versioning, chunking e semantic do domínio (cada domínio tem o seu)
 └── run_all.sql          # setup → procedures → dags → executar → analise → tour
 ```
 
@@ -74,8 +74,8 @@ psql -At -c "SELECT conduit.diagnose('varejo_diario', 'markdown')"
 
 Cada `run_all.sql` termina com um tour, cumulativo sobre o estado deixado por
 `executar.sql` e só pela API pública. Os passos genéricos ficam em `examples/tour/` e
-valem para qualquer DAG (`\set dag <nome>` antes de incluí-los); `versioning` e
-`chunking` são ações de cada domínio, em `examples/<domínio>/tour/`:
+valem para qualquer DAG (`\set dag <nome>` antes de incluí-los); `versioning`,
+`chunking` e `semantic` são de cada domínio, em `examples/<domínio>/tour/`:
 
 | Passo | O que mostra |
 |---|---|
@@ -84,6 +84,7 @@ valem para qualquer DAG (`\set dag <nome>` antes de incluí-los); `versioning` e
 | `tour/operations.sql` | concorrência e fila da última run, throughput por dia, alertas e agendamentos no pg_cron |
 | `<domínio>/tour/chunking.sql` | uma task em 4 chunks, o mesmo dia medido antes e depois (wall e trabalho total) e a conferência de que cada linha foi gravada uma vez |
 | `tour/reliability.sql` | confiabilidade por semana e por mês, sequências de saúde por task e anomalias |
+| `<domínio>/tour/semantic.sql` | a camada semântica sobre o Gold do domínio: deploy de modelos e métricas, `conduit.metrics` e `metrics_rows`, `explain_metrics` e uma consulta salva materializada; cada um termina conferindo as métricas contra o raw |
 
 | Domínio | Redeploy (`versioning`) | Chunking |
 |---|---|---|
@@ -93,6 +94,28 @@ valem para qualquer DAG (`\set dag <nome>` antes de incluí-los); `versioning` e
 
 Os seeds são pequenos: as tasks levam de 10 a 200 ms, e o chunking aparece mais como
 custo (conexões e despacho) do que como ganho. É o que `conduit.task_performance` mostra.
+
+### Camada semântica (`tour/semantic.sql`)
+
+Cada domínio declara modelos semânticos sobre o que os seus DAGs produzem (ver
+[Semantic layer](../README.md#semantic-layer)); as métricas são versionadas à parte dos
+DAGs, e reexecutar o tour não cria versão nova.
+
+| Domínio | Modelos (fonte) | Métricas | Consulta salva materializada |
+|---|---|---|---|
+| `varejo` | `varejo.fato_vendas`, a SCD2 de clientes (segmento no dia da venda), a SCD3 de produtos, `engajamento.usuarios_atividade_fato` e `usuarios_dim` | `receita`, `vendas`, `ticket_medio` (ratio), `clientes_ativos` (count distinct), `receita_por_cliente_ativo` (derived, dois modelos), `receita_informatica` (filtro por join), `receita_mes_ate_a_data` (cumulative) | `varejo_receita_semanal`: receita, ticket médio e clientes ativos por segmento e semana |
+| `saude` | `saude.alocacao_bridge`, `saude.alocacao_array`, `saude.fato_consulta_bigdata` e o cadastro `saude.dim_diagnostico` | `valor_alocado_bridge`, `valor_alocado_array`, `diferenca_bridge_array` (derived), `valor_consultas`, `fator_alocacao_bridge` (ratio) | `saude_alocacao_por_diagnostico`: bridge × array por diagnóstico |
+| `social` | `social.grafo_arestas`, `social.grafo_vertices` (como origem e como destino) e `social.recomendacoes_amigos` | `leituras`, `recomendacoes`, `nota_media`, `taxa_recomendacao` (derived), `leituras_acumuladas` (cumulative), `leitores_interessados`, `livros_do_genero`, `livros_a_recomendar` | `social_interesse_por_genero`: leitores interessados e livros do catálogo por gênero |
+
+O tour do `varejo` termina com a telemetria dos seus DAGs pelas métricas `engine_*` do
+motor (runs, taxa de sucesso, execuções, p95), e com uma métrica do usuário sobre uma
+medida do motor (`varejo_runs_orquestrador`) consultada na mesma chamada que a receita:
+o mesmo `conduit.metrics` serve para negócio e operação.
+
+No `social`, um livro tem vários gêneros: "leituras por gênero" contaria a mesma leitura
+uma vez por gênero (fanout), e o motor recusa esse join (o tour mostra a recusa). Por gênero ficam as métricas com
+um gênero por linha (leitores interessados, livros do catálogo); leituras e recomendações
+ficam por livro, por leitor e por mês.
 
 ## DAG de DAGs
 
