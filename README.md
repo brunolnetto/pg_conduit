@@ -769,6 +769,25 @@ SELECT * FROM conduit.metrics_rows(ARRAY['engine_execution_p95_ms'], ARRAY['task
   engine's versions have negative `version_id`s and are left out of the extension's
   `pg_dump`: a restore keeps the user's versions and the engine reinstalls its own.
   On a multi-primary cluster only the control node installs them.
+- **Lifecycle of the engine's definitions.** On each reload that changes something:
+  - an `engine_*` model or metric that left the engine is deactivated (its versions stay
+    in `dag_semantic.semantic_versions`);
+  - a user metric or saved query that no longer compiles against the new engine
+    definitions (e.g. a derived metric over a removed `engine_*` metric) is deactivated
+    too, rather than failing the reload: a `WARNING`, a `SEMANTIC_DEACTIVATED` row in
+    `dag_engine.alert_log` (with the reason) and a `pg_notify` on `dag_alerts`. Its history
+    stays; deploy a version that compiles to bring it back. A deactivated saved query's
+    materialization is dropped;
+  - materialized saved queries whose SQL changed (they use an `engine_*` metric the reload
+    changed) are refreshed at once; under `CREATE/ALTER EXTENSION` they stay `stale`
+    (computed live by `conduit.metrics`) until the next refresh, after a run or
+    `conduit.refresh_saved_query()`, so the recreated table does not become an extension
+    member;
+  - the per-DAG functions declare their column types (`dag_semantic.engine_queries.types`),
+    so a definition that would change one (e.g. `max` over an `INT` column where the
+    function declares `numeric`) is refused when the queries are compiled, naming the
+    metric, the function and both types, and the whole deploy is rolled back. User metrics
+    declare no type and are not checked.
 
 ### Manifest
 
