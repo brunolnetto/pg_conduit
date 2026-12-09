@@ -199,12 +199,12 @@ section "As consultas não citam task_instances"
 # UNLOGGED. A escolha da fonte fica dentro de dag_engine.fn_task_instances (plpgsql: só o
 # ramo executado é planejado).
 expect_value "conduit.runs, v_task_health, vw_anomaly_feed, rpt_oncall_handoff e rpt_historical_incidents" \
-    "f|f|f|f|f" \
-    "SELECT string_agg((pg_get_viewdef(v::regclass) ~ 'task_instances')::TEXT, '|' ORDER BY o)
+    "false|false|false|false|false" \
+    "SELECT string_agg((pg_get_viewdef(v::regclass) ~ '\\mtask_instances')::TEXT, '|' ORDER BY o)
      FROM unnest(ARRAY['conduit.runs', 'dag_engine.v_task_health', 'dag_semantic.vw_anomaly_feed',
                        'dag_semantic.rpt_oncall_handoff', 'dag_semantic.rpt_historical_incidents']) WITH ORDINALITY u(v, o)"
-expect_value "run_profile, report e anomalies" "f|f|f" \
-    "SELECT string_agg((p.prosrc ~ 'task_instances')::TEXT, '|' ORDER BY p.proname DESC)
+expect_value "run_profile, report e anomalies" "false|false|false" \
+    "SELECT string_agg((p.prosrc ~ '\\mtask_instances')::TEXT, '|' ORDER BY p.proname DESC)
      FROM pg_proc p WHERE p.pronamespace = 'conduit'::regnamespace AND p.proname IN ('run_profile', 'report', 'anomalies')"
 
 cleanup
