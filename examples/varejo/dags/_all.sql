@@ -53,6 +53,4 @@ SELECT conduit.set_layer('Gold',
     'engajamento.engajamento_diario');
 SELECT conduit.set_layer('Semantic',
     'dag_semantic.rpt_oncall_handoff',
-    'dag_semantic.rpt_weekly_reliability',
-    'dag_semantic.rpt_monthly_sla_delivery',
-    'dag_semantic.rpt_version_impact');
+    'dag_semantic.rpt_monthly_sla_delivery');

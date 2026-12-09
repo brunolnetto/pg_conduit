@@ -82,6 +82,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 15_node_ids.sql         # Multi-primary: interleaved sequences (configure_node)
 │   ├── 16_semantic_layer.sql   # Semantic layer: semantic models, metrics (simple/ratio/derived/cumulative), joins by entities, versioned deploy, metric queries
 │   ├── 17_semantic_saved_queries.sql # Semantic layer: saved queries and their Gold materializations
+│   ├── 18_engine_semantic.sql  # Engine telemetry as semantic models and metrics; the per-DAG functions that read them
 │   └── 99_finalize.sql         # Always last: steps that need the whole engine (re-applies configure_node)
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
 │   ├── <domain>/
@@ -166,6 +167,8 @@ psql -d mydb -v ON_ERROR_STOP=1 -f pg_conduit.sql   # idempotent: re-running it 
   `PGOPTIONS='-c session_replication_role=replica' psql -d newdb -f dump.sql`.
   Materialized saved queries (`dag_medallion.gold_sq_*`) are created at run time, so
   they are not extension members and `pg_dump` takes them as ordinary tables.
+  The engine's own semantic models and metrics (`engine_*`) are not dumped: the
+  engine installs them on load.
   The dump of an extension carries each sequence's value but not its `INCREMENT BY`: on a
   node set up for multi-primary, run `conduit.configure_node` again after the restore
   (the restored `dag_engine.node_config` has the values; `conduit.diagnose` shows
@@ -706,6 +709,51 @@ SELECT conduit.explain_metrics(ARRAY['revenue', 'paid_rate'], ARRAY['metric_time
 - **Removal:** `materialize => false` in a redeploy, or `CALL conduit.drop_saved_query(name)`
   (deactivates the version, keeping the history), drops the table. Table and column names
   are validated names quoted with `%I`.
+
+#### Engine telemetry as semantic models
+
+The engine declares its own telemetry in the semantic layer (phase 4 of #71): the cubes
+and the sources of the per-DAG functions are semantic models, and the success rates,
+percentiles, wall times and DORA figures are metrics. They are installed with the engine
+(`engine/18_engine_semantic.sql`) and queried like any other metric:
+
+| Model | Source | Metrics (examples) |
+|---|---|---|
+| `engine_executions` | `gold_execution_cube` | `engine_executions`, `engine_execution_success_rate`, `engine_execution_retry_rate`, `engine_execution_p50_ms`, `engine_execution_p95_ms`, `engine_rows_processed` |
+| `engine_runs` | `gold_run_cube` | `engine_run_wall_ms`, `engine_run_wall_p95_ms`, `engine_run_parallelism`, `engine_run_critical_path_ms`, `engine_run_queue_ms` |
+| `engine_run_log` | `dag_engine.dag_runs` | `engine_run_count`, `engine_run_ok_count`, `engine_run_success_rate` (`conduit.reliability`) |
+| `engine_task_runs` | `dag_semantic.vw_engine_task_runs` | `engine_task_chunks`, `engine_task_ok_runs`, `engine_task_wall_ms`, `engine_task_wall_median_ms`, `engine_task_work_ms` (`conduit.task_performance`) |
+| `engine_task_executions`, `engine_task_run_execs` | `dag_semantic.vw_engine_task_executions`, `vw_engine_task_run_execs` | `engine_task_success_rate`, `engine_task_p95_ms`, `engine_task_queue_wait_ms`, `engine_task_exec_wall_ms` (`conduit.version_impact`) |
+| `engine_quality` | `gold_quality_cube` | `engine_contract_checks`, `engine_contract_pass_rate`, `engine_contract_failing_rows` |
+| `engine_occupancy` | `gold_occupancy_cube` | `engine_running_task_seconds`, `engine_queued_task_seconds`, `engine_saturated_seconds`, `engine_running_peak` |
+| `engine_changes` | `dag_semantic.vw_engine_changes` | `engine_deployments`, `engine_lead_time_median_ms`, `engine_change_failure_rate` (`conduit.dora`, `conduit.changes`) |
+| `engine_incidents` | `gold_incident_cube` | `engine_incidents`, `engine_incidents_open`, `engine_time_to_restore_median_ms` (`conduit.dora`) |
+
+```sql
+SELECT * FROM conduit.semantic_metrics WHERE name LIKE 'engine\_%';      -- the full list
+SELECT conduit.metrics(ARRAY['engine_run_count', 'engine_run_success_rate'],
+                       ARRAY['dag_name', 'metric_time'], 'run_type = ''INCREMENTAL''', 'month');
+SELECT * FROM conduit.metrics_rows(ARRAY['engine_execution_p95_ms'], ARRAY['task_name'],
+                                   'dag_name = ''daily''') AS r(task_name text, p95 numeric);
+```
+
+- **The functions read the metrics.** `conduit.task_performance`, `version_impact`,
+  `reliability` and `dora` compute their figures with these metrics (rounding, the
+  comparison with the previous version or weeks and the signals stay in the function), so
+  a metric means the same thing in a function and in `conduit.metrics`. Their queries are
+  compiled when the semantic catalog changes (`dag_semantic.engine_queries`), not on each
+  call, and filter the DAG family (`dag_name IN (...)`) before aggregating.
+- **The `engine_` prefix is reserved.** `conduit.deploy_semantic` and `validate_semantic`
+  refuse a model, metric or measure named `engine_*` and an `engine_*` entity declared
+  `primary` or `unique`, so the engine's definitions cannot be replaced. A user model can
+  reach the engine's through a `foreign` entity (`engine_run` = `run_id`,
+  `engine_version` = `version_id`, `engine_incident` = `incident_id`), e.g. a cost per run
+  grouped by `run_status`.
+- **Installation.** Reloading the engine (`ALTER EXTENSION UPDATE`, the script again)
+  deploys only the definitions that changed: an unchanged reload creates no version. The
+  engine's versions have negative `version_id`s and are left out of the extension's
+  `pg_dump`: a restore keeps the user's versions and the engine reinstalls its own.
+  On a multi-primary cluster only the control node installs them.
 
 ### Manifest
 

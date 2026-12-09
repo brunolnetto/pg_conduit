@@ -1317,36 +1317,7 @@ LANGUAGE sql STABLE AS $$
     ORDER BY v.version_id;
 $$;
 
--- Desempenho por task e versão, com os chunks de uma task somados na task lógica (#55):
---   avg_wall_ms = do primeiro início ao último fim dos chunks (o que a run espera);
---   avg_work_ms = soma das durações (o trabalho que o chunking reparte).
--- Médias só das execuções em que todos os pedaços terminaram em SUCCESS.
-CREATE OR REPLACE FUNCTION conduit.task_performance(dag_name TEXT)
-RETURNS TABLE (dag_name TEXT, task_name TEXT, version TEXT, chunks INT, runs BIGINT,
-               avg_wall_ms NUMERIC, median_wall_ms NUMERIC, avg_work_ms NUMERIC)
-LANGUAGE sql STABLE AS $$
-    WITH per_run AS (
-        SELECT r.dag_name, r.version_id,
-               COALESCE(ti.parent_task, ti.task_name)::TEXT                    AS logical_task,
-               count(*)::INT                                                  AS pieces,
-               bool_and(ti.status = 'SUCCESS')                                AS ok,
-               extract(epoch FROM (max(ti.end_ts) - min(ti.start_ts))) * 1000 AS wall_ms,
-               sum(ti.duration_ms)                                            AS work_ms
-        FROM dag_engine.fn_dag_family(task_performance.dag_name) f
-        JOIN dag_engine.dag_runs r        ON r.dag_name = f.dag_name AND f.depth = 0
-        JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
-        GROUP BY r.run_id, r.dag_name, r.version_id, COALESCE(ti.parent_task, ti.task_name)
-    )
-    SELECT p.dag_name::TEXT, p.logical_task, v.version_tag::TEXT, max(p.pieces),
-           count(*) FILTER (WHERE p.ok),
-           round((avg(p.wall_ms) FILTER (WHERE p.ok))::NUMERIC, 1),
-           round((percentile_cont(0.5) WITHIN GROUP (ORDER BY p.wall_ms) FILTER (WHERE p.ok))::NUMERIC, 1),
-           round((avg(p.work_ms) FILTER (WHERE p.ok))::NUMERIC, 1)
-    FROM per_run p
-    JOIN dag_engine.dag_versions v ON v.version_id = p.version_id
-    GROUP BY p.dag_name, p.logical_task, v.version_id, v.version_tag
-    ORDER BY p.logical_task, v.version_id;
-$$;
+-- conduit.task_performance: engine/18 (métricas da camada semântica, #98)
 
 -- Diff entre as duas últimas versões do DAG (vazio se só há uma)
 CREATE OR REPLACE FUNCTION conduit.diff_versions(dag_name TEXT)
@@ -1512,22 +1483,7 @@ LANGUAGE sql STABLE AS $$
     ORDER BY c.run_date, f.depth, c.dag_name, c.run_id;
 $$;
 
--- Impacto de cada versão sobre cada task, contra a versão anterior: sucesso, wall da
--- task lógica (chunks somados), p95 e fila. Só runs INCREMENTAL, como a camada semântica.
-CREATE OR REPLACE FUNCTION conduit.version_impact(dag_name TEXT)
-RETURNS TABLE (dag_name TEXT, task_name TEXT, version TEXT, prev_version TEXT, deployed_at TIMESTAMP,
-               chunk_count BIGINT, executions NUMERIC, success_rate NUMERIC, success_rate_delta NUMERIC,
-               wall_ms NUMERIC, wall_ms_delta NUMERIC, p95_ms NUMERIC, p95_ms_delta NUMERIC,
-               queue_wait_ms NUMERIC, queue_improvement_ms NUMERIC, signal TEXT)
-LANGUAGE sql STABLE AS $$
-    SELECT i.dag_name::TEXT, i.task_name, i.version_tag::TEXT, i.prev_version_tag::TEXT, i.deployed_at,
-           i.chunk_count, i.total_execs, i.success_rate, i.success_rate_delta,
-           i.effective_exec_ms, i.effective_exec_ms_delta, i.p95_ms, i.p95_ms_delta,
-           i.avg_queue_wait_ms, i.queue_improvement_ms, i.impact_signal
-    FROM dag_engine.fn_dag_family(version_impact.dag_name) f
-    JOIN dag_semantic.rpt_version_impact i ON i.dag_name = f.dag_name
-    ORDER BY i.dag_name, i.task_name, i.deployed_at DESC;
-$$;
+-- conduit.version_impact: engine/18 (métricas da camada semântica, #98)
 
 -- Throughput diário: tasks/h normalizado pelo wall, paralelismo médio, média de 7 dias
 CREATE OR REPLACE FUNCTION conduit.throughput(dag_name TEXT)
@@ -1600,29 +1556,7 @@ BEGIN
 END;
 $$;
 
--- Confiabilidade por semana (8 semanas, contra as 4 anteriores) e por mês (× SLA).
--- Só runs INCREMENTAL, como a camada semântica.
-CREATE OR REPLACE FUNCTION conduit.reliability(dag_name TEXT)
-RETURNS TABLE (dag_name TEXT, grain TEXT, period_start DATE, total_runs BIGINT, ok_runs BIGINT,
-               success_rate NUMERIC, success_rate_delta NUMERIC, pct_tasks_within_sla NUMERIC,
-               avg_health_score NUMERIC, signal TEXT)
-LANGUAGE sql STABLE AS $$
-    SELECT * FROM (
-        SELECT w.dag_name::TEXT, 'week'::TEXT, w.week_start::DATE, w.total_runs::BIGINT, w.ok_runs::BIGINT,
-               w.success_rate::NUMERIC, w.success_rate_delta::NUMERIC, NULL::NUMERIC, NULL::NUMERIC,
-               w.weekly_signal::TEXT
-        FROM dag_engine.fn_dag_family(reliability.dag_name) f
-        JOIN dag_semantic.rpt_weekly_reliability w ON w.dag_name = f.dag_name
-        UNION ALL
-        SELECT m.dag_name::TEXT, 'month', m.mes_referencia::DATE, m.total_runs::BIGINT, m.ok_runs::BIGINT,
-               m.success_rate_mes::NUMERIC, NULL, m.pct_tasks_dentro_sla::NUMERIC, m.avg_health_score::NUMERIC,
-               m.commitment_status::TEXT
-        FROM dag_engine.fn_dag_family(reliability.dag_name) f
-        JOIN dag_semantic.rpt_monthly_sla_delivery m ON m.dag_name = f.dag_name
-    ) x(dag_name, grain, period_start, total_runs, ok_runs, success_rate, success_rate_delta,
-        pct_tasks_within_sla, avg_health_score, signal)
-    ORDER BY x.dag_name, x.grain DESC, x.period_start DESC;
-$$;
+-- conduit.reliability: engine/18 (métricas da camada semântica, #98)
 
 -- Histórico de saúde por task: sequências (ilhas) de dias SAUDAVEL/DEGRADADO por versão;
 -- na sequência corrente, o bitmap dos últimos 32 dias (bit mais à direita = hoje)
@@ -2054,12 +1988,8 @@ COMMENT ON FUNCTION conduit.run_profile(TEXT, DATE) IS
     'ao começo da run, espera na fila, duração, volume, status, SLA e anomalia.';
 COMMENT ON FUNCTION conduit.version_performance(TEXT) IS
     'Por versão do DAG: runs, taxa de sucesso e wall time médio e mediano.';
-COMMENT ON FUNCTION conduit.task_performance(TEXT) IS
-    'Por task e versão, chunks somados na task lógica: wall (primeiro início → último fim) e trabalho (soma das durações).';
 COMMENT ON FUNCTION conduit.concurrency(TEXT, DATE) IS
     'Linha do tempo da run (padrão: a última) e das filhas: tasks rodando, na fila e bloqueadas por dependência a cada transição.';
-COMMENT ON FUNCTION conduit.version_impact(TEXT) IS
-    'Por task e versão, contra a anterior: sucesso, wall da task lógica, p95, fila e sinal de impacto (só runs INCREMENTAL).';
 COMMENT ON FUNCTION conduit.audit_trail(TEXT, DATE) IS
     'Cada mudança de estado das tasks da run (padrão: a última) e das filhas, na ordem: tentativa e, quando a '
     'tentativa falha (retry ou falha final), o erro dela.';
@@ -2080,8 +2010,6 @@ COMMENT ON FUNCTION conduit.check_alerts() IS
     'Avalia agora as condições de alerta, grava e notifica (pg_notify); devolve quantos disparou. O pg_cron faz o mesmo a cada 5 min.';
 COMMENT ON FUNCTION conduit.schedules() IS
     'Jobs do pg_cron de cada DAG com schedule e o de alertas: agenda, se está agendado e ativo, e a última execução.';
-COMMENT ON FUNCTION conduit.reliability(TEXT) IS
-    'Confiabilidade por semana (contra as 4 anteriores) e por mês (× SLA), só runs INCREMENTAL.';
 COMMENT ON FUNCTION conduit.health_history(TEXT) IS
     'Sequências de dias saudáveis/degradados por task e versão; na sequência corrente, o bitmap dos últimos 32 dias.';
 COMMENT ON FUNCTION conduit.anomalies(TEXT) IS
