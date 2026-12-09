@@ -78,7 +78,8 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 12_proactive_observability.sql  # Queue depth, throughput, alerts
 │   ├── 13_public_api.sql       # pg_conduit schema: the public, documented API
 │   ├── 14_data_contracts.sql   # Data contracts: deploy checks, gate tasks, results
-│   └── 15_node_ids.sql         # Multi-primary: interleaved sequences (configure_node)
+│   ├── 15_node_ids.sql         # Multi-primary: interleaved sequences (configure_node)
+│   └── 16_semantic_layer.sql   # Semantic layer: semantic models, metrics, versioned deploy, metric queries
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
 │   ├── <domain>/
 │   │   ├── setup.sql           # Raw data: the source system's schema + seed (the only input)
@@ -275,6 +276,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Run a DAG on another pg_conduit cluster | `SELECT conduit.set_remote(name, dsn)`, then `"trigger": "<dag>", "remote": "<name>"` in the task; `conduit.unset_remote(name)`, see [Orchestration across clusters](#orchestration-across-clusters) |
 | Make this node the control node of a multi-primary cluster | `SELECT conduit.set_control_node()`, `conduit.unset_control_node()`, see [Multi-primary clusters](#multi-primary-clusters-the-control-node) |
 | Accept writes on several primaries without ID collisions | `SELECT * FROM conduit.configure_node(node_index, node_count)` on each node, see [Multi-primary: collision-free IDs](#multi-primary-collision-free-ids) |
+| Declare semantic models and metrics (versioned, independent of DAG deploys) | `CALL conduit.deploy_semantic(conduit.semantic_model(...) \| conduit.metric(...) \| jsonb array of them)`; dry run: `SELECT * FROM conduit.validate_semantic(spec)`, see [Semantic layer](#semantic-layer) |
 | Report rows processed, from inside a task | `PERFORM conduit.report_rows(n)` |
 | Run date, from inside a task (error outside a run) | `conduit.run_date()` |
 | Previous scheduled date, from inside a task | `conduit.prev_run_date(d DEFAULT conduit.run_date())` |
@@ -318,6 +320,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
 | `conduit.quality(dag_name)` | the data quality cube: one row per run × table × check × attempt, with version, date, table layer, severity, pass/warn/fail, failing rows and pass rates accumulated up to that run, see [Data quality cube](#data-quality-cube) |
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
+| `conduit.metrics(metrics, group_by, "where", grain, fill_gaps)`, `conduit.metrics_rows(...)`, `conduit.explain_metrics(...)` | semantic layer queries: metrics × dimensions × filter × grain as JSONB, as rows, or the generated SQL; `conduit.semantic_models`, `conduit.semantic_metrics`, `conduit.semantic_versions`, `conduit.diff_semantic(from_version_id, to_version_id)`, see [Semantic layer](#semantic-layer) |
 | `conduit.occupancy(dag_name, from_ts, to_ts, grain DEFAULT '1 minute')` | the occupancy cube: per interval of the grain, tasks running and queued (mean and peak), worker occupancy, time with a queue and time with a queue and no free slot; intervals with no activity show zero, see [Occupancy cube](#occupancy-cube) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
@@ -471,6 +474,72 @@ with activity. Use it to size workers and to place schedules.
 SELECT dag_name, bucket_start, running_avg, running_peak, occupancy_pct, saturated_seconds
 FROM conduit.occupancy('daily', now()::timestamp - interval '1 day', now()::timestamp, '1 hour');
 ```
+
+### Semantic layer
+
+Metrics are defined once, over **semantic models**, and the SQL is generated (inspired by
+MetricFlow; phase 1 of #71). A semantic model binds a table or view to:
+
+- **entities**: keys, `primary` (one row per value; at most one per model, and an entity is
+  `primary` in one model only), `unique` or `foreign`. `primary`/`unique` are checked
+  against the data (or a single-column unique index) at deploy time;
+- **dimensions**: `categorical` (default) or `time`, with a minimum `grain` (`day`, `week`, `month`);
+- **measures**: `sum`, `count`, `count_distinct`, `avg`, `min`, `max`, `percentile` (`p`)
+  and `sum_boolean`, each with its time dimension of aggregation (`agg_time_dimension`:
+  the measure's, the model's, or the model's only time dimension). Measure names are unique
+  across models.
+
+`expr` (default: the column with the item's name; `count` without `expr` counts rows) is
+either one word, a column, quoted for you, or a scalar SQL expression over one row, written
+by whoever deploys (like `call_fn`): no `;`, comments, `$` or `\`, balanced quotes and
+parentheses, compiled against the table at deploy time.
+
+**Metrics** are `simple` (one measure, optional `filter`) or `ratio` (`numerator` ÷
+`denominator`, two measures of the same model and time dimension, `NULL` on a zero
+denominator). `derived` and `cumulative` come in phase 2.
+
+```sql
+CALL conduit.deploy_semantic(jsonb_build_array(
+    conduit.semantic_model('orders', source => 'shop.orders',
+        entities   => '{"order": {"type": "primary", "expr": "order_id"}, "customer": {"type": "foreign", "expr": "customer_id"}}',
+        dimensions => '{"ordered_at": {"type": "time", "grain": "day"}, "status": {}, "channel": {}}',
+        measures   => '{"orders": {"agg": "count"}, "revenue": {"agg": "sum", "expr": "amount"},
+                        "paid": {"agg": "sum_boolean", "expr": "status = ''PAID''"}}'),
+    conduit.metric('revenue', measure => 'revenue'),
+    conduit.metric('web_revenue', measure => 'revenue', filter => 'channel = ''web'''),
+    conduit.metric('paid_rate', type => 'ratio', numerator => 'paid', denominator => 'orders')));
+
+SELECT conduit.metrics(ARRAY['revenue', 'paid_rate'], ARRAY['metric_time', 'channel'],
+                       'status <> ''CANCELLED''', 'week');                     -- JSONB: [{...}, ...]
+SELECT * FROM conduit.metrics_rows(ARRAY['revenue'], ARRAY['metric_time'], grain => 'month')
+    AS r(metric_time date, revenue numeric);                                 -- rows
+SELECT conduit.explain_metrics(ARRAY['web_revenue'], ARRAY['channel']);      -- the SQL
+```
+
+- **Deploy** (`conduit.deploy_semantic(spec, summary)`): one definition or a JSONB array
+  (models first, then metrics). Each model and each metric has its own semver history in
+  `conduit.semantic_versions`, independent of DAG deploys. The stored definition is
+  normalized, so the same model written differently is not a new version. Bump: an item
+  removed, a `type`, the `source` or a coarser grain is MAJOR; an item added, `expr`, `agg`,
+  `p`, `agg_time_dimension`, a finer grain or a metric's measure/filter is MINOR;
+  `description`/`label` is PATCH. A model cannot drop a measure an active metric uses.
+  `conduit.validate_semantic(spec)` runs the deploy and rolls it back; `conduit.diff_semantic`
+  compares two versions.
+- **Query** (`metrics`, `group_by`, `"where"`, `grain` = `day`, `fill_gaps` = false): the
+  metrics of one model (joins between models come in phase 2). `group_by` takes dimensions,
+  entities and `metric_time` (each measure's time dimension, truncated to `grain`); time
+  dimensions are truncated to `grain` too, which cannot be finer than their own. Columns:
+  `group_by` in order, then the metrics; metric values are `numeric` (`min`/`max` keep the
+  expression's type) and time keys are `date`. Rows are ordered by the `group_by` columns.
+  `fill_gaps => true` (needs `metric_time`) adds the empty periods from the time spine
+  (`dag_semantic.time_spine`, 2000–2099) for every combination of the other keys, with `NULL` metrics.
+- **`where` and `filter` are not SQL.** They come from whoever queries, so they accept only
+  a restricted format, parsed and regenerated (values quoted with `quote_literal`):
+  `name op value`, `name IS [NOT] NULL`, `name [NOT] IN (v, ...)`, `name [NOT] BETWEEN v AND v`,
+  `name [NOT] LIKE|ILIKE 'text'`, combined with `AND`, `OR`, `NOT` and parentheses. `name`
+  is a dimension, an entity or `metric_time` (the untruncated time); `op` is
+  `= <> != < <= > >=`; values are `'text'` (`''` inside), numbers, `TRUE`, `FALSE`. Anything
+  else (`;`, comments, functions, subqueries, other columns) is an error.
 
 ### Manifest
 

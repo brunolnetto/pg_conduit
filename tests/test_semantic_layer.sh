@@ -43,6 +43,7 @@ CREATE TABLE st.customers (customer_id INT PRIMARY KEY, segment TEXT, signup_mon
 INSERT INTO st.customers SELECT c, CASE WHEN c % 2 = 0 THEN 'b2b' ELSE 'b2c' END,
                                 DATE '2023-01-01' + (c || ' months')::INTERVAL
 FROM generate_series(1, 7) c;
+CREATE VIEW st.segments AS SELECT segment, count(*) AS customers FROM st.customers GROUP BY 1;
 -- Executa o SQL de explain_metrics, para conferir que é o mesmo que conduit.metrics roda
 CREATE FUNCTION st.run(p_sql TEXT) RETURNS JSONB LANGUAGE plpgsql AS $$
 DECLARE v JSONB;
@@ -55,7 +56,7 @@ SQL
 
 # same <nome> <sql à mão> <sql da camada>: mesmas linhas (multiconjunto) e não vazio
 same() {
-    expect_value "$1" "0|t" "WITH a AS ($2), b AS ($3)
+    expect_value "$1" "0|true" "WITH a AS ($2), b AS ($3)
         SELECT ((SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM b) x)
               + (SELECT count(*) FROM (SELECT * FROM b EXCEPT ALL SELECT * FROM a) y))::TEXT
                || '|' || ((SELECT count(*) FROM a) > 0)::TEXT"
@@ -90,7 +91,7 @@ model_versions() { echo "SELECT string_agg(version, ',' ORDER BY version_id) FRO
 # ------------------------------------------------------------------------------
 section "Construtores"
 expect_value "semantic_model monta o JSON só com os parâmetros passados" \
-    'semantic_model|st_x|st.orders|{"order": "primary"}|f' \
+    'semantic_model|st_x|st.orders|{"order": "primary"}|false' \
     "SELECT m->>'kind' || '|' || (m->>'name') || '|' || (m->>'source') || '|' || (m->'entities')::TEXT || '|' || (m ? 'description')::TEXT
      FROM conduit.semantic_model('st_x', 'st.orders', entities => '{\"order\": \"primary\"}') m"
 expect_value "metric ratio monta o JSON" 'metric|st_r|ratio|a|b' \
@@ -155,7 +156,7 @@ expect_value "validate_semantic simula o primeiro deploy sem gravar" "semantic_m
             || (SELECT count(*) FROM dag_semantic.semantic_versions WHERE name = 'st_orders')
      FROM conduit.validate_semantic($(orders_model)) v"
 expect_ok "deploy do modelo de pedidos" "$(deploy_orders)"
-expect_value "primeira versão v1.0.0, ativa" "v1.0.0|t" \
+expect_value "primeira versão v1.0.0, ativa" "v1.0.0|true" \
     "SELECT version || '|' || is_active FROM conduit.semantic_versions WHERE name = 'st_orders'"
 expect_match "redeploy idêntico não cria versão" 'idêntic' "$(deploy_orders)"
 expect_value "continua uma versão" "v1.0.0" "$(model_versions st_orders)"
@@ -203,19 +204,22 @@ expect_error "ratio sem denominador é recusada" 'métrica "st_bad": ratio exige
 expect_error "filtro de métrica com dimensão inexistente é recusado" 'métrica "st_bad": filter: "regiao" não é dimensão nem entidade do modelo "st_orders"' \
     "CALL conduit.deploy_semantic(conduit.metric('st_bad', measure => 'revenue', filter => 'regiao = ''sul'''))"
 expect_error "modelo não pode remover medida usada por métrica" 'medida "revenue" é usada pela métrica "st_revenue"' \
-    "CALL conduit.deploy_semantic(jsonb_set($(orders_model), '{measures}', ($(orders_model))->'measures' - 'revenue'))"
+    "CALL conduit.deploy_semantic(jsonb_set($(orders_model), '{measures}', (($(orders_model))->'measures') - 'revenue'))"
 expect_ok "mudar o filtro de uma métrica é MINOR" \
     "CALL conduit.deploy_semantic(conduit.metric('st_web_revenue', measure => 'revenue', filter => 'channel IN (''web'')'))"
 expect_value "métrica versionada por conta própria" "v1.0.0,v1.1.0" \
     "SELECT string_agg(version, ',' ORDER BY version_id) FROM conduit.semantic_versions WHERE kind = 'metric' AND name = 'st_web_revenue'"
 
-expect_ok "modelo de clientes (grão mensal)" \
+expect_ok "modelos de clientes (grão mensal) e de segmentos (sobre uma view, sem tempo)" \
     "CALL conduit.deploy_semantic(jsonb_build_array(
         conduit.semantic_model('st_customers', 'st.customers',
             entities => '{\"customer\": {\"type\": \"primary\", \"expr\": \"customer_id\"}}',
             dimensions => '{\"segment\": {}, \"signup_month\": {\"type\": \"time\", \"grain\": \"month\"}}',
             measures => '{\"customer_count\": {\"agg\": \"count\"}}'),
-        conduit.metric('st_customer_count', measure => 'customer_count')))"
+        conduit.metric('st_customer_count', measure => 'customer_count'),
+        conduit.semantic_model('st_segments', 'st.segments',
+            entities => '{\"segment\": \"primary\"}', measures => '{\"segment_rows\": {\"agg\": \"count\"}}'),
+        conduit.metric('st_segment_count', measure => 'segment_rows')))"
 expect_error "a mesma entidade primary em dois modelos é ambígua" 'entidade "order" já é primary no modelo "st_orders"' \
     "CALL conduit.deploy_semantic(conduit.semantic_model('st_dup', 'st.orders',
         entities => '{\"order\": {\"type\": \"primary\", \"expr\": \"order_id\"}}'))"
@@ -273,7 +277,7 @@ same "where com OR, parênteses, IN, IS NULL, NOT, LIKE e metric_time" \
        AND ordered_at >= '2024-01-10' AND ordered_at < '2024-01-20'
      GROUP BY 1" \
     "SELECT * FROM conduit.metrics_rows(ARRAY['st_revenue'], ARRAY['channel'],
-         'channel is null or (status in (''PAID'', ''PENDING'') and not is_gift = true and status like ''P%'')
+         '(channel is null or (status in (''PAID'', ''PENDING'') and not is_gift = true and status like ''P%''))
           AND metric_time >= ''2024-01-10'' AND metric_time < ''2024-01-20''') AS r(c TEXT, r NUMERIC)"
 same "where com BETWEEN e número" \
     "SELECT sum(amount) FROM st.orders WHERE customer_id BETWEEN 2 AND 4 AND customer_id <> 3" \
@@ -325,8 +329,8 @@ expect_error "grão inválido" 'grain "year" inválido' \
     "SELECT conduit.metrics(ARRAY['st_revenue'], ARRAY['metric_time'], NULL, 'year')"
 expect_error "grão mais fino que o da dimensão" 'dimensão "signup_month" tem grão month; a consulta pede day' \
     "SELECT conduit.metrics(ARRAY['st_customer_count'], ARRAY['signup_month'])"
-expect_error "metric_time sem dimensão de tempo no modelo" 'medida "customer_count" não tem dimensão de tempo de agregação' \
-    "SELECT conduit.metrics(ARRAY['st_customer_count'], ARRAY['metric_time'])"
+expect_error "metric_time sem dimensão de tempo no modelo" 'medida "segment_rows" não tem dimensão de tempo de agregação' \
+    "SELECT conduit.metrics(ARRAY['st_segment_count'], ARRAY['metric_time'])"
 expect_error "fill_gaps exige metric_time" 'fill_gaps exige metric_time em group_by' \
     "SELECT conduit.metrics(ARRAY['st_revenue'], ARRAY['channel'], fill_gaps => TRUE)"
 expect_error "where: ; é recusado" "where: caractere inesperado" \
