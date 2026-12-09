@@ -117,6 +117,27 @@ check "diagnose markdown marca a seção parcial" "parcial nesta réplica" \
 check_eq "version_performance na réplica UNLOGGED" "1|100.0" \
     "$($P_STB -c "SELECT runs || '|' || success_rate FROM conduit.version_performance('rp_dag')" 2>&1)"
 
+# #138: as leituras que dependem do estado vivo ficam indisponíveis aqui, com o erro do
+# PostgreSQL (servi-las pelos cubos custaria no primário); diagnose as lista em
+# node.unavailable_sections. As funções sobre a fato e os cubos respondem.
+# Linhas inteiras (x::TEXT): com count(*), o planejador remove o LEFT JOIN das anomalias de
+# report e a consulta passa sem ler v_task_health
+for q in "SELECT x::TEXT FROM conduit.runs x" "SELECT x::TEXT FROM conduit.report('rp_dag') x" \
+         "SELECT x::TEXT FROM conduit.anomalies('rp_dag') x" "SELECT x::TEXT FROM conduit.run_profile('rp_dag') x" \
+         "SELECT x::TEXT FROM conduit.concurrency('rp_dag') x" "SELECT x::TEXT FROM conduit.audit_trail('rp_dag') x"; do
+    check "indisponível na réplica UNLOGGED: $q" "cannot access temporary or unlogged relations during recovery" \
+        "$($P_STB -c "$q" 2>&1)"
+done
+check_eq "run_facts (cubo de run) traz as runs carregadas, com as tasks" "SUCCESS|1" \
+    "$($P_STB -c "SELECT status || '|' || tasks_total FROM conduit.run_facts('rp_dag')" 2>&1)"
+check_eq "executions, health e throughput respondem na réplica UNLOGGED" "1|1|1" \
+    "$($P_STB -c "SELECT (SELECT count(*) FROM conduit.executions('rp_dag')) || '|' || (SELECT count(*) FROM conduit.health('rp_dag'))
+                         || '|' || (SELECT count(*) FROM conduit.throughput('rp_dag'))" 2>&1)"
+check_eq "diagnose: task_performance parcial; report, run_profile, concurrency, audit_trail e anomalies indisponíveis" \
+    '["task_performance"]|["report", "run_profile", "concurrency", "audit_trail", "anomalies"]' \
+    "$($P_STB -c "SELECT (d#>>'{node,partial_sections}') || '|' || (d#>>'{node,unavailable_sections}')
+                  FROM conduit.diagnose('rp_dag') d" 2>&1)"
+
 check "mermaid (sem tabelas temporárias)" "graph LR" "$($P_STB -c "SELECT conduit.mermaid('rp_dag')" 2>&1)"
 check "mermaid com linhagem" "rp_out" "$($P_STB -c "SELECT dag_engine.fn_dag_to_mermaid('rp_dag', NULL, false, true, false)" 2>&1)"
 
