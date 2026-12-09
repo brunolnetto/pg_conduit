@@ -1687,7 +1687,10 @@ BEGIN
         (21, 'run_facts',           'Fatos por run',                            NULL,   -- #91
              ARRAY['dag_name','run_date','version','run_type','status','trigger_source','origin','wall_ms',
                    'tasks_wall_ms','work_ms','avg_parallelism','critical_path_ms','queue_ms','tasks_total',
-                   'tasks_failed','retries'])
+                   'tasks_failed','retries']),
+        (22, 'dora',                'Métricas DORA',                            NULL,   -- #93
+             ARRAY['dag_name','deployments','deploys_per_week','lead_time_median_ms','changes_evaluated',
+                   'changes_failed','change_failure_rate','incidents','incidents_open','time_to_restore_median_ms'])
     ) s(ord, section, title, src, cols);
 END;
 $$;
@@ -1764,7 +1767,9 @@ BEGIN
         -- Cubo de run (#91): as 30 runs mais recentes da família
         'run_facts',           (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.run_date, x.run_id), '[]')
                                 FROM (SELECT * FROM conduit.run_facts(v_dag) r
-                                      ORDER BY r.run_date DESC, r.run_id DESC LIMIT 30) x))
+                                      ORDER BY r.run_date DESC, r.run_id DESC LIMIT 30) x),
+        -- Métricas DORA (#93): os últimos dag_engine.analytics_window_days dias, por DAG da família
+        'dora',                (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.dora(v_dag) x))
     INTO v_doc;
     RETURN v_doc;
 END;
@@ -1914,7 +1919,7 @@ ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN
 COMMENT ON SCHEMA conduit IS
     'API pública do pg_conduit (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
     'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check(). '
-    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), version_impact(), concurrency(), audit_trail(), throughput(), reliability(), health_history(), anomalies(), alerts(), check_alerts(), schedules(), diagnose(), executions(), quality(). '
+    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), version_impact(), concurrency(), audit_trail(), throughput(), reliability(), health_history(), anomalies(), alerts(), check_alerts(), schedules(), diagnose(), executions(), quality(), run_facts(), occupancy(), changes(), incidents(), dora(). '
     'Data contracts: contracts, contract_results, check_contract().';
 COMMENT ON SCHEMA dag_engine IS
     'Interno do pg_conduit: metadados, execução e versionamento. Use o schema conduit; '
@@ -2045,7 +2050,7 @@ COMMENT ON FUNCTION conduit.health_history(TEXT) IS
 COMMENT ON FUNCTION conduit.anomalies(TEXT) IS
     'Duração fora do normal (z-score), volume fora do normal e incidentes classificados pela topologia.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT) IS
-    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, version_impact, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, remote_dags, mermaid, quality.';
+    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, version_impact, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, remote_dags, mermaid, quality, run_facts, dora.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT, TEXT) IS
     'O diagnóstico como texto: format ''json'' (indentado) ou ''markdown'' (uma tabela por seção e o Mermaid num bloco).';
 COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS

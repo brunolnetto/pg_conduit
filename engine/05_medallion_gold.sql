@@ -807,6 +807,7 @@ BEGIN
     CALL dag_medallion.proc_populate_dim_dependency_edge();       -- dim_dependency_edge Silver
     CALL dag_medallion.proc_refresh_gold_views();                -- refresh das mat views gold
     CALL dag_medallion.proc_upsert_occupancy_cube();             -- cubo de ocupação (#94): só os minutos novos
+    CALL dag_medallion.proc_upsert_incident_cube();              -- cubo de incidentes (#93): só os novos e os abertos
 END;
 $$;
 

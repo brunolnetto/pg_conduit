@@ -1083,12 +1083,16 @@ BEGIN
     DELETE FROM dag_medallion.gold_execution_cube         WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.gold_quality_cube           WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.gold_run_cube               WHERE run_id = v_run_id;   -- #91
+    -- #93: os incidentes cuja recuperação pode depender da run são recalculados no fim
+    DELETE FROM dag_medallion.gold_incident_cube          WHERE dag_name = p_dag_name
+        AND (recovered_at IS NULL OR recovered_at >= COALESCE((SELECT start_ts FROM dag_engine.dag_runs WHERE run_id = v_run_id), '-infinity'));
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.dim_run                     WHERE run_id = v_run_id;
 
     DELETE FROM dag_engine.state_transitions WHERE run_id = v_run_id;
     DELETE FROM dag_engine.task_instances     WHERE run_id = v_run_id;
     DELETE FROM dag_engine.dag_runs           WHERE run_id = v_run_id;
+    CALL dag_medallion.proc_upsert_incident_cube(p_dag_name);   -- #93
 
     IF p_verbose THEN RAISE NOTICE '🗑️ Run de % limpada. Pronto para re-execução.', p_date; END IF;
 END;
@@ -1131,6 +1135,8 @@ BEGIN
     DELETE FROM dag_medallion.gold_quality_cube           WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.gold_occupancy_cube         WHERE dag_name = p_dag_name;
     DELETE FROM dag_medallion.gold_run_cube               WHERE run_id = ANY(v_runs);   -- #91
+    DELETE FROM dag_medallion.gold_change_cube            WHERE dag_name = p_dag_name;  -- #93
+    DELETE FROM dag_medallion.gold_incident_cube          WHERE dag_name = p_dag_name;  -- #93
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.dim_run                     WHERE dag_name = p_dag_name;
     DELETE FROM dag_medallion.dim_dependency_edge         WHERE dag_name = p_dag_name;

@@ -109,12 +109,12 @@ INC="SELECT string_agg(concat_ws(':', to_char(opened_at, 'MM-DD HH24:MI'), alert
                                  alert_types, COALESCE(to_char(recovered_at, 'MM-DD HH24:MI'), '-'),
                                  COALESCE(time_to_recover_ms::BIGINT::TEXT, '-'), is_open), ',' ORDER BY opened_at)"
 expect_value "do primeiro alerta à primeira run saudável iniciada depois dele; alertas no meio entram no mesmo incidente" \
-    "01-03 09:06:HEALTH_DEGRADED:b:v1.1.0:2:{HEALTH_DEGRADED,SLA_BREACH}:01-03 10:20:4440000:false,01-05 12:00:HEALTH_DEGRADED:b:v2.0.0:1:{HEALTH_DEGRADED}:-:-:true" \
+    "01-03 09:06:HEALTH_DEGRADED:b:v1.1.0:2:{HEALTH_DEGRADED,SLA_BREACH}:01-03 10:20:4440000:f,01-05 12:00:HEALTH_DEGRADED:b:v2.0.0:1:{HEALTH_DEGRADED}:-:-:t" \
     "$INC FROM dag_medallion.gold_incident_cube WHERE dag_name = 'dr_ops'"
 expect_value "a run de recuperação é R3, não a que já rodava quando o alerta disparou" "2023-01-03" \
     "SELECT r.run_date FROM dag_medallion.gold_incident_cube c JOIN dag_engine.dag_runs r ON r.run_id = c.recovery_run_id
      WHERE c.dag_name = 'dr_ops'"
-expect_value "cada DAG tem os seus incidentes; sem versão publicada até o alerta, sem versão" "01-03 09:10:HEALTH_DEGRADED:x:-:1:{HEALTH_DEGRADED}:-:-:true" \
+expect_value "cada DAG tem os seus incidentes; sem versão publicada até o alerta, sem versão" "01-03 09:10:HEALTH_DEGRADED:x:-:1:{HEALTH_DEGRADED}:-:-:t" \
     "$INC FROM dag_medallion.gold_incident_cube WHERE dag_name = 'dr_other'"
 expect_value "dimensões de data" "2023-01-03:2:2023-01-01" \
     "SELECT opened_date || ':' || day_of_week || ':' || month FROM dag_medallion.gold_incident_cube
@@ -122,7 +122,7 @@ expect_value "dimensões de data" "2023-01-03:2:2023-01-01" \
 
 section "API: conduit.changes e conduit.incidents"
 expect_value "por versão: primeira run bem-sucedida, lead time e falha nas N primeiras runs" \
-    "v1.0.0:4200000:1:0:false,v1.1.0:6000000:3:1:true,v2.0.0:3660000:3:0:false" \
+    "v1.0.0:4200000:1:0:f,v1.1.0:6000000:3:1:t,v2.0.0:3660000:3:0:f" \
     "SELECT string_agg(concat_ws(':', version, lead_time_ms::BIGINT, first_runs, first_runs_failed, change_failed), ','
                        ORDER BY version_id)
      FROM conduit.changes('dr_ops')"
