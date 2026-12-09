@@ -4,8 +4,8 @@
 -- Telemetria do motor declarada na camada semântica (#98, parte da #71): os cubos e
 -- as fontes das funções por DAG viram modelos semânticos, e sucesso, retry, p50/p95,
 -- wall, paralelismo, aprovação de contratos e DORA passam a ter uma definição única,
--- como métricas. conduit.task_performance, version_impact, reliability e dora
--- consultam essas métricas (dag_semantic.fn_engine_metrics) em vez de views escritas à
+-- como métricas. conduit.task_performance, version_impact, reliability, dora e health
+-- (#125) consultam essas métricas (dag_semantic.fn_engine_metrics) em vez de views escritas à
 -- mão: redefinir uma métrica muda o resultado de todas as funções que a usam.
 --
 -- Nomes: modelos, métricas, medidas e entidades do motor começam por engine_, prefixo
@@ -33,7 +33,8 @@
 --   engine_task_runs       run × task lógica: do cubo de execução se a run já está nele,
 --                          de task_instances se não (is_open). A única fonte do wall da
 --                          task: task_performance vê as duas, version_impact só as fechadas.
---   engine_executions      sucesso, p95, fila e chunks de version_impact
+--   engine_executions      sucesso, p95, fila e chunks de version_impact; execuções,
+--                          sucesso, retry, p50, p95 e desvio padrão de health (#125)
 --   engine_runs            runs e taxa de sucesso de reliability: só as runs terminadas
 --                          (uma run em andamento não é uma run sem sucesso)
 --   engine_run_log         dag_engine.dag_runs (todas as runs, inclusive em andamento)
@@ -49,7 +50,9 @@
 -- de execução vem das execuções finais dele; a que ainda não está nele (em andamento, ou
 -- terminada e à espera da carga) vem de task_instances, com is_open (#126). Para a mesma
 -- run as duas dão o mesmo valor: a execução final do cubo é a linha de task_instances.
-CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_runs AS
+-- A parte do cubo é uma view própria (#133): numa réplica com o estado transitório
+-- UNLOGGED, as consultas do motor leem só ela (dag_semantic.fn_engine_durable_sql).
+CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_runs_closed AS
 SELECT c.run_id, c.dag_name::TEXT AS dag_name, c.version_id, c.run_date, c.run_type::TEXT AS run_type,
        c.logical_task_name::TEXT                                     AS task_name,
        count(*)::INT                                                 AS pieces,
@@ -59,7 +62,10 @@ SELECT c.run_id, c.dag_name::TEXT AS dag_name, c.version_id, c.run_date, c.run_t
        FALSE                                                         AS is_open
 FROM dag_medallion.gold_execution_cube c
 WHERE c.is_final_attempt
-GROUP BY c.run_id, c.dag_name, c.version_id, c.run_date, c.run_type, c.logical_task_name
+GROUP BY c.run_id, c.dag_name, c.version_id, c.run_date, c.run_type, c.logical_task_name;
+
+CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_runs AS
+SELECT * FROM dag_semantic.vw_engine_task_runs_closed
 UNION ALL
 SELECT r.run_id, r.dag_name::TEXT AS dag_name, r.version_id, r.run_date, r.run_type::TEXT AS run_type,
        COALESCE(ti.parent_task, ti.task_name)::TEXT                    AS task_name,
@@ -117,7 +123,13 @@ BEGIN
                         "engine_exec_rows": {"agg": "sum", "expr": "rows_processed"},
                         "engine_exec_final_tasks": {"agg": "count_distinct", "expr": "CASE WHEN is_final_attempt THEN task_name END"},
                         "engine_exec_ok_queue_avg": {"agg": "avg",
-                                                     "expr": "CASE WHEN is_final_attempt AND outcome = ''SUCCESS'' THEN queue_wait_ms END"}}',
+                                                     "expr": "CASE WHEN is_final_attempt AND outcome = ''SUCCESS'' THEN queue_wait_ms END"},
+                        "engine_exec_final_p50": {"agg": "percentile", "p": 0.5,
+                                                  "expr": "CASE WHEN is_final_attempt THEN duration_ms END"},
+                        "engine_exec_final_p95": {"agg": "percentile", "p": 0.95,
+                                                  "expr": "CASE WHEN is_final_attempt THEN duration_ms END"},
+                        "engine_exec_final_stddev": {"agg": "stddev",
+                                                     "expr": "CASE WHEN is_final_attempt THEN duration_ms END"}}',
         description => 'Telemetria do motor: cubo de execução (dag_medallion.gold_execution_cube), uma linha por run × task × tentativa.'),
     conduit.metric('engine_executions', measure => 'engine_exec_final',
         description => 'Execuções (tentativa final de cada task em cada run).'),
@@ -141,6 +153,13 @@ BEGIN
         description => 'Tasks físicas (chunks) distintas executadas.'),
     conduit.metric('engine_execution_queue_wait_ms', measure => 'engine_exec_ok_queue_avg',
         description => 'Espera média na fila das execuções bem-sucedidas (ms).'),
+    -- Duração de todas as execuções finais, inclusive as que falharam (conduit.health, #125)
+    conduit.metric('engine_execution_duration_p50_ms', measure => 'engine_exec_final_p50',
+        description => 'Mediana da duração das execuções, inclusive as que falharam (ms).'),
+    conduit.metric('engine_execution_duration_p95_ms', measure => 'engine_exec_final_p95',
+        description => 'p95 da duração das execuções, inclusive as que falharam (ms).'),
+    conduit.metric('engine_execution_duration_stddev_ms', measure => 'engine_exec_final_stddev',
+        description => 'Desvio padrão amostral (stddev) da duração das execuções, inclusive as que falharam (ms); NULL com menos de duas.'),
 
     -- Cubo de run (#91)
     conduit.semantic_model('engine_runs', 'dag_medallion.gold_run_cube',
@@ -388,7 +407,8 @@ $$;
 -- Itens do usuário que deixam de compilar com as definições do motor p_engine (o spec,
 -- antes de normalizar): métricas (simple, ratio, derived, cumulative) e consultas salvas
 -- validadas contra o catálogo que a carga vai criar (os modelos e métricas ativos do
--- usuário e as definições do motor de p_engine). Uma métrica que cai tira do catálogo as
+-- usuário e as definições do motor de p_engine); só as que dependem de uma definição do
+-- motor que muda ou sai (fn_sem_affected, #128). Uma métrica que cai tira do catálogo as
 -- que dependem dela. Cada item que cai é desativado (o histórico fica; a materialização
 -- da consulta salva é apagada), com WARNING e um alerta SEMANTIC_DEACTIVATED (alert_log
 -- e pg_notify em dag_alerts) com o motivo. Para voltar, o usuário publica uma versão
@@ -400,8 +420,22 @@ DECLARE
     v_out     JSONB := '[]';
     v_more    BOOLEAN := TRUE;
     v_payload JSONB;
+    v_changes JSONB;
     r         RECORD;
 BEGIN
+    -- O que muda no motor (#128): só os itens do usuário que dependem disso são revalidados
+    WITH n AS (SELECT dag_semantic.fn_normalize_semantic(e) AS spec FROM jsonb_array_elements(p_engine) e)
+    SELECT COALESCE(jsonb_agg(x), '[]') INTO v_changes FROM (
+        SELECT jsonb_build_object('kind', n.spec->>'kind', 'name', n.spec->>'name', 'old', sv.spec, 'new', n.spec) AS x
+        FROM n LEFT JOIN dag_semantic.semantic_versions sv
+               ON sv.is_active AND sv.kind = n.spec->>'kind' AND sv.name = n.spec->>'name'
+        WHERE sv.spec IS DISTINCT FROM n.spec
+        UNION ALL
+        SELECT jsonb_build_object('kind', sv.kind, 'name', sv.name, 'old', sv.spec, 'new', NULL)
+        FROM dag_semantic.semantic_versions sv
+        WHERE sv.is_active AND sv.kind IN ('semantic_model', 'metric') AND dag_semantic.fn_is_engine_name(sv.name)
+          AND NOT EXISTS (SELECT 1 FROM n WHERE n.spec->>'kind' = sv.kind AND n.spec->>'name' = sv.name)) c;
+
     SELECT jsonb_build_object(
         'models',  COALESCE(jsonb_object_agg(d.name, d.spec) FILTER (WHERE d.kind = 'semantic_model'), '{}'),
         'metrics', COALESCE(jsonb_object_agg(d.name, d.spec) FILTER (WHERE d.kind = 'metric'), '{}'))
@@ -417,6 +451,7 @@ BEGIN
         FOR r IN SELECT sv.name, sv.version_tag, sv.spec FROM dag_semantic.semantic_versions sv
                  WHERE sv.is_active AND sv.kind = 'metric' AND NOT dag_semantic.fn_is_engine_name(sv.name)
                    AND v_cat->'metrics' ? sv.name
+                   AND dag_semantic.fn_sem_affected(v_cat, dag_semantic.fn_sem_deps(v_cat, ARRAY[sv.name], NULL, NULL), v_changes)
                  ORDER BY (sv.spec->>'type' = 'derived'), sv.name LOOP
             BEGIN
                 PERFORM dag_semantic.fn_validate_metric(r.spec, v_cat);
@@ -429,6 +464,8 @@ BEGIN
     END LOOP;
     FOR r IN SELECT sv.name, sv.version_tag, sv.spec FROM dag_semantic.semantic_versions sv
              WHERE sv.is_active AND sv.kind = 'saved_query' ORDER BY sv.name LOOP
+        CONTINUE WHEN NOT dag_semantic.fn_sem_affected(v_cat, dag_semantic.fn_sem_deps(v_cat,
+            dag_semantic.fn_sq_names(r.spec->'metrics'), dag_semantic.fn_sq_names(r.spec->'group_by'), r.spec->>'where'), v_changes);
         BEGIN
             PERFORM dag_semantic.fn_metrics_sql_cat(v_cat,
                 dag_semantic.fn_sq_names(r.spec->'metrics'), dag_semantic.fn_sq_names(r.spec->'group_by'),
@@ -561,7 +598,12 @@ INSERT INTO dag_semantic.engine_queries AS q (name, metrics, group_by, "where", 
            'engine_incidents', 'engine_incidents_recovered', 'engine_incidents_open',
            'engine_time_to_restore_median_ms', 'engine_time_to_restore_avg_ms'],
      ARRAY['dag_name'], 'metric_time >= ''{{from}}'' AND metric_time < ''{{to}}''', 'day',
-     'conduit.dora', ARRAY['TEXT'] || array_fill('NUMERIC'::TEXT, ARRAY[11]))
+     'conduit.dora', ARRAY['TEXT'] || array_fill('NUMERIC'::TEXT, ARRAY[11])),
+    ('health',
+     ARRAY['engine_executions', 'engine_execution_success_rate', 'engine_execution_retry_rate',
+           'engine_execution_duration_p50_ms', 'engine_execution_duration_p95_ms', 'engine_execution_duration_stddev_ms'],
+     ARRAY['dag_name', 'task_name'], 'is_final_attempt = TRUE', 'day',
+     'conduit.health', ARRAY['TEXT', 'TEXT'] || array_fill('NUMERIC'::TEXT, ARRAY[6]))
 ON CONFLICT (name) DO UPDATE SET metrics = EXCLUDED.metrics, group_by = EXCLUDED.group_by, "where" = EXCLUDED."where",
                                  grain = EXCLUDED.grain, consumer = EXCLUDED.consumer, types = EXCLUDED.types,
                                  catalog_state = NULL, sql = NULL
@@ -618,9 +660,24 @@ BEGIN
 END;
 $$;
 
+-- Réplica com o estado transitório UNLOGGED (#133): o PostgreSQL recusa já no planejamento
+-- uma consulta que referencie tabela UNLOGGED durante a recuperação, mesmo que um filtro
+-- (is_open = FALSE) descarte aquele ramo. Esta forma da consulta troca cada fonte que tem
+-- uma parte viva pela parte durável dela, e o texto da consulta deixa de citar
+-- task_instances: vw_engine_task_runs → vw_engine_task_runs_closed (só o cubo de execução).
+-- A consulta com is_open = FALSE (version_impact) dá o mesmo resultado nas duas formas; a
+-- que vê as runs abertas (task_performance) perde só as que ainda não estão no cubo.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_engine_durable_sql(p_sql TEXT)
+RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    RETURN regexp_replace(p_sql, '\mdag_semantic\.vw_engine_task_runs\M(?!_)', 'dag_semantic.vw_engine_task_runs_closed', 'g');
+END;
+$$;
+
 -- Recompila as consultas geradas para outro conjunto de versões, verificando o tipo de
--- cada coluna. Chamada no fim de todo deploy semântico (fn_deploy_semantic, engine/16) e
--- na instalação: uma definição que mude um tipo declarado desfaz o deploy inteiro.
+-- cada coluna. Chamada no fim de todo deploy semântico (fn_engine_queries_after_deploy,
+-- que antes marca em dia as não afetadas) e na instalação: uma definição que mude um
+-- tipo declarado desfaz o deploy inteiro.
 CREATE OR REPLACE FUNCTION dag_semantic.fn_compile_engine_queries()
 RETURNS INT LANGUAGE plpgsql AS $$
 DECLARE
@@ -632,11 +689,33 @@ BEGIN
     FOR q IN SELECT * FROM dag_semantic.engine_queries e WHERE e.catalog_state IS DISTINCT FROM v_state ORDER BY e.name LOOP
         v_sql := dag_semantic.fn_engine_query_compile(q);
         PERFORM dag_semantic.fn_check_engine_query_types(q, v_sql);
+        IF dag_semantic.fn_engine_durable_sql(v_sql) <> v_sql THEN   -- a forma da réplica UNLOGGED (#133)
+            PERFORM dag_semantic.fn_check_engine_query_types(q, dag_semantic.fn_engine_durable_sql(v_sql));
+        END IF;
         UPDATE dag_semantic.engine_queries e SET sql = v_sql, catalog_state = v_state, compiled_at = clock_timestamp()
         WHERE e.name = q.name;
         v_n := v_n + 1;
     END LOOP;
     RETURN v_n;
+END;
+$$;
+
+-- Fim de todo deploy semântico (fn_deploy_semantic, engine/16; #128): só as consultas
+-- afetadas pelas mudanças p_changes (fn_sem_affected) são recompiladas. As demais, que
+-- estavam em dia com as versões ativas de antes do deploy (p_prev_state), geram o mesmo
+-- SQL: só passam a valer para as versões de agora. Uma consulta que já estava
+-- desatualizada (versões mudadas por fora do deploy) é recompilada. Devolve quantas.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_engine_queries_after_deploy(p_changes JSONB, p_prev_state TEXT)
+RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE
+    v_state TEXT  := dag_semantic.fn_semantic_state();
+    v_cat   JSONB := dag_semantic.fn_sem_catalog();
+BEGIN
+    UPDATE dag_semantic.engine_queries q SET catalog_state = v_state
+    WHERE q.catalog_state = p_prev_state AND q.sql IS NOT NULL
+      AND NOT dag_semantic.fn_sem_affected(v_cat, dag_semantic.fn_sem_deps(v_cat, q.metrics, q.group_by,
+              'dag_name IN (''{{dags}}'')' || COALESCE(' AND (' || q."where" || ')', '')), p_changes);
+    RETURN dag_semantic.fn_compile_engine_queries();
 END;
 $$;
 
@@ -660,6 +739,9 @@ BEGIN
     END IF;
     v_sql := CASE WHEN v_q.catalog_state = dag_semantic.fn_semantic_state() THEN v_q.sql
                   ELSE dag_semantic.fn_engine_query_compile(v_q) END;
+    IF NOT dag_engine.fn_live_state_readable() THEN   -- réplica com o estado UNLOGGED (#133)
+        v_sql := dag_semantic.fn_engine_durable_sql(v_sql);
+    END IF;
     v_sql := replace(v_sql, quote_literal('{{dags}}'), (SELECT string_agg(quote_literal(d), ', ') FROM unnest(p_dags) d));
     FOR p IN SELECT e.key, e.value FROM jsonb_each_text(p_params) e LOOP
         v_sql := replace(v_sql, quote_literal('{{' || p.key || '}}'), quote_nullable(p.value));
@@ -689,10 +771,14 @@ $$;
 -- lógica (#55), todas as runs (as fechadas do cubo de execução e as em andamento de
 -- task_instances, #126): wall (engine_task_wall_ms, engine_task_wall_median_ms) e
 -- trabalho (engine_task_work_ms) das runs em que todos os pedaços terminaram em SUCCESS.
+-- Numa réplica com o estado transitório UNLOGGED (#133), só as runs já carregadas no cubo
+-- (a em andamento, ou terminada à espera da carga, fica de fora), com um NOTICE.
+-- Mesmas colunas de antes; conduit.diagnose lista a seção em node.partial_sections.
 CREATE OR REPLACE FUNCTION conduit.task_performance(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, task_name TEXT, version TEXT, chunks INT, runs BIGINT,
                avg_wall_ms NUMERIC, median_wall_ms NUMERIC, avg_work_ms NUMERIC)
 LANGUAGE sql STABLE AS $$
+    SELECT dag_engine.fn_notice_cube_only('conduit.task_performance');
     SELECT m.dag_name, m.task_name, v.version_tag::TEXT, m.chunks, m.runs::BIGINT,
            round(m.wall, 1), round(m.wall_median, 1), round(m.work, 1)
     FROM dag_semantic.fn_engine_metrics(task_performance.dag_name, FALSE, 'task_performance')
@@ -847,16 +933,62 @@ LANGUAGE sql STABLE AS $$
     ORDER BY fam.depth, fam.dag_name;
 $$;
 
+-- Saúde por task física ativa do DAG e dos que ele dispara (#125; era a view
+-- dag_medallion.gold_pipeline_health, que continua para os relatórios), das execuções
+-- finais do cubo de execução: execuções (engine_executions), sucesso e retry
+-- (engine_execution_success_rate, engine_execution_retry_rate), p50, p95 e desvio padrão
+-- amostral da duração (engine_execution_duration_*_ms, todas as execuções finais). Os
+-- arredondamentos (2 casas, antes do score), o score composto e o rótulo são os de antes:
+--   score = (sucesso × 0,6 + (100 − retry) × 0,2 + estabilidade) × min(execuções / 10, 1)
+--   estabilidade = 20 se o desvio ≤ p50/2 (ou NULL: uma execução só), senão
+--                  20 / (1 + (desvio − p50/2) / p50)
+CREATE OR REPLACE FUNCTION conduit.health(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, task_name TEXT, total_runs BIGINT, success_rate NUMERIC, retry_rate NUMERIC,
+               p50_ms NUMERIC, p95_ms NUMERIC, health_score NUMERIC, health_label TEXT)
+LANGUAGE sql STABLE AS $$
+    WITH m AS (
+        SELECT m.dag_name, m.task_name, m.n::BIGINT AS total_runs, round(m.ok, 2) AS success_rate,
+               round(m.retry, 2) AS retry_rate, round(m.p50, 2) AS p50_ms, round(m.p95, 2) AS p95_ms,
+               round(m.sd, 2) AS stddev_ms
+        FROM dag_semantic.fn_engine_metrics(health.dag_name, TRUE, 'health')
+             AS m(dag_name TEXT, task_name TEXT, n NUMERIC, ok NUMERIC, retry NUMERIC, p50 NUMERIC, p95 NUMERIC, sd NUMERIC)
+    ),
+    scored AS (
+        SELECT m.*,
+               round(
+                   ( (m.success_rate * 0.60)
+                     + ((100 - m.retry_rate) * 0.20)
+                     + CASE WHEN COALESCE(m.stddev_ms, 0) > (m.p50_ms * 0.5)
+                            THEN (100 * 0.20 / (1 + (m.stddev_ms - (m.p50_ms * 0.5)) / NULLIF(m.p50_ms, 0)))
+                            ELSE 20.00 END
+                   ) * CASE WHEN m.total_runs < 10 THEN (m.total_runs::NUMERIC / 10) ELSE 1.0 END
+               , 2) AS health_score
+        FROM m
+    )
+    SELECT ft.dag_name, s.task_name, s.total_runs, s.success_rate, s.retry_rate, s.p50_ms, s.p95_ms, s.health_score,
+           CASE WHEN s.total_runs < 10    THEN '🔵 CALIBRANDO'
+                WHEN s.health_score >= 95 THEN '🟢 SAUDÁVEL'
+                WHEN s.health_score >= 70 THEN '🟡 ATENÇÃO'
+                ELSE                           '🔴 CRÍTICO' END
+    FROM dag_engine.fn_dag_family_tasks(health.dag_name) ft
+    JOIN scored s ON s.dag_name = ft.dag_name AND s.task_name = ft.task_name
+    ORDER BY ft.dag_name, s.health_score, s.task_name;
+$$;
+
 COMMENT ON VIEW dag_semantic.vw_engine_task_runs IS
     'Run × task lógica (chunks somados): pedaços, todos em SUCCESS, wall e trabalho; do cubo de execução, ou de '
     'task_instances se a run ainda não está nele (is_open). Fonte do modelo engine_task_runs (#98, #126).';
+COMMENT ON VIEW dag_semantic.vw_engine_task_runs_closed IS
+    'Parte de vw_engine_task_runs que vem do cubo de execução (runs fechadas, is_open = FALSE); a única lida numa '
+    'réplica com o estado transitório UNLOGGED (#133).';
 COMMENT ON VIEW dag_semantic.vw_engine_task_executions IS
     'Execução final de cada task em cada run, do cubo de execução, com DAG e versão da run. Fonte do modelo engine_task_executions (#98, #126).';
 COMMENT ON VIEW dag_semantic.vw_engine_task_run_execs IS
     'Run × task lógica das execuções finais (cubo de execução): wall, trabalho e todos em SUCCESS. Fonte do modelo engine_task_run_execs (#98).';
 COMMENT ON FUNCTION conduit.task_performance(TEXT) IS
     'Por task e versão, chunks somados na task lógica: wall (primeiro início → último fim) e trabalho (soma das durações), '
-    'das runs fechadas (cubo de execução) e das em andamento (task_instances). Métricas engine_task_* da camada semântica.';
+    'das runs fechadas (cubo de execução) e das em andamento (task_instances). Métricas engine_task_* da camada semântica. '
+    'Numa réplica com o estado transitório UNLOGGED, só as runs do cubo, com NOTICE (#133).';
 COMMENT ON FUNCTION conduit.version_impact(TEXT) IS
     'Por task e versão, contra a anterior: sucesso, wall da task lógica, p95, fila e sinal de impacto (só runs INCREMENTAL '
     'fechadas). Métricas engine_execution_* e engine_task_wall_ms da camada semântica.';
@@ -868,6 +1000,10 @@ COMMENT ON FUNCTION conduit.dora(TEXT, TIMESTAMP, TIMESTAMP) IS
     'os últimos dag_engine.analytics_window_days dias): deploys e deploys por semana, lead time (mediana e média), '
     'taxa de falha por mudança (alguma das N primeiras runs da versão falhou; GUC dag_engine.change_failure_runs) '
     'e tempo de recuperação dos incidentes (mediana e média). Métricas engine_* da camada semântica.';
+COMMENT ON FUNCTION conduit.health(TEXT) IS
+    'Saúde por task ativa do DAG (e dos DAGs que ele dispara): execuções, taxa de sucesso e de retry, p50/p95 e '
+    'health score (com o desvio padrão da duração) com rótulo, das execuções finais do cubo de execução. '
+    'Métricas engine_execution_* da camada semântica (#125).';
 COMMENT ON FUNCTION dag_semantic.fn_engine_semantic_spec() IS
     'Modelos e métricas engine_* da telemetria do motor (#98), na forma de conduit.deploy_semantic.';
 COMMENT ON FUNCTION dag_semantic.fn_install_engine_semantic() IS
@@ -888,7 +1024,14 @@ COMMENT ON FUNCTION dag_semantic.fn_engine_query_compile(dag_semantic.engine_que
 COMMENT ON FUNCTION dag_semantic.fn_compile_engine_queries() IS
     'Recompila as consultas de engine_queries geradas para outras versões ativas, verificando os tipos declarados; '
     'chamada no fim de todo deploy semântico.';
+COMMENT ON FUNCTION dag_semantic.fn_engine_queries_after_deploy(JSONB, TEXT) IS
+    'Fim do deploy semântico: recompila só as consultas de engine_queries afetadas pelas mudanças; as demais, em dia antes '
+    'do deploy, passam a valer para as versões ativas de agora (#128).';
 COMMENT ON FUNCTION dag_semantic.fn_engine_metrics_sql(TEXT[], TEXT, JSONB) IS
-    'SQL pronto de uma consulta de engine_queries para os DAGs dados, com os parâmetros como literais.';
+    'SQL pronto de uma consulta de engine_queries para os DAGs dados, com os parâmetros como literais; numa réplica '
+    'com o estado transitório UNLOGGED, na forma durável (fn_engine_durable_sql).';
+COMMENT ON FUNCTION dag_semantic.fn_engine_durable_sql(TEXT) IS
+    'Forma de uma consulta do motor sem as fontes vivas (vw_engine_task_runs → vw_engine_task_runs_closed): a que uma '
+    'réplica com o estado transitório UNLOGGED consegue planejar (#133).';
 COMMENT ON FUNCTION dag_semantic.fn_engine_metrics(TEXT, BOOLEAN, TEXT, JSONB) IS
     'Executa uma consulta de engine_queries para o DAG (p_family: e os DAGs que ele dispara); colunas: group_by e métricas.';

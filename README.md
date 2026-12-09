@@ -312,9 +312,9 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
 | `conduit.report(dag_name)` | on-call summary of the latest run: status, failures, retries, SLA breaches, anomalies |
 | `conduit.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly |
-| `conduit.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score and label |
+| `conduit.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score (with the standard deviation of the duration) and label, from the final executions in the execution cube (`engine_execution_*` metrics) |
 | `conduit.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
-| `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations); finished runs from the execution cube, runs in progress from the live task state |
+| `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations); finished runs from the execution cube, runs in progress from the live task state (on a replica with the transient state UNLOGGED, only the runs already in the cube, with a `NOTICE`) |
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
 | `conduit.executions(dag_name)` | the execution cube: one row per run × task × attempt, with version, date, topology, chunk, outcome, duration, queue wait, volume, SLA and metrics accumulated up to that run, see [Execution cube](#execution-cube) |
 | `conduit.run_facts(dag_name)` | the run cube: one row per run, with version, date, origin (`trigger_source`), milestones, wall, work, parallelism, critical path, queue, tasks by status, retries and volume, see [Run cube](#run-cube) |
@@ -562,10 +562,15 @@ MetricFlow; #71, phases 1 and 2). A semantic model binds a table or view to:
   `primary` in one model only), `unique` or `foreign`. `primary`/`unique` are checked
   against the data (or a single-column unique index) at deploy time;
 - **dimensions**: `categorical` (default) or `time`, with a minimum `grain` (`day`, `week`, `month`);
-- **measures**: `sum`, `count`, `count_distinct`, `avg`, `min`, `max`, `percentile` (`p`)
-  and `sum_boolean`, each with its time dimension of aggregation (`agg_time_dimension`:
-  the measure's, the model's, or the model's only time dimension). Measure names are unique
-  across models.
+- **measures**: `sum`, `count`, `count_distinct`, `avg`, `min`, `max`, `percentile` (`p`),
+  `stddev`, `stddev_pop` and `sum_boolean`, each with its time dimension of aggregation
+  (`agg_time_dimension`: the measure's, the model's, or the model's only time dimension).
+  Measure names are unique across models. `sum`, `avg`, `percentile`, `stddev` and
+  `stddev_pop` need a numeric `expr`. `stddev` is the sample standard deviation
+  (PostgreSQL's `stddev`/`stddev_samp`, the one `conduit.health` uses) and `stddev_pop` the
+  population one; as in PostgreSQL, both are `NULL` over no rows, and over one row `stddev`
+  is `NULL` and `stddev_pop` is 0. In a `cumulative` metric the deviation is computed over
+  the rows of the window.
 
 `expr` (default: the column with the item's name; `count` without `expr` counts rows) is
 either one word, a column, quoted for you, or a scalar SQL expression over one row, written
@@ -626,10 +631,22 @@ SELECT conduit.explain_metrics(ARRAY['web_revenue'], ARRAY['channel']);      -- 
   or its inputs, a `window` and a coarser `grain_to_date` are MINOR; a finer (or new, except
   `month`) `grain_to_date` and an input with `offset_window` where there was none (the
   metric now needs `metric_time`) are MAJOR. Within an array, derived metrics are deployed
-  after the metrics they use. A model cannot drop a measure an active metric uses; a model
-  deploy revalidates every active metric (a filter may use another model's dimension).
+  after the metrics they use. A model cannot drop a measure an active metric uses.
   `conduit.validate_semantic(spec)` runs the deploy and rolls it back; `conduit.diff_semantic`
   compares two versions.
+- **What a deploy revalidates.** Only what depends on the items that changed, not the whole
+  catalog (the engine alone has ~48 metrics): the items themselves; the active metrics that
+  use a changed model (its measures, the derived metrics over them, in a chain, and the
+  metrics whose `filter` uses a name reached through it by a join) or a changed metric
+  (derived metrics, checked at the end of the deploy, so a derived metric and its input can
+  change together in one array); the saved queries over them; and the engine's per-DAG
+  queries over them (`dag_semantic.engine_queries`; the others keep their SQL). A model
+  affects a name reached by a join when it defines the name (before or after the change:
+  removed, retyped, or a new candidate that makes the name ambiguous) or shares an entity
+  with the measure's model (it may be the middle of a two-join path). Every identifier in a
+  `"where"` or `filter` counts as a name used, keywords included, and anything that cannot
+  be resolved is always revalidated. The engine's reload does the same for the user's
+  metrics and saved queries.
 - **Query** (`metrics`, `group_by`, `"where"`, `grain` = `day`, `fill_gaps` = false): metrics
   of any models. `group_by` takes dimensions, entities and `metric_time` (each measure's time
   dimension, truncated to `grain`); time
@@ -724,9 +741,9 @@ percentiles, wall times and DORA figures are metrics. They are installed with th
 
 | Model | Source | Metrics (examples) |
 |---|---|---|
-| `engine_executions` | `gold_execution_cube` | `engine_executions`, `engine_execution_success_rate`, `engine_execution_retry_rate`, `engine_execution_p50_ms`, `engine_execution_p95_ms`, `engine_execution_queue_wait_ms`, `engine_execution_tasks`, `engine_rows_processed` (`conduit.version_impact`) |
+| `engine_executions` | `gold_execution_cube` | `engine_executions`, `engine_execution_success_rate`, `engine_execution_retry_rate`, `engine_execution_p50_ms`, `engine_execution_p95_ms`, `engine_execution_queue_wait_ms`, `engine_execution_tasks`, `engine_rows_processed` (`conduit.version_impact`); `engine_execution_duration_p50_ms`, `engine_execution_duration_p95_ms`, `engine_execution_duration_stddev_ms` (all final executions, failed ones included; `conduit.health`) |
 | `engine_runs` | `gold_run_cube` | `engine_run_count`, `engine_run_ok_count`, `engine_run_success_rate` (`conduit.reliability`), `engine_run_wall_ms`, `engine_run_wall_p95_ms`, `engine_run_parallelism`, `engine_run_critical_path_ms`, `engine_run_queue_ms` |
-| `engine_task_runs` | `dag_semantic.vw_engine_task_runs`: run × logical task, from `gold_execution_cube`, or from `task_instances` while the run is not in the cube yet (`is_open`) | `engine_task_chunks`, `engine_task_ok_runs`, `engine_task_wall_ms`, `engine_task_wall_median_ms`, `engine_task_work_ms` (`conduit.task_performance`; the wall of `conduit.version_impact`) |
+| `engine_task_runs` | `dag_semantic.vw_engine_task_runs`: run × logical task, from `gold_execution_cube` (`vw_engine_task_runs_closed`), or from `task_instances` while the run is not in the cube yet (`is_open`); on a replica with the transient state UNLOGGED, the engine queries read only `vw_engine_task_runs_closed` | `engine_task_chunks`, `engine_task_ok_runs`, `engine_task_wall_ms`, `engine_task_wall_median_ms`, `engine_task_work_ms` (`conduit.task_performance`; the wall of `conduit.version_impact`) |
 | `engine_run_log` | `dag_engine.dag_runs` (every run, in progress included) | measures only |
 | `engine_task_executions`, `engine_task_run_execs` | `dag_semantic.vw_engine_task_executions`, `vw_engine_task_run_execs` (over `gold_execution_cube`) | `engine_task_success_rate`, `engine_task_p95_ms`, `engine_task_queue_wait_ms`, `engine_task_exec_wall_ms` (kept for compatibility) |
 | `engine_quality` | `gold_quality_cube` | `engine_contract_checks`, `engine_contract_pass_rate`, `engine_contract_failing_rows` |
@@ -743,8 +760,9 @@ SELECT * FROM conduit.metrics_rows(ARRAY['engine_execution_p95_ms'], ARRAY['task
 ```
 
 - **The functions read the metrics.** `conduit.task_performance`, `version_impact`,
-  `reliability` and `dora` compute their figures with these metrics (rounding, the
-  comparison with the previous version or weeks and the signals stay in the function), so
+  `reliability`, `dora` and `health` compute their figures with these metrics (rounding,
+  the comparison with the previous version or weeks, the health score and the signals stay
+  in the function), so
   a metric means the same thing in a function and in `conduit.metrics`. Their queries are
   compiled when the semantic catalog changes (`dag_semantic.engine_queries`), not on each
   call, and filter the DAG family (`dag_name IN (...)`) before aggregating.
@@ -1845,7 +1863,7 @@ FROM conduit.run_claims;
   `pg_conduit: este nó é uma réplica (somente leitura)`. Every query (`conduit.runs`,
   `run_status`, `report`, `health`, `diagnose`, ...) works there and offloads the primary;
   `conduit.diagnose` reports the node in `node` (`is_replica`, `replay_lag_s`, `unlogged_state`,
-  `unavailable_sections`, and `node_index`, `node_count`, `ids_interleaved` from
+  `unavailable_sections`, `partial_sections`, and `node_index`, `node_count`, `ids_interleaved` from
   [multi-primary](#multi-primary-collision-free-ids)).
 - **Transient execution state, LOGGED or UNLOGGED:** `dag_engine.task_instances`,
   `state_transitions`, `async_workers` and their Bronze snapshots
@@ -1854,7 +1872,14 @@ FROM conduit.run_claims;
   `CALL conduit.set_unlogged_state(true)` makes them UNLOGGED: less WAL per run, but a
   replica cannot read them (`conduit.runs` fails there, and `conduit.diagnose` returns the
   sections that need them as NULL, listed in `node.unavailable_sections`), and a failover
-  hands them to the new primary empty. `CALL conduit.set_unlogged_state(false)` goes back.
+  hands them to the new primary empty. PostgreSQL rejects such a query while planning it,
+  even when a filter would skip the UNLOGGED table, so the semantic telemetry queries switch
+  to a form that reads only the cubes there: `conduit.task_performance` answers with the runs
+  already loaded into the execution cube (runs in progress, or finished but not loaded yet,
+  are left out), raises a `NOTICE` saying so, and is listed in `node.partial_sections` of
+  `conduit.diagnose`; `conduit.version_impact` (finished runs only) gives the same result as
+  on the primary. `conduit.version_performance` reads `dag_runs` and works there too.
+  `report`, `run_profile`, `concurrency`, `audit_trail` and `anomalies` stay unavailable. `CALL conduit.set_unlogged_state(false)` goes back.
   Both rewrite the tables and refuse while a run is `RUNNING`. The choice is stored per node
   in `dag_engine.state_storage` and reapplied every time the engine is loaded
   (`pg_conduit.sql` or `ALTER EXTENSION UPDATE`). After a `pg_dump`/restore of the
