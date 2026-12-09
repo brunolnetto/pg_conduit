@@ -745,7 +745,6 @@ percentiles, wall times and DORA figures are metrics. They are installed with th
 | `engine_runs` | `gold_run_cube` | `engine_run_count`, `engine_run_ok_count`, `engine_run_success_rate` (`conduit.reliability`), `engine_run_wall_ms`, `engine_run_wall_p95_ms`, `engine_run_parallelism`, `engine_run_critical_path_ms`, `engine_run_queue_ms` |
 | `engine_task_runs` | `dag_semantic.vw_engine_task_runs`: run × logical task, from `gold_execution_cube` (`vw_engine_task_runs_closed`), or from `task_instances` while the run is not in the cube yet (`is_open`); on a replica with the transient state UNLOGGED, the engine queries read only `vw_engine_task_runs_closed` | `engine_task_chunks`, `engine_task_ok_runs`, `engine_task_wall_ms`, `engine_task_wall_median_ms`, `engine_task_work_ms` (`conduit.task_performance`; the wall of `conduit.version_impact`) |
 | `engine_run_log` | `dag_engine.dag_runs` (every run, in progress included) | measures only |
-| `engine_task_executions`, `engine_task_run_execs` | `dag_semantic.vw_engine_task_executions`, `vw_engine_task_run_execs` (over `gold_execution_cube`) | `engine_task_success_rate`, `engine_task_p95_ms`, `engine_task_queue_wait_ms`, `engine_task_exec_wall_ms` (kept for compatibility) |
 | `engine_quality` | `gold_quality_cube` | `engine_contract_checks`, `engine_contract_pass_rate`, `engine_contract_failing_rows` |
 | `engine_occupancy` | `gold_occupancy_cube` | `engine_running_task_seconds`, `engine_queued_task_seconds`, `engine_saturated_seconds`, `engine_running_peak` |
 | `engine_changes` | `dag_semantic.vw_engine_changes` | `engine_deployments`, `engine_lead_time_median_ms`, `engine_change_failure_rate` (`conduit.dora`, `conduit.changes`) |
@@ -806,6 +805,19 @@ SELECT * FROM conduit.metrics_rows(ARRAY['engine_execution_p95_ms'], ARRAY['task
     function declares `numeric`) is refused when the queries are compiled, naming the
     metric, the function and both types, and the whole deploy is rolled back. User metrics
     declare no type and are not checked.
+- **Removed in 0.2.0.** The models `engine_task_executions` and `engine_task_run_execs`
+  (views `dag_semantic.vw_engine_task_executions` and `vw_engine_task_run_execs`) duplicated
+  `engine_executions` and `engine_task_runs` and are gone, with their metrics. Use instead:
+
+  | Removed | Use |
+  |---|---|
+  | `engine_task_executions`, `engine_task_ok_executions`, `engine_task_success_rate` | `engine_executions`, `engine_execution_ok`, `engine_execution_success_rate` |
+  | `engine_task_chunk_count`, `engine_task_p95_ms`, `engine_task_queue_wait_ms` | `engine_execution_tasks`, `engine_execution_p95_ms`, `engine_execution_queue_wait_ms` |
+  | `engine_task_exec_wall_ms`, `engine_task_exec_work_ms` | `engine_task_wall_ms`, `engine_task_work_ms` with `is_open = FALSE` |
+
+  The `engine_executions` metrics count the final attempt only, as before; its dimension
+  for the result is `outcome` (was `final_status`). In `engine_task_runs` the logical task
+  is `task_name` (was `logical_task_name`).
 
 #### Semantic layer in the examples
 
