@@ -3,9 +3,14 @@
 # Suíte de testes do motor pg_conduit
 # ==============================================================================
 #   1. Cria um banco de teste limpo (TEST_DB, padrão conduit_test) com track_functions=all
+#      e aplica TEST_DB_SETUP_SQL, se houver (ex.: ALTER DATABASE ... SET, usado por
+#      scripts/profile_suite.sh)
 #   2. Instala o motor (INSTALL=script: pg_conduit.sql; INSTALL=extension: CREATE
-#      EXTENSION pg_conduit, que exige `make install` antes) e carrega tests/fixtures.sql
-#   3. Executa cada tests/test_*.sh (ou os passados como argumento)
+#      EXTENSION pg_conduit, que exige `make install` antes; INSTALL=none: banco vazio,
+#      para testes da própria infraestrutura) e carrega tests/fixtures.sql
+#   3. Executa cada tests/test_*.sh (ou os passados como argumento) e grava o tempo de
+#      cada arquivo em TIMINGS_JSON (padrão test_timings.json na raiz; vazio desliga).
+#      O CI compara com o do main via scripts/compare_timings.py
 #   4. Mede a cobertura: toda rotina dos schemas do motor precisa ter sido executada
 #      e toda view precisa ser verificada por algum teste (exceções justificadas em
 #      tests/coverage_exclusions.txt)
@@ -15,6 +20,7 @@
 #   KEEP_DB=1 tests/run.sh                      # mantém o banco para inspeção
 #   INSTALL=extension tests/run.sh              # contra a extensão instalada; no fim,
 #                                               # DROP EXTENSION tem de remover tudo
+#   TIMINGS_JSON=/tmp/t.json tests/run.sh       # onde gravar o tempo por arquivo
 #
 # Requer um papel com CREATEDB; a medição de cobertura requer superusuário.
 # ==============================================================================
@@ -30,6 +36,14 @@ CONTAINER_NAME="${CONTAINER_NAME:-conduit_postgres}"
 source "$PROJECT_ROOT/scripts/psql_cmd.sh"
 BASE_PSQL=$(direct_psql "${PSQL:-docker exec -i $CONTAINER_NAME psql -U conduit -d conduit}")
 TEST_DB="${TEST_DB:-conduit_test}"
+TIMINGS_JSON="${TIMINGS_JSON-$PROJECT_ROOT/test_timings.json}"
+# Relógio em microssegundos (EPOCHREALTIME, bash >= 5; o separador decimal segue o locale)
+now_us() {
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then echo "${EPOCHREALTIME//[.,]/}"
+    else date +%s%6N; fi
+}
+secs() { printf '%d.%03d' $(($1 / 1000000)) $(($1 % 1000000 / 1000)); }
+RUN_T0=$(now_us)
 ENGINE_SCHEMAS="'conduit','dag_engine','dag_medallion','dag_semantic'"
 
 admin() { $BASE_PSQL -X -q -v ON_ERROR_STOP=1 "$@"; }
@@ -47,29 +61,39 @@ IS_SUPER=$(tdb -At -c "SELECT rolsuper FROM pg_roles WHERE rolname = current_use
 if [[ "$IS_SUPER" == "t" ]]; then
     tdb -c "ALTER DATABASE $TEST_DB SET track_functions = 'all'" >/dev/null
 fi
+if [[ -n "${TEST_DB_SETUP_SQL:-}" ]]; then
+    tdb -c "$TEST_DB_SETUP_SQL" >/dev/null || { echo "❌ falha em TEST_DB_SETUP_SQL"; exit 1; }
+fi
 
 export INSTALL="${INSTALL:-script}"   # os testes de remotos (#79) instalam o motor num 2º banco
 case "$INSTALL" in
     script)    load_engine() { expand_sql "$PROJECT_ROOT/pg_conduit.sql" | tdb; } ;;
     extension) load_engine() { tdb -c "CREATE EXTENSION pg_conduit CASCADE"; } ;;
-    *) echo "❌ INSTALL deve ser script ou extension (veio: $INSTALL)"; exit 1 ;;
+    none)      load_engine() { :; } ;;
+    *) echo "❌ INSTALL deve ser script, extension ou none (veio: $INSTALL)"; exit 1 ;;
 esac
 echo "   instalação: $INSTALL"
 if ! load_engine >/dev/null 2>"$TESTS_DIR/.engine_load.log"; then
     echo "❌ falha ao carregar o motor:"; grep -E "ERROR|LINE" "$TESTS_DIR/.engine_load.log" | head; exit 1
 fi
 rm -f "$TESTS_DIR/.engine_load.log"
-tdb < "$TESTS_DIR/fixtures.sql" >/dev/null 2>&1 || { echo "❌ falha ao carregar fixtures"; exit 1; }
+if [[ "$INSTALL" != none ]]; then
+    tdb < "$TESTS_DIR/fixtures.sql" >/dev/null 2>&1 || { echo "❌ falha ao carregar fixtures"; exit 1; }
+fi
 
 if [[ $# -gt 0 ]]; then FILES=("$@"); FULL_RUN=0
 else mapfile -t FILES < <(ls "$TESTS_DIR"/test_*.sh | sort); FULL_RUN=1; fi
 
 FAILED_FILES=()
+TIMINGS=()   # entradas JSON: "arquivo": {"seconds": s, "ok": bool}
 for f in "${FILES[@]}"; do
-    echo "◆ $(basename "$f")"
-    t0=$SECONDS
-    if ! bash "$f"; then FAILED_FILES+=("$(basename "$f")"); fi
-    echo "    ($((SECONDS - t0))s)"
+    name=$(basename "$f")
+    echo "◆ $name"
+    t0=$(now_us); ok=true
+    if ! bash "$f"; then FAILED_FILES+=("$name"); ok=false; fi
+    dt=$(( $(now_us) - t0 ))
+    echo "    ($((dt / 1000000))s)"
+    TIMINGS+=("    \"$name\": {\"seconds\": $(secs "$dt"), \"ok\": $ok}")
 done
 
 # ------------------------------------------------------------------------------
@@ -140,7 +164,27 @@ if [[ $FULL_RUN -eq 1 && "$INSTALL" == extension ]]; then
     fi
 fi
 
+SERVER_VERSION=$(admin -At -c "SHOW server_version" 2>/dev/null | cut -d' ' -f1)
 [[ "${KEEP_DB:-0}" == "1" ]] || admin -c "DROP DATABASE IF EXISTS $TEST_DB WITH (FORCE)" >/dev/null 2>&1
+
+# Tempo por arquivo (orçamento de tempo no CI: scripts/compare_timings.py)
+if [[ -n "$TIMINGS_JSON" ]]; then
+    {
+        echo "{"
+        echo "  \"version\": 1,"
+        echo "  \"full_run\": $([[ $FULL_RUN -eq 1 ]] && echo true || echo false),"
+        echo "  \"install\": \"$INSTALL\","
+        echo "  \"server_version\": \"$SERVER_VERSION\","
+        echo "  \"total_seconds\": $(secs $(( $(now_us) - RUN_T0 ))),"
+        echo "  \"files\": {"
+        last=$(( ${#TIMINGS[@]} - 1 ))
+        for i in "${!TIMINGS[@]}"; do
+            if [[ $i -lt $last ]]; then echo "${TIMINGS[$i]},"; else echo "${TIMINGS[$i]}"; fi
+        done
+        echo "  }"
+        echo "}"
+    } > "$TIMINGS_JSON" || echo "⚠️  não foi possível gravar $TIMINGS_JSON"
+fi
 
 echo "-----------------------------------------------"
 if [[ ${#FAILED_FILES[@]} -gt 0 ]]; then

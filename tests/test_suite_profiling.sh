@@ -70,7 +70,7 @@ out=$(TIMING_FAIL_PCT=100 TIMING_FAIL_SECONDS=2 compare "$WORK/base.json" "$WORK
 [[ $rc -eq 1 ]] && pass "limites configuráveis por variável de ambiente" || fail "limites configuráveis por variável de ambiente (rc=$rc)" "$out"
 
 out=$(compare "$WORK/base.json" "$WORK/head.json" "${LIMITS[@]/600/2}"); rc=$?
-[[ $rc -eq 1 ]] && grep -qi "orçamento" <<<"$out" && pass "suíte acima do orçamento: sai 1" || fail "suíte acima do orçamento: sai 1 (rc=$rc)" "$out"
+[[ $rc -eq 1 ]] && grep -q "passou do orçamento" <<<"$out" && pass "suíte acima do orçamento: sai 1" || fail "suíte acima do orçamento: sai 1 (rc=$rc)" "$out"
 
 out=$(GITHUB_ACTIONS=true compare "$WORK/nao_existe.json" "$WORK/head.json" "${LIMITS[@]}"); rc=$?
 [[ $rc -eq 0 ]] && grep -q "::notice" <<<"$out" && pass "sem base do main: avisa e não falha" || fail "sem base do main: avisa e não falha (rc=$rc)" "$out"
