@@ -68,7 +68,7 @@ sql "SELECT conduit.install_executor('xc_ex')" >/dev/null
 # ------------------------------------------------------------------------------
 section "aridade de rotina remota sem call_args"
 deploy "$(spec xc_arity '[{"task_name":"n","call_fn":"t_xc.noargs","executor":"xc_ex"},
-    {"task_name":"d","call_fn":"t_xc.dated","executor":"xc_ex"}]')"
+    {"task_name":"d","call_fn":"t_xc.dated","executor":"xc_ex","dependencies":["n"]}]')"
 expect_value "resolvida no catálogo do executor: [] sem parâmetros, [\"\$1\"] com um de data" 'd:["$1"]|n:[]' \
     "SELECT string_agg(task_name || ':' || call_args::TEXT, '|' ORDER BY task_name) FROM dag_engine.tasks WHERE dag_name = 'xc_arity'"
 expect_ok "run" "CALL conduit.run('xc_arity', '2024-04-02')"
