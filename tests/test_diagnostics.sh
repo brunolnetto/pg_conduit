@@ -240,6 +240,10 @@ else fail "markdown: colunas na ordem da função, linhas, bloco mermaid e seç�
 expect_value "célula markdown: NULL vazio, | escapado, quebra de linha vira <br>" '|a\|b<br>c|42' \
     "SELECT dag_engine.fn_md_cell(NULL) || '|' || dag_engine.fn_md_cell('\"a|b\\nc\"') || '|' || dag_engine.fn_md_cell('42')"
 
+# A consulta única do diagnose passa de jit_above_cost: com JIT, ~20 s por chamada
+expect_true "conduit.diagnose roda com JIT desligado" \
+    "SELECT 'jit=off' = ANY(proconfig) FROM pg_proc WHERE oid = 'conduit.diagnose(text)'::regprocedure"
+
 reset_dags "${DAGS[@]}"
 sql "DROP SCHEMA t_dg CASCADE" >/dev/null
 finish
