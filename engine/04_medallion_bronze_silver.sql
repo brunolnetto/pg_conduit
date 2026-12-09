@@ -228,16 +228,25 @@ CREATE TABLE IF NOT EXISTS dag_medallion.dim_error_class (
     description      TEXT
 );
 
--- Seed Extensível
-INSERT INTO dag_medallion.dim_error_class (error_class_name, error_pattern, description) VALUES
-    ('DEADLOCK',         'deadlock detected',               'Conflito de lock entre transações'),
-    ('TIMEOUT',          'timeout|canceling statement',     'Execução excedeu tempo limite'),
-    ('FK_VIOLATION',     'foreign key|violates.*constraint','Violação de integridade referencial'),
-    ('RELATION_MISSING', 'relation.*does not exist',        'Tabela/view não encontrada'),
-    ('NULL_VIOLATION',   'null value.*column',              'Violação de NOT NULL'),
-    ('SYNTAX_ERROR',     'syntax error',                    'Erro de sintaxe na procedure'),
-    ('UNKNOWN',          '.*',                              'Erro não classificado (fallback)')
-ON CONFLICT (error_class_name) DO NOTHING;
+-- Seed Extensível. Chaves fixas (#104/#110): a semente é igual em todos os nós, para que a
+-- replicação entre primários não traga a mesma classe com outra chave. A sequência fica
+-- acima delas (classes acrescentadas à mão seguem a sequência, intercalada por nó).
+INSERT INTO dag_medallion.dim_error_class (error_class_sk, error_class_name, error_pattern, description) VALUES
+    (1, 'DEADLOCK',         'deadlock detected',               'Conflito de lock entre transações'),
+    (2, 'TIMEOUT',          'timeout|canceling statement',     'Execução excedeu tempo limite'),
+    (3, 'FK_VIOLATION',     'foreign key|violates.*constraint','Violação de integridade referencial'),
+    (4, 'RELATION_MISSING', 'relation.*does not exist',        'Tabela/view não encontrada'),
+    (5, 'NULL_VIOLATION',   'null value.*column',              'Violação de NOT NULL'),
+    (6, 'SYNTAX_ERROR',     'syntax error',                    'Erro de sintaxe na procedure'),
+    (7, 'UNKNOWN',          '.*',                              'Erro não classificado (fallback)')
+ON CONFLICT DO NOTHING;
+-- A sequência nunca volta (não desfaz o intercalamento de conduit.configure_node)
+DO $$
+BEGIN
+    PERFORM setval('dag_medallion.dim_error_class_error_class_sk_seq',
+                   GREATEST((SELECT max(error_class_sk) FROM dag_medallion.dim_error_class),
+                            (SELECT last_value FROM dag_medallion.dim_error_class_error_class_sk_seq)), TRUE);
+END $$;
 
 -- ============================================================
 -- SILVER: fato_task_exec (Grain Universal: run × task × attempt)

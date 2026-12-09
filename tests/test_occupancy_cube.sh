@@ -187,7 +187,7 @@ expect_true "sem worker_slots: slots, ocupação e saturação ficam NULL no cub
      WHERE c.dag_name = 'oc_ops' AND c.bucket_start >= w.f AND c.bucket_start < w.t"
 expect_true "sem worker_slots: conduit.occupancy dá ocupação e saturação NULL e mantém as medidas absolutas" \
     "SELECT bool_and(o.worker_slots IS NULL AND o.occupancy_pct IS NULL AND o.saturated_seconds IS NULL)
-            AND sum(o.running_avg) > 0 AND min(o.queued_seconds) >= 0
+            AND count(*) > 0 AND bool_and(o.queued_seconds IS NOT NULL)
      FROM $RUN_WIN w, conduit.occupancy('oc_ops', w.f, w.t) o WHERE o.running_peak > 0"
 expect_match "o diagnóstico em Markdown sugere configurar dag_engine.worker_slots" "dag_engine\.worker_slots" \
     "SELECT conduit.diagnose('oc_ops', 'markdown')"

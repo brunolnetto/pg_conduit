@@ -1812,6 +1812,13 @@ BEGIN
                                  CASE WHEN NOT (v_doc#>>'{node,ids_interleaved}')::BOOLEAN
                                       THEN ' Há sequências do motor fora do intercalamento: rode conduit.configure_node de novo.' ELSE '' END);
     END IF;
+    -- #110: ocupação carregada sem dag_engine.worker_slots não tem ocupação nem saturação
+    IF EXISTS (SELECT 1 FROM dag_medallion.gold_occupancy_cube c
+               JOIN dag_engine.fn_dag_family(diagnose.dag_name) f ON f.dag_name = c.dag_name
+               WHERE c.worker_slots IS NULL) THEN
+        v_out := v_out || E'\nOcupação sem capacidade conhecida: configure dag_engine.worker_slots (workers '
+                          'simultâneos que o servidor aguenta) para conduit.occupancy calcular ocupação e saturação.\n';
+    END IF;
     FOR s IN SELECT * FROM dag_engine.fn_diagnose_sections() ORDER BY ord LOOP
         v_out := v_out || format(E'\n## %s\n\n', s.title);
         IF s.section = 'mermaid' THEN
@@ -1884,9 +1891,12 @@ LANGUAGE sql STABLE AS $$
            round(COALESCE(sum(c.queued_task_seconds), 0) / b.secs, 3),
            COALESCE(max(c.queued_peak), 0),
            max(c.worker_slots),
-           round(100 * COALESCE(sum(c.running_task_seconds / c.worker_slots), 0) / b.secs, 2),
+           -- sem worker_slots na carga (#110) a ocupação e a saturação são desconhecidas
+           CASE WHEN NOT COALESCE(bool_or(c.dag_name IS NOT NULL AND c.worker_slots IS NULL), FALSE)
+                THEN round(100 * COALESCE(sum(c.running_task_seconds / c.worker_slots), 0) / b.secs, 2) END,
            COALESCE(sum(c.queued_seconds), 0),
-           COALESCE(sum(c.saturated_seconds), 0)
+           CASE WHEN NOT COALESCE(bool_or(c.dag_name IS NOT NULL AND c.worker_slots IS NULL), FALSE)
+                THEN COALESCE(sum(c.saturated_seconds), 0) END
     FROM fam CROSS JOIN b
     LEFT JOIN dag_medallion.gold_occupancy_cube c
            ON c.dag_name = fam.dag_name
@@ -2046,7 +2056,8 @@ COMMENT ON FUNCTION conduit.report(TEXT) IS
 COMMENT ON FUNCTION conduit.occupancy(TEXT, TIMESTAMP, TIMESTAMP, INTERVAL) IS
     'Cubo de ocupação do DAG e dos DAGs que ele dispara, por intervalo do grain (padrão 1 minuto, múltiplo de '
     '1 minuto): tasks rodando e na fila (média e pico), ocupação dos worker_slots, tempo com fila e tempo com fila '
-    'sem slot livre. Intervalo sem atividade aparece com zero. Lê dag_medallion.gold_occupancy_cube, carregado no '
+    'sem slot livre (ocupação e saturação são NULL sem o GUC dag_engine.worker_slots). Intervalo sem atividade '
+    'aparece com zero. Lê dag_medallion.gold_occupancy_cube, carregado no '
     'refresh global (só os minutos novos).';
 -- ------------------------------------------------------------------------------
 -- Camada das tabelas (#68): a camada de uma task no Mermaid é a da tabela que ela
