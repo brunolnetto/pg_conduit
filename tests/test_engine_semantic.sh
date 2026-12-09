@@ -73,13 +73,15 @@ expect_value "as views rpt_* substituídas por métricas saíram" "" \
 
 # ------------------------------------------------------------------------------
 section "Fontes dos modelos (views)"
-expect_value "vw_engine_task_runs: run × task lógica das task_instances" "6:6:5" \
+# #126: as runs fechadas vêm do cubo de execução (a aberta, de task_instances); mesmos valores
+expect_value "vw_engine_task_runs: run × task lógica (runs fechadas, do cubo de execução)" "6:6:5" \
     "SELECT count(*) FILTER (WHERE task_name = 'a') || ':' || count(*) FILTER (WHERE task_name = 'b') || ':'
             || count(*) FILTER (WHERE task_name = 'b' AND succeeded)
      FROM dag_semantic.vw_engine_task_runs WHERE dag_name = 'es_main'"
-expect_true "vw_engine_task_executions: as execuções finais da fato" \
+# #126: a fonte passou do fato (com dag_runs) para o cubo de execução
+expect_true "vw_engine_task_executions: as execuções finais do cubo de execução" \
     "SELECT (SELECT count(*) FROM dag_semantic.vw_engine_task_executions WHERE dag_name = 'es_main')
-          = (SELECT count(*) FROM dag_medallion.fato_task_exec WHERE dag_name = 'es_main' AND is_final_attempt)"
+          = (SELECT count(*) FROM dag_medallion.gold_execution_cube WHERE dag_name = 'es_main' AND is_final_attempt)"
 expect_true "vw_engine_task_run_execs: wall = último fim − primeiro início, trabalho = soma" \
     "SELECT bool_and(r.wall_ms = EXTRACT(EPOCH FROM (e.end_ts - e.start_ts)) * 1000 AND r.work_ms = e.duration_ms)
      FROM dag_semantic.vw_engine_task_run_execs r
@@ -106,13 +108,14 @@ expect_value "nada foi publicado" "0" "SELECT count(*) FROM dag_semantic.semanti
 
 # ------------------------------------------------------------------------------
 section "Consulta das métricas do motor pelo usuário"
-expect_value "conduit.metrics: runs e taxa de sucesso por DAG, como em dag_runs" "6|5|83.33" \
+expect_value "conduit.metrics: runs e taxa de sucesso por DAG, das runs terminadas" "6|5|83.33" \
     "SELECT concat_ws('|', r->>'engine_run_count', r->>'engine_run_ok_count', round((r->>'engine_run_success_rate')::NUMERIC, 2))
      FROM jsonb_array_elements(conduit.metrics(ARRAY['engine_run_count', 'engine_run_ok_count', 'engine_run_success_rate'],
                                                ARRAY['dag_name'], 'dag_name = ''es_main''')) r"
+# #126: engine_run_count lê o cubo de run, onde o status da run é a dimensão run_status
 expect_value "por mês (metric_time) e por status, com where" "2024-01-01|SUCCESS|5" \
     "SELECT metric_time || '|' || status || '|' || n FROM conduit.metrics_rows(ARRAY['engine_run_count'],
-         ARRAY['metric_time', 'status'], 'dag_name = ''es_main'' AND status = ''SUCCESS''', 'month') AS m(metric_time DATE, status TEXT, n NUMERIC)"
+         ARRAY['metric_time', 'run_status'], 'dag_name = ''es_main'' AND run_status = ''SUCCESS''', 'month') AS m(metric_time DATE, status TEXT, n NUMERIC)"
 sql_script >/dev/null <<'SQL'
 CREATE SCHEMA t_es;
 CREATE TABLE t_es.custo (run_id INT, valor NUMERIC);
@@ -172,8 +175,9 @@ UNION ALL SELECT 'dora', (SELECT array_agg(x::TEXT) FROM (SELECT conduit.dora('e
 UNION ALL SELECT 'diagnose', ARRAY[(conduit.diagnose('es_orq') - 'generated_at' - 'node')::TEXT];
 SELECT count(*) FROM dag_semantic.fn_deploy_semantic(jsonb_build_array(
     conduit.metric('engine_task_ok_runs', measure => 'engine_task_runs_ok', filter => 'run_type = ''BACKFILL'''),
-    conduit.metric('engine_task_success_rate', type => 'derived', expr => '50.0 * ok / nullif(n, 0)',
-                   metrics => '[{"name": "engine_task_ok_executions", "alias": "ok"}, {"name": "engine_task_executions", "alias": "n"}]'),
+    -- #126: version_impact lê o cubo de execução (engine_execution_success_rate)
+    conduit.metric('engine_execution_success_rate', type => 'derived', expr => '50.0 * ok / nullif(n, 0)',
+                   metrics => '[{"name": "engine_execution_ok", "alias": "ok"}, {"name": "engine_executions", "alias": "n"}]'),
     conduit.metric('engine_run_success_rate', type => 'derived', expr => '50.0 * ok / nullif(n, 0)',
                    metrics => '[{"name": "engine_run_ok_count", "alias": "ok"}, {"name": "engine_run_count", "alias": "n"}]'),
     conduit.metric('engine_deployments', measure => 'engine_chg_deploys', filter => 'version = ''v1.0.0''')),
