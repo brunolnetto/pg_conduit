@@ -308,5 +308,23 @@ expect_error "drop de consulta inexistente" 'consulta salva "sq_weekly" não exi
 expect_error "drop não roda numa réplica" 'execute conduit.drop_saved_query no primário' \
     "SET dag_engine.test_as_replica = on; CALL conduit.drop_saved_query('sq_totals')"
 
+# ------------------------------------------------------------------------------
+section "consulta salva sobre métrica derived (fase 2) no mesmo deploy"
+# a consulta salva vem antes, no array, da métrica derived que ela usa: o deploy publica
+# modelos, depois métricas (derived depois das entradas) e só então as consultas salvas
+expect_ok "array com a consulta salva antes da derived" \
+    "CALL conduit.deploy_semantic(jsonb_build_array(
+         conduit.saved_query('sq_avg_ticket', ARRAY['sq_ticket'], ARRAY['metric_time'], grain => 'month', materialize => true),
+         conduit.metric('sq_ticket', type => 'derived', expr => 'sq_revenue / sq_orders',
+                        metrics => '[\"sq_revenue\", \"sq_orders\"]')))"
+expect_true "a materialização da derived é igual ao cálculo na hora" \
+    "SELECT conduit.metrics(ARRAY['sq_ticket'], ARRAY['metric_time'], NULL, 'month')
+          = sq.fresh(ARRAY['sq_ticket'], ARRAY['metric_time'], NULL, 'month')"
+expect_ok "trocar as métricas da consulta salva" \
+    "CALL conduit.deploy_semantic(conduit.saved_query('sq_avg_ticket', ARRAY['sq_ticket', 'sq_orders'], ARRAY['metric_time'],
+                                                      grain => 'month', materialize => true))"
+expect_value "métricas de uma consulta salva mudam o formato do resultado: MAJOR" "v2.0.0" \
+    "SELECT version FROM conduit.semantic_versions WHERE name = 'sq_avg_ticket' AND is_active"
+
 cleanup
 finish

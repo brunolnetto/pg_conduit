@@ -80,7 +80,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 13_public_api.sql       # pg_conduit schema: the public, documented API
 │   ├── 14_data_contracts.sql   # Data contracts: deploy checks, gate tasks, results
 │   ├── 15_node_ids.sql         # Multi-primary: interleaved sequences (configure_node)
-│   ├── 16_semantic_layer.sql   # Semantic layer: semantic models, metrics, versioned deploy, metric queries
+│   ├── 16_semantic_layer.sql   # Semantic layer: semantic models, metrics (simple/ratio/derived/cumulative), joins by entities, versioned deploy, metric queries
 │   ├── 17_semantic_saved_queries.sql # Semantic layer: saved queries and their Gold materializations
 │   └── 99_finalize.sql         # Always last: steps that need the whole engine (re-applies configure_node)
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
@@ -327,7 +327,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
 | `conduit.quality(dag_name)` | the data quality cube: one row per run × table × check × attempt, with version, date, table layer, severity, pass/warn/fail, failing rows and pass rates accumulated up to that run, see [Data quality cube](#data-quality-cube) |
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
-| `conduit.metrics(metrics, group_by, "where", grain, fill_gaps)`, `conduit.metrics_rows(...)`, `conduit.explain_metrics(...)` | semantic layer queries: metrics × dimensions × filter × grain as JSONB, as rows, or the generated SQL; `conduit.semantic_models`, `conduit.semantic_metrics`, `conduit.semantic_versions`, `conduit.diff_semantic(from_version_id, to_version_id)`, see [Semantic layer](#semantic-layer) |
+| `conduit.metrics(metrics, group_by, "where", grain, fill_gaps)`, `conduit.metrics_rows(...)`, `conduit.explain_metrics(...)` | semantic layer queries: metrics × dimensions (of the metric's model or of models joined by entities) × filter × grain as JSONB, as rows, or the generated SQL; `conduit.semantic_models`, `conduit.semantic_metrics`, `conduit.semantic_versions`, `conduit.diff_semantic(from_version_id, to_version_id)`, see [Semantic layer](#semantic-layer) |
 | `conduit.semantic_saved_queries`, `conduit.saved_query_metrics(name)` | active saved queries with their materialization (table, version, last refresh, `status`: `fresh`, `stale`, `error`, `never_refreshed`, `not_materialized`), and a saved query's result as JSONB, see [Saved queries and materialization](#saved-queries-and-materialization) |
 | `conduit.occupancy(dag_name, from_ts, to_ts, grain DEFAULT '1 minute')` | the occupancy cube: per interval of the grain, tasks running and queued (mean and peak), worker occupancy, time with a queue and time with a queue and no free slot; intervals with no activity show zero, see [Occupancy cube](#occupancy-cube) |
 | `conduit.changes(dag_name)` | the change cube: one row per published version, with bump, `deployed_by`, change types, tasks added/removed/changed, contracts tightened/loosened, lead time and whether it failed in its first N runs, see [Change and incident cubes, DORA](#change-and-incident-cubes-dora) |
@@ -548,7 +548,7 @@ SELECT version, bump, change_types, lead_time_ms FROM conduit.changes('daily') W
 ### Semantic layer
 
 Metrics are defined once, over **semantic models**, and the SQL is generated (inspired by
-MetricFlow; phase 1 of #71). A semantic model binds a table or view to:
+MetricFlow; #71, phases 1 and 2). A semantic model binds a table or view to:
 
 - **entities**: keys, `primary` (one row per value; at most one per model, and an entity is
   `primary` in one model only), `unique` or `foreign`. `primary`/`unique` are checked
@@ -564,9 +564,26 @@ either one word, a column, quoted for you, or a scalar SQL expression over one r
 by whoever deploys (like `call_fn`): no `;`, comments, `$` or `\`, balanced quotes and
 parentheses, compiled against the table at deploy time.
 
-**Metrics** are `simple` (one measure, optional `filter`) or `ratio` (`numerator` ÷
-`denominator`, two measures of the same model and time dimension, `NULL` on a zero
-denominator). `derived` and `cumulative` come in phase 2.
+**Metrics** are:
+
+- `simple`: one measure, optional `filter`;
+- `ratio`: `numerator` ÷ `denominator`, two measures (of the same model, then with the same
+  time dimension, or of two models), `NULL` on a zero denominator;
+- `derived`: an `expr` over other metrics (`metrics`: names, or `{"name", "alias",
+  "offset_window"}`). `offset_window` (`<n> day|week|month`) compares with an earlier
+  period: the input's time is shifted forward before it is truncated to the query grain, so
+  the row for week *t* holds the value of week *t* − 1 week (needs `metric_time` in
+  `group_by`). `expr` is not SQL: input names (alias, or the metric name), numbers,
+  `+ - * /`, parentheses and `abs`, `ceil`, `coalesce`, `floor`, `greatest`, `least`,
+  `nullif`, `round`, rewritten token by token and compiled at deploy time. Derived metrics
+  can use derived metrics; a cycle is refused at deploy time;
+- `cumulative`: a measure accumulated over the time spine, with a moving `window`
+  (`<n> day|week|month`), `grain_to_date` (`week`, `month`: from the start of that period)
+  or neither (since the beginning). Each period of the query grain holds the value as of
+  its end: the rows in the window that ends where the next period starts. Periods come from
+  `dag_semantic.time_spine`, from the first to the last row of the measure; needs
+  `metric_time` in `group_by`, and the query grain cannot be coarser than `grain_to_date`.
+  A `"where"` on `metric_time` selects the periods shown (the window still looks back).
 
 ```sql
 CALL conduit.deploy_semantic(jsonb_build_array(
@@ -577,7 +594,11 @@ CALL conduit.deploy_semantic(jsonb_build_array(
                         "paid": {"agg": "sum_boolean", "expr": "status = ''PAID''"}}'),
     conduit.metric('revenue', measure => 'revenue'),
     conduit.metric('web_revenue', measure => 'revenue', filter => 'channel = ''web'''),
-    conduit.metric('paid_rate', type => 'ratio', numerator => 'paid', denominator => 'orders')));
+    conduit.metric('paid_rate', type => 'ratio', numerator => 'paid', denominator => 'orders'),
+    conduit.metric('revenue_wow', type => 'derived', expr => 'revenue - prev',
+        metrics => '["revenue", {"name": "revenue", "alias": "prev", "offset_window": "1 week"}]'),
+    conduit.metric('revenue_7d', type => 'cumulative', measure => 'revenue', "window" => '7 days'),
+    conduit.metric('revenue_mtd', type => 'cumulative', measure => 'revenue', grain_to_date => 'month')));
 
 SELECT conduit.metrics(ARRAY['revenue', 'paid_rate'], ARRAY['metric_time', 'channel'],
                        'status <> ''CANCELLED''', 'week');                     -- JSONB: [{...}, ...]
@@ -592,23 +613,46 @@ SELECT conduit.explain_metrics(ARRAY['web_revenue'], ARRAY['channel']);      -- 
   normalized, so the same model written differently is not a new version. Bump: an item
   removed, a `type`, the `source` or a coarser grain is MAJOR; an item added, `expr`, `agg`,
   `p`, `agg_time_dimension`, a finer grain or a metric's measure/filter is MINOR;
-  `description`/`label` is PATCH. A model cannot drop a measure an active metric uses.
+  `description`/`label` is PATCH. Derived and cumulative metrics follow the same rule (MAJOR
+  when a query that worked may stop working, MINOR when values change): a derived `expr`
+  or its inputs, a `window` and a coarser `grain_to_date` are MINOR; a finer (or new, except
+  `month`) `grain_to_date` and an input with `offset_window` where there was none (the
+  metric now needs `metric_time`) are MAJOR. Within an array, derived metrics are deployed
+  after the metrics they use. A model cannot drop a measure an active metric uses; a model
+  deploy revalidates every active metric (a filter may use another model's dimension).
   `conduit.validate_semantic(spec)` runs the deploy and rolls it back; `conduit.diff_semantic`
   compares two versions.
-- **Query** (`metrics`, `group_by`, `"where"`, `grain` = `day`, `fill_gaps` = false): the
-  metrics of one model (joins between models come in phase 2). `group_by` takes dimensions,
-  entities and `metric_time` (each measure's time dimension, truncated to `grain`); time
+- **Query** (`metrics`, `group_by`, `"where"`, `grain` = `day`, `fill_gaps` = false): metrics
+  of any models. `group_by` takes dimensions, entities and `metric_time` (each measure's time
+  dimension, truncated to `grain`); time
   dimensions are truncated to `grain` too, which cannot be finer than their own. Columns:
   `group_by` in order, then the metrics; metric values are `numeric` (`min`/`max` keep the
   expression's type) and time keys are `date`. Rows are ordered by the `group_by` columns.
   `fill_gaps => true` (needs `metric_time`) adds the empty periods from the time spine
   (`dag_semantic.time_spine`, 2000–2099) for every combination of the other keys, with `NULL` metrics.
+- **Joins by entities.** A name in `group_by`, `"where"` or a metric `filter` is looked up
+  in the measure's model first, then in the models it reaches through entities, up to two
+  joins: model A reaches B through entity `e` when both have `e` and `e` is `primary` or
+  `unique` in B (at most one B row per A row). The join is a `LEFT JOIN` (no A row is
+  lost), and each joined model is a subquery projecting only the expressions used. Each
+  measure is aggregated in its own model, so metrics of different models in one query are
+  computed separately and joined on the `group_by` keys. Refused, with a clear error:
+  - an **ambiguous path** (a model reaching another by two routes, e.g.
+    orders → customers → regions and orders → stores → regions), at deploy time;
+  - **fanout**: a name reachable only through a join to a `foreign` entity (many rows per
+    value) would multiply the measure's rows, e.g. counting customers by the channel of
+    their orders; at deploy time for a metric `filter`, at query time for `group_by`/`"where"`;
+  - a name found in two reachable models (rename one of the dimensions); a name of the
+    measure's own model always wins.
+
+  `conduit.explain_metrics` shows the joins, the `offset_window` shifts and the time spine
+  of cumulative metrics.
 - **`where` and `filter` are not SQL.** They come from whoever queries, so they accept only
   a restricted format, parsed and regenerated (values quoted with `quote_literal`):
   `name op value`, `name IS [NOT] NULL`, `name [NOT] IN (v, ...)`, `name [NOT] BETWEEN v AND v`,
   `name [NOT] LIKE|ILIKE 'text'`, combined with `AND`, `OR`, `NOT` and parentheses. `name`
-  is a dimension, an entity or `metric_time` (the untruncated time); `op` is
-  `= <> != < <= > >=`; values are `'text'` (`''` inside), numbers, `TRUE`, `FALSE`. Anything
+  is a dimension or an entity (of the model or of a joined model) or `metric_time` (the
+  untruncated time; in a cumulative metric, the period); `op` is `= <> != < <= > >=`; values are `'text'` (`''` inside), numbers, `TRUE`, `FALSE`. Anything
   else (`;`, comments, functions, subqueries, other columns) is an error.
 
 #### Saved queries and materialization
