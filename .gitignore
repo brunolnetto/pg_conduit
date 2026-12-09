@@ -1,3 +1,6 @@
 validation_log.txt
 sql/
 *.zip
+test_timings.json
+profile_report.md
+__pycache__/
