@@ -6,55 +6,81 @@
 -- ==============================================================================
 
 -- ============================================================
--- GOLD 1: Pipeline Health Score Z-Score Composto
+-- GOLD 1: Health score por task (era a view gold_pipeline_health, #142)
 -- ============================================================
--- DROP CASCADE pois CREATE OR REPLACE VIEW não pode renomear colunas
-DROP VIEW IF EXISTS dag_medallion.gold_pipeline_health CASCADE;
-CREATE OR REPLACE VIEW dag_medallion.gold_pipeline_health AS
-WITH base AS (
-    SELECT
-        f.task_name,
-        MAX(dt.topological_layer)                                        AS topological_layer,
-        COUNT(*)                                                         AS total_runs,
-        ROUND(100.0 * SUM(CASE WHEN f.final_status = 'SUCCESS' THEN 1 ELSE 0 END) / COUNT(*), 2)
-                                                                         AS success_rate,
-        ROUND(100.0 * SUM(CASE WHEN f.had_retry THEN 1 ELSE 0 END) / COUNT(*), 2)
-                                                                         AS retry_rate,
-        ROUND(AVG(f.duration_ms), 2)                                     AS avg_ms,
-        ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY f.duration_ms)::NUMERIC, 2)
-                                                                         AS p50_ms,
-        ROUND(STDDEV(f.duration_ms), 2)                                  AS stddev_ms,
-        ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY f.duration_ms)::NUMERIC, 2)
-                                                                         AS p95_ms,
-        f.dag_name                                                       -- task_name é único só no DAG (#28)
-    FROM dag_medallion.fato_task_exec f
-    JOIN dag_medallion.dim_task dt ON dt.task_sk = f.task_sk
-    WHERE f.is_final_attempt                                             -- execuções, não tentativas
-    GROUP BY f.dag_name, f.task_name
-),
-scored AS (
-    SELECT *,
-        ROUND(
-            ( (success_rate * 0.60)
-              + ((100 - retry_rate) * 0.20)
-              + CASE 
-                  WHEN COALESCE(stddev_ms, 0) > (p50_ms * 0.5) THEN 
-                      (100 * 0.20 / (1 + (stddev_ms - (p50_ms * 0.5)) / NULLIF(p50_ms, 0)))
-                  ELSE 20.00 
-                END
-            ) * CASE WHEN total_runs < 10 THEN (total_runs::NUMERIC / 10) ELSE 1.0 END
-        , 2) AS health_score
-    FROM base
-)
-SELECT *,
-    CASE
-        WHEN total_runs < 10    THEN '🔵 CALIBRANDO'
-        WHEN health_score >= 95 THEN '🟢 SAUDÁVEL'
-        WHEN health_score >= 70 THEN '🟡 ATENÇÃO'
-        ELSE                        '🔴 CRÍTICO'
-    END AS health_label
-FROM scored
-ORDER BY topological_layer ASC;
+-- A saúde por task é lida das métricas do motor sobre o cubo de execução: conduit.health
+-- e os leitores fora da run usam dag_semantic.fn_engine_health (engine/18, a consulta do
+-- motor health). As views gold_pipeline_health e mgold_pipeline_health saem em engine/06,
+-- depois que rpt_monthly_sla_delivery deixa de depender da materializada.
+--
+-- Score composto e rótulo, os mesmos para todos os leitores (arredondamentos de 2 casas
+-- antes, como na view):
+--   score = (sucesso × 0,6 + (100 − retry) × 0,2 + estabilidade) × min(execuções / 10, 1)
+--   estabilidade = 20 se o desvio ≤ p50/2 (ou NULL: uma execução só), senão
+--                  20 / (1 + (desvio − p50/2) / p50)
+--   rótulo: < 10 execuções CALIBRANDO; ≥ 95 SAUDÁVEL; ≥ 70 ATENÇÃO; senão CRÍTICO
+CREATE OR REPLACE FUNCTION dag_medallion.fn_health_score(p_total_runs BIGINT, p_success_rate NUMERIC,
+                                                          p_retry_rate NUMERIC, p_p50_ms NUMERIC, p_stddev_ms NUMERIC)
+RETURNS NUMERIC LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    RETURN round(
+        ( (p_success_rate * 0.60)
+          + ((100 - p_retry_rate) * 0.20)
+          + CASE WHEN COALESCE(p_stddev_ms, 0) > (p_p50_ms * 0.5)
+                 THEN (100 * 0.20 / (1 + (p_stddev_ms - (p_p50_ms * 0.5)) / NULLIF(p_p50_ms, 0)))
+                 ELSE 20.00 END
+        ) * CASE WHEN p_total_runs < 10 THEN (p_total_runs::NUMERIC / 10) ELSE 1.0 END
+    , 2);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION dag_medallion.fn_health_label(p_total_runs BIGINT, p_health_score NUMERIC)
+RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    RETURN CASE WHEN p_total_runs < 10     THEN '🔵 CALIBRANDO'
+                WHEN p_health_score >= 95 THEN '🟢 SAUDÁVEL'
+                WHEN p_health_score >= 70 THEN '🟡 ATENÇÃO'
+                ELSE                           '🔴 CRÍTICO' END;
+END;
+$$;
+
+-- Saúde por task de um DAG dentro da run (bitmap e array mensal de saúde, engine/07): a
+-- consulta do motor health escrita em SQL estático sobre o cubo de execução, com o plano
+-- em cache. A forma dinâmica (fn_engine_health: SQL compilado da camada semântica,
+-- planejado a cada chamada) custava o dobro por run. Mesmas medidas que as métricas
+-- engine_executions, engine_execution_success_rate, engine_execution_retry_rate e
+-- engine_execution_duration_*_ms (execuções finais, todas as tasks com execução);
+-- tests/test_health_readers.sh compara as duas.
+CREATE OR REPLACE FUNCTION dag_medallion.fn_task_health(p_dag TEXT)
+RETURNS TABLE (dag_name TEXT, task_name TEXT, total_runs BIGINT, success_rate NUMERIC, retry_rate NUMERIC,
+               p50_ms NUMERIC, p95_ms NUMERIC, stddev_ms NUMERIC, health_score NUMERIC, health_label TEXT)
+LANGUAGE plpgsql STABLE ROWS 20 AS $$
+BEGIN
+    RETURN QUERY
+    WITH m AS (
+        SELECT p_dag AS dag_name, c.task_name::TEXT AS task_name, count(*) AS total_runs,
+               round(100.0 * count(*) FILTER (WHERE c.outcome = 'SUCCESS') / count(*), 2) AS success_rate,
+               round(100.0 * count(*) FILTER (WHERE c.had_retry) / count(*), 2)           AS retry_rate,
+               round((percentile_cont(0.5) WITHIN GROUP (ORDER BY c.duration_ms))::NUMERIC, 2)  AS p50_ms,
+               round((percentile_cont(0.95) WITHIN GROUP (ORDER BY c.duration_ms))::NUMERIC, 2) AS p95_ms,
+               round(stddev_samp(c.duration_ms), 2)                                          AS stddev_ms
+        FROM dag_medallion.gold_execution_cube c
+        WHERE c.dag_name = p_dag AND c.is_final_attempt
+        GROUP BY c.task_name
+    ),
+    scored AS (
+        SELECT m.*, dag_medallion.fn_health_score(m.total_runs, m.success_rate, m.retry_rate, m.p50_ms, m.stddev_ms) AS health_score
+        FROM m
+    )
+    SELECT s.dag_name, s.task_name, s.total_runs, s.success_rate, s.retry_rate, s.p50_ms, s.p95_ms, s.stddev_ms,
+           s.health_score, dag_medallion.fn_health_label(s.total_runs, s.health_score)
+    FROM scored s;
+END;
+$$;
+
+COMMENT ON FUNCTION dag_medallion.fn_task_health(TEXT) IS
+    'Saúde por task de um DAG (execuções finais do cubo de execução, em SQL estático): a mesma de '
+    'dag_semantic.fn_engine_health, para os leitores dentro da run (bitmap e array mensal de saúde, #142).';
 
 -- ============================================================
 -- GOLD 2: SLA Breach Detection (Contrato de P95)
@@ -455,12 +481,6 @@ ORDER BY ABS(p.pearson_r) DESC NULLS LAST;
 -- CONCURRENTLY não bloqueia leituras durante refresh.
 -- Unique index obrigatório para CONCURRENTLY funcionar.
 -- ============================================================
-DROP MATERIALIZED VIEW IF EXISTS dag_medallion.mgold_pipeline_health CASCADE;
-CREATE MATERIALIZED VIEW dag_medallion.mgold_pipeline_health AS
-    SELECT * FROM dag_medallion.gold_pipeline_health
-WITH DATA;
-CREATE UNIQUE INDEX ON dag_medallion.mgold_pipeline_health (dag_name, task_name);
-
 DROP MATERIALIZED VIEW IF EXISTS dag_medallion.mgold_sla_breach CASCADE;
 CREATE MATERIALIZED VIEW dag_medallion.mgold_sla_breach AS
     SELECT * FROM dag_medallion.gold_sla_breach
@@ -482,7 +502,6 @@ CREATE UNIQUE INDEX ON dag_medallion.mgold_cross_run_correlation (dag_name, task
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_refresh_gold_views()
 LANGUAGE plpgsql AS $$
 BEGIN
-    REFRESH MATERIALIZED VIEW CONCURRENTLY dag_medallion.mgold_pipeline_health;
     REFRESH MATERIALIZED VIEW CONCURRENTLY dag_medallion.mgold_sla_breach;
     REFRESH MATERIALIZED VIEW CONCURRENTLY dag_medallion.mgold_version_regression;
     REFRESH MATERIALIZED VIEW CONCURRENTLY dag_medallion.mgold_cross_run_correlation;

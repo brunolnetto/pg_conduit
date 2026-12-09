@@ -884,45 +884,58 @@ LANGUAGE sql STABLE AS $$
     ORDER BY fam.depth, fam.dag_name;
 $$;
 
--- Saúde por task física ativa do DAG e dos que ele dispara (#125; era a view
--- dag_medallion.gold_pipeline_health, que continua para os relatórios), das execuções
--- finais do cubo de execução: execuções (engine_executions), sucesso e retry
+-- Saúde por task física dos DAGs dados (#142), da consulta do motor health: execuções
+-- finais do cubo de execução (engine_executions), sucesso e retry
 -- (engine_execution_success_rate, engine_execution_retry_rate), p50, p95 e desvio padrão
--- amostral da duração (engine_execution_duration_*_ms, todas as execuções finais). Os
--- arredondamentos (2 casas, antes do score), o score composto e o rótulo são os de antes:
---   score = (sucesso × 0,6 + (100 − retry) × 0,2 + estabilidade) × min(execuções / 10, 1)
---   estabilidade = 20 se o desvio ≤ p50/2 (ou NULL: uma execução só), senão
---                  20 / (1 + (desvio − p50/2) / p50)
+-- amostral da duração (engine_execution_duration_*_ms, todas as execuções finais). Todas
+-- as tasks com execução, também as de versões antigas (era a view
+-- dag_medallion.gold_pipeline_health, que saiu na #142). Arredondamentos de 2 casas antes
+-- do score; score e rótulo de dag_medallion.fn_health_score/fn_health_label (engine/05).
+-- Lida por conduit.health, pelas cores do Mermaid (engine/08) e pelo alerta
+-- HEALTH_DEGRADED (engine/12). Dentro da run (bitmap e array mensal de saúde, engine/07),
+-- a mesma consulta em SQL estático: dag_medallion.fn_task_health.
+-- Sem DAG (vazio, ou só NULL), vazia.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_engine_health(p_dags TEXT[])
+RETURNS TABLE (dag_name TEXT, task_name TEXT, total_runs BIGINT, success_rate NUMERIC, retry_rate NUMERIC,
+               p50_ms NUMERIC, p95_ms NUMERIC, stddev_ms NUMERIC, health_score NUMERIC, health_label TEXT)
+LANGUAGE plpgsql STABLE ROWS 20 AS $$
+DECLARE
+    v_dags TEXT[] := ARRAY(SELECT d FROM unnest(p_dags) d WHERE d IS NOT NULL);
+BEGIN
+    IF cardinality(v_dags) = 0 THEN
+        RETURN;
+    END IF;
+    RETURN QUERY EXECUTE format($q$
+        WITH m AS (
+            SELECT m.dag_name::TEXT AS dag_name, m.task_name::TEXT AS task_name, m.n::BIGINT AS total_runs,
+                   round(m.ok, 2) AS success_rate, round(m.retry, 2) AS retry_rate,
+                   round(m.p50, 2) AS p50_ms, round(m.p95, 2) AS p95_ms, round(m.sd, 2) AS stddev_ms
+            FROM (%s) m(dag_name, task_name, n, ok, retry, p50, p95, sd)
+        ),
+        scored AS (
+            SELECT m.*, dag_medallion.fn_health_score(m.total_runs, m.success_rate, m.retry_rate, m.p50_ms, m.stddev_ms)
+                        AS health_score
+            FROM m
+        )
+        SELECT s.dag_name, s.task_name, s.total_runs, s.success_rate, s.retry_rate, s.p50_ms, s.p95_ms,
+               s.stddev_ms, s.health_score, dag_medallion.fn_health_label(s.total_runs, s.health_score)
+        FROM scored s
+    $q$, dag_semantic.fn_engine_metrics_sql(v_dags, 'health'));
+END;
+$$;
+
+-- Saúde por task física ativa do DAG e dos que ele dispara (#125): fn_engine_health sobre a
+-- família, só as tasks ativas (fn_dag_family_tasks).
 CREATE OR REPLACE FUNCTION conduit.health(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, task_name TEXT, total_runs BIGINT, success_rate NUMERIC, retry_rate NUMERIC,
                p50_ms NUMERIC, p95_ms NUMERIC, health_score NUMERIC, health_label TEXT)
 LANGUAGE sql STABLE AS $$
-    WITH m AS (
-        SELECT m.dag_name, m.task_name, m.n::BIGINT AS total_runs, round(m.ok, 2) AS success_rate,
-               round(m.retry, 2) AS retry_rate, round(m.p50, 2) AS p50_ms, round(m.p95, 2) AS p95_ms,
-               round(m.sd, 2) AS stddev_ms
-        FROM dag_semantic.fn_engine_metrics(health.dag_name, TRUE, 'health')
-             AS m(dag_name TEXT, task_name TEXT, n NUMERIC, ok NUMERIC, retry NUMERIC, p50 NUMERIC, p95 NUMERIC, sd NUMERIC)
-    ),
-    scored AS (
-        SELECT m.*,
-               round(
-                   ( (m.success_rate * 0.60)
-                     + ((100 - m.retry_rate) * 0.20)
-                     + CASE WHEN COALESCE(m.stddev_ms, 0) > (m.p50_ms * 0.5)
-                            THEN (100 * 0.20 / (1 + (m.stddev_ms - (m.p50_ms * 0.5)) / NULLIF(m.p50_ms, 0)))
-                            ELSE 20.00 END
-                   ) * CASE WHEN m.total_runs < 10 THEN (m.total_runs::NUMERIC / 10) ELSE 1.0 END
-               , 2) AS health_score
-        FROM m
-    )
     SELECT ft.dag_name, s.task_name, s.total_runs, s.success_rate, s.retry_rate, s.p50_ms, s.p95_ms, s.health_score,
-           CASE WHEN s.total_runs < 10    THEN '🔵 CALIBRANDO'
-                WHEN s.health_score >= 95 THEN '🟢 SAUDÁVEL'
-                WHEN s.health_score >= 70 THEN '🟡 ATENÇÃO'
-                ELSE                           '🔴 CRÍTICO' END
+           s.health_label
     FROM dag_engine.fn_dag_family_tasks(health.dag_name) ft
-    JOIN scored s ON s.dag_name = ft.dag_name AND s.task_name = ft.task_name
+    JOIN dag_semantic.fn_engine_health(ARRAY(SELECT f.dag_name FROM dag_engine.fn_dag_family(health.dag_name) f
+                                             ORDER BY f.depth, f.dag_name)) s
+      ON s.dag_name = ft.dag_name AND s.task_name = ft.task_name
     ORDER BY ft.dag_name, s.health_score, s.task_name;
 $$;
 
@@ -980,5 +993,9 @@ COMMENT ON FUNCTION dag_semantic.fn_engine_metrics_sql(TEXT[], TEXT, JSONB) IS
 COMMENT ON FUNCTION dag_semantic.fn_engine_durable_sql(TEXT) IS
     'Forma de uma consulta do motor sem as fontes vivas (vw_engine_task_runs → vw_engine_task_runs_closed): a que uma '
     'réplica com o estado transitório UNLOGGED consegue planejar (#133).';
+COMMENT ON FUNCTION dag_semantic.fn_engine_health(TEXT[]) IS
+    'Saúde por task física dos DAGs dados, de todas as tasks com execução final no cubo (consulta do motor health): '
+    'execuções, sucesso, retry, p50/p95, desvio, health score e rótulo. Lida por conduit.health, pelo Mermaid e pelo '
+    'alerta HEALTH_DEGRADED (era dag_medallion.gold_pipeline_health, #142).';
 COMMENT ON FUNCTION dag_semantic.fn_engine_metrics(TEXT, BOOLEAN, TEXT, JSONB) IS
     'Executa uma consulta de engine_queries para o DAG (p_family: e os DAGs que ele dispara); colunas: group_by e métricas.';

@@ -765,6 +765,12 @@ SELECT * FROM conduit.metrics_rows(ARRAY['engine_execution_p95_ms'], ARRAY['task
   a metric means the same thing in a function and in `conduit.metrics`. Their queries are
   compiled when the semantic catalog changes (`dag_semantic.engine_queries`), not on each
   call, and filter the DAG family (`dag_name IN (...)`) before aggregating.
+- **One health score.** The health score of `conduit.health` is also what the daily
+  health bitmap and monthly array (`conduit.health_history`), the colors of
+  `conduit.mermaid`, the `HEALTH_DEGRADED` alert and the health columns of the monthly
+  report (`conduit.reliability`) use. Inside a run, the bitmap and the array read the same
+  query written as static SQL over the execution cube (its plan is cached instead of
+  compiled and planned on each run); a test keeps the two equal.
 - **The cubes are the source.** The per-DAG functions read the cubes, which are durable
   (they survive a failover with `conduit.set_unlogged_state(true)`, where the new primary
   gets the transient task state empty) and complete: reloading the engine loads into them

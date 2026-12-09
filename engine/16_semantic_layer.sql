@@ -1616,7 +1616,7 @@ $$;
 -- Agregação de uma medida, com o filtro da métrica. Numérica (::NUMERIC), exceto
 -- min/max, que mantêm o tipo da expressão (ex.: a data do primeiro pedido).
 -- Desvio padrão (#125): stddev é o amostral (stddev_samp, o STDDEV do PostgreSQL e o de
--- gold_pipeline_health/conduit.health), stddev_pop o populacional. Como no PostgreSQL:
+-- conduit.health), stddev_pop o populacional. Como no PostgreSQL:
 -- sem linhas, NULL nos dois; com uma linha, stddev NULL e stddev_pop 0. Num cumulative,
 -- o desvio é o das linhas da janela (recalculado, não acumulado).
 CREATE OR REPLACE FUNCTION dag_semantic.fn_measure_sql(p_model JSONB, p_measure TEXT, p_filter TEXT, p_numeric BOOLEAN)

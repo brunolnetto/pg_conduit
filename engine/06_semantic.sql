@@ -197,6 +197,15 @@ agg_sla AS (
     LEFT JOIN task_run_count trc ON trc.dag_name = m.dag_name AND trc.task_name = m.task_name
     GROUP BY m.dag_name, m.mes_referencia
 ),
+-- Tasks fora de calibração: ao menos 10 execuções finais no cubo de execução, a regra do
+-- rótulo de conduit.health (era a materializada mgold_pipeline_health, #142)
+calibrated AS (
+    SELECT c.dag_name, c.task_name
+    FROM dag_medallion.gold_execution_cube c
+    WHERE c.is_final_attempt
+    GROUP BY c.dag_name, c.task_name
+    HAVING COUNT(*) >= 10
+),
 agg_health AS (
     SELECT
         v.dag_name,
@@ -206,9 +215,8 @@ agg_health AS (
         COUNT(DISTINCT h.task_name)                                     AS tasks_monitoradas
     FROM dag_medallion.task_health_array_mensal h
     JOIN dag_engine.dag_versions v ON v.version_id = h.version_id
-    -- Exclui tasks em calibração; usa mview para performance
-    JOIN dag_medallion.mgold_pipeline_health gph ON gph.dag_name = v.dag_name AND gph.task_name = h.task_name
-    WHERE gph.health_label != '🔵 CALIBRANDO'
+    -- Exclui tasks em calibração
+    JOIN calibrated cal ON cal.dag_name = v.dag_name AND cal.task_name = h.task_name
     GROUP BY v.dag_name, h.mes_referencia
 )
 SELECT
@@ -234,6 +242,13 @@ FROM monthly_runs mr
 LEFT JOIN agg_sla    asl ON asl.dag_name = mr.dag_name AND asl.mes_referencia = mr.mes_referencia
 LEFT JOIN agg_health ah  ON ah.dag_name  = mr.dag_name AND ah.mes_referencia  = mr.mes_referencia
 ORDER BY mr.dag_name, mr.mes_referencia DESC;
+
+-- Saúde por task (#142): as views gold_pipeline_health e mgold_pipeline_health saem (a
+-- saúde é dag_semantic.fn_engine_health, sobre o cubo de execução). Aqui, depois de
+-- rpt_monthly_sla_delivery, a última que dependia da materializada; sem CASCADE: uma view
+-- do usuário sobre elas faz a carga falhar com o erro de dependência, em vez de sumir.
+DROP MATERIALIZED VIEW IF EXISTS dag_medallion.mgold_pipeline_health;
+DROP VIEW IF EXISTS dag_medallion.gold_pipeline_health;
 
 -- ============================================================
 -- SEMANTIC 4: Version Impact — removida (#98)

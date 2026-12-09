@@ -7,7 +7,8 @@
 # refresh da materializada no fim de cada run) saem, e os outros leitores passam a ler
 # a mesma consulta do motor (health), pela função interna dag_semantic.fn_engine_health:
 #   - engine/07: bitmap de saúde (proc_upsert_health_cumulative, os dois caminhos) e
-#     array mensal (proc_upsert_health_array), chamados dentro da run;
+#     array mensal (proc_upsert_health_array), chamados dentro da run: a mesma consulta em
+#     SQL estático (dag_medallion.fn_task_health), comparada aqui com fn_engine_health;
 #   - engine/06: rpt_monthly_sla_delivery (tasks fora de calibração; lia a materializada);
 #   - engine/08: cores de saúde do Mermaid (fn_dag_to_mermaid);
 #   - engine/12: alerta HEALTH_DEGRADED (fn_check_alerts), sobre todos os DAGs.
@@ -433,6 +434,29 @@ expect_true "o cenário tem tasks saudáveis, em atenção, críticas (no limite
      FROM t_hr.old_gold_pipeline_health WHERE dag_name LIKE 'hr\_%'"
 
 # ------------------------------------------------------------------------------
+section "Saúde por task: as métricas do motor e a forma estática da run"
+expect_value "fn_engine_health = a view antiga (todas as colunas), por DAG" "" \
+    "SELECT string_agg(d, ',') FROM unnest(ARRAY['hr_main', 'hr_orq', 'hr_bad', 'hr_one']) d
+     WHERE (SELECT array_agg(x::TEXT ORDER BY x::TEXT) FROM dag_semantic.fn_engine_health(ARRAY[d]) x)
+           IS DISTINCT FROM
+           (SELECT array_agg(x::TEXT ORDER BY x::TEXT)
+            FROM (SELECT dag_name::TEXT, task_name::TEXT, total_runs, success_rate, retry_rate, p50_ms, p95_ms, stddev_ms,
+                         health_score, health_label FROM t_hr.old_gold_pipeline_health WHERE dag_name = d) x)"
+expect_value "fn_task_health (estática, dentro da run) = fn_engine_health (métricas do motor), por DAG" "" \
+    "SELECT string_agg(d, ',') FROM unnest(ARRAY['hr_main', 'hr_orq', 'hr_bad', 'hr_one']) d
+     WHERE (SELECT array_agg(x::TEXT ORDER BY x::TEXT) FROM dag_medallion.fn_task_health(d) x)
+           IS DISTINCT FROM (SELECT array_agg(x::TEXT ORDER BY x::TEXT) FROM dag_semantic.fn_engine_health(ARRAY[d]) x)"
+expect_value "vários DAGs numa chamada: a união das chamadas por DAG" "t" \
+    "SELECT (SELECT array_agg(x::TEXT ORDER BY x::TEXT) FROM dag_semantic.fn_engine_health(ARRAY['hr_main', 'hr_bad']) x)
+          = (SELECT array_agg(x::TEXT ORDER BY x::TEXT) FROM (SELECT * FROM dag_medallion.fn_task_health('hr_main')
+                                                               UNION ALL SELECT * FROM dag_medallion.fn_task_health('hr_bad')) x)"
+expect_value "sem DAG, só NULL ou DAG sem execução: vazio" "0|0|0|0" \
+    "SELECT (SELECT count(*) FROM dag_semantic.fn_engine_health('{}')) || '|'
+            || (SELECT count(*) FROM dag_semantic.fn_engine_health(ARRAY[NULL::TEXT])) || '|'
+            || (SELECT count(*) FROM dag_semantic.fn_engine_health(ARRAY['hr_nada'])) || '|'
+            || (SELECT count(*) FROM dag_medallion.fn_task_health(NULL))"
+
+# ------------------------------------------------------------------------------
 section "Versionamento: bitmap de saúde e array mensal (engine/07)"
 # Mesma run, mesmo estado inicial (desfeito entre as duas): a procedure do motor e a
 # referência gravam as mesmas linhas. <prep> prepara o caminho; <proc> é o sufixo.
@@ -557,9 +581,6 @@ expect_value "nenhuma rotina, view ou consulta do motor cita as views (nem o ref
          WHERE n.nspname IN ('conduit', 'dag_engine', 'dag_medallion', 'dag_semantic') AND c.relkind IN ('v', 'm')
            AND pg_get_viewdef(c.oid) LIKE '%pipeline\_health%') d(o)"
 expect_ok "proc_refresh_gold_views continua" "CALL dag_medallion.proc_refresh_gold_views()"
-expect_value "fn_engine_health sem DAG (ou só NULL): vazio" "0|0" \
-    "SELECT (SELECT count(*) FROM dag_semantic.fn_engine_health('{}')) || '|'
-            || (SELECT count(*) FROM dag_semantic.fn_engine_health(ARRAY[NULL::TEXT]))"
 
 section "Recarga do motor sobre uma instalação com as views antigas"
 if [[ "${INSTALL:-script}" == "extension" ]]; then
