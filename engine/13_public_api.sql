@@ -1644,7 +1644,11 @@ BEGIN
         (17, 'alerts',              'Alertas disparados',                       'conduit.alerts(text)', NULL),
         (18, 'remote_dags',         'DAGs disparados em outros clusters',       NULL,
              ARRAY['parent_dag_name','task_name','remote','dag_name','run_date','status','remote_run_id','first_error']),
-        (19, 'mermaid',             'Topologia',                                NULL, NULL)
+        (99, 'mermaid',             'Topologia',                                NULL, NULL),
+        -- Qualidade de dados (#92): por check, a última checagem e as taxas acumuladas
+        (20, 'quality',             'Qualidade de dados por check',             NULL,
+             ARRAY['dag_name','layer','table_name','check_name','column_name','severity','last_run_date','last_status',
+                   'runs_evaluations','runs_pass_rate','days_evaluations','days_pass_rate'])
     ) s(ord, section, title, src, cols);
 END;
 $$;
@@ -1706,7 +1710,18 @@ BEGIN
                                       JOIN conduit.remote_runs rr ON rr.parent_dag_name = f.dag_name
                                       WHERE rr.parent_run_id = (SELECT max(r.run_id) FROM dag_engine.dag_runs r
                                                                 WHERE r.dag_name = f.dag_name)) x),
-        'mermaid',             conduit.mermaid(v_dag))
+        'mermaid',             conduit.mermaid(v_dag),
+        -- Qualidade de dados (#92): a última checagem de cada check (DAG, tabela, check,
+        -- coluna) da família, com as taxas acumuladas até ela; menor aprovação primeiro
+        'quality',             (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.runs_pass_rate, x.dag_name, x.table_name,
+                                                          x.check_name, x.column_name), '[]')
+                                FROM (SELECT DISTINCT ON (q.dag_name, q.table_name, q.check_name, q.column_name)
+                                             q.dag_name, q.layer, q.table_name, q.check_name, q.column_name, q.severity,
+                                             q.run_date AS last_run_date, q.status AS last_status,
+                                             q.runs_evaluations, q.runs_pass_rate, q.days_evaluations, q.days_pass_rate
+                                      FROM conduit.quality(v_dag) q
+                                      ORDER BY q.dag_name, q.table_name, q.check_name, q.column_name,
+                                               q.run_date DESC, q.run_id DESC, q.attempt DESC) x))
     INTO v_doc;
     RETURN v_doc;
 END;
@@ -1788,7 +1803,7 @@ ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN
 COMMENT ON SCHEMA conduit IS
     'API pública do pg_conduit (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
     'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check(). '
-    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), version_impact(), concurrency(), audit_trail(), throughput(), reliability(), health_history(), anomalies(), alerts(), check_alerts(), schedules(), diagnose(). '
+    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), version_impact(), concurrency(), audit_trail(), throughput(), reliability(), health_history(), anomalies(), alerts(), check_alerts(), schedules(), diagnose(), executions(), quality(). '
     'Data contracts: contracts, contract_results, check_contract().';
 COMMENT ON SCHEMA dag_engine IS
     'Interno do pg_conduit: metadados, execução e versionamento. Use o schema conduit; '
@@ -1914,7 +1929,7 @@ COMMENT ON FUNCTION conduit.health_history(TEXT) IS
 COMMENT ON FUNCTION conduit.anomalies(TEXT) IS
     'Duração fora do normal (z-score), volume fora do normal e incidentes classificados pela topologia.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT) IS
-    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, version_impact, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, mermaid.';
+    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, version_impact, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, remote_dags, mermaid, quality.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT, TEXT) IS
     'O diagnóstico como texto: format ''json'' (indentado) ou ''markdown'' (uma tabela por seção e o Mermaid num bloco).';
 COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS

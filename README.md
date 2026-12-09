@@ -48,7 +48,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
    Observability model:
    - **Bronze**: raw execution/state snapshots
    - **Silver**: normalized dimensions/facts (`dim_task` per version, `dim_run`, `fato_task_exec` per attempt)
-   - **Gold**: the execution cube (`gold_execution_cube`) and SLA, critical-path, and health-oriented analytics
+   - **Gold**: the execution cube (`gold_execution_cube`), the data quality cube (`gold_quality_cube`) and SLA, critical-path, and health-oriented analytics
 
 3. **`dag_semantic`**  
    Reporting/consumption layer for operational and management views.
@@ -301,7 +301,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
 | `conduit.executions(dag_name)` | the execution cube: one row per run × task × attempt, with version, date, topology, chunk, outcome, duration, queue wait, volume, SLA and metrics accumulated up to that run, see [Execution cube](#execution-cube) |
 | `conduit.table_layers` | tables with a registered layer or touched by active tasks: layer (NULL = not registered), tasks that write and read each one |
-| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
+| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`, `quality`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
 | `conduit.version_impact(dag_name)` | per task and version, against the previous one: success rate, logical-task wall, p95, queue wait and an impact signal (INCREMENTAL runs only) |
 | `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition |
 | `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, when an attempt fails (retry or final failure), its error |
@@ -315,11 +315,12 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
 | `conduit.contract_results` | every contract check of every run: status, failing rows, detail |
 | `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
+| `conduit.quality(dag_name)` | the data quality cube: one row per run × table × check × attempt, with version, date, table layer, severity, pass/warn/fail, failing rows and pass rates accumulated up to that run, see [Data quality cube](#data-quality-cube) |
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
 `task_performance`, `diff_versions(dag_name)`, `version_impact`, `concurrency`, `audit_trail`, `throughput`, `reliability`,
-`health_history`, `anomalies`, `alerts`, `executions`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
+`health_history`, `anomalies`, `alerts`, `executions`, `quality`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
 triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
 ### Execution cube
@@ -353,6 +354,34 @@ FROM conduit.executions('daily') WHERE is_final_attempt ORDER BY task_name, run_
 Underneath, `dag_engine.state_transitions` records the attempt of each transition and, when
 an attempt fails, its error; `fato_task_exec` has one row per attempt, and `dim_task` one
 row per version × task, so an old execution keeps the topology it ran with.
+
+### Data quality cube
+
+`conduit.quality(dag_name)` reads `dag_medallion.gold_quality_cube`, loaded for each run
+(backfills included) from `conduit.contract_results`, in the same telemetry step as the
+execution cube:
+
+- **Grain: run × table × check × attempt**, one row per contract check of each attempt of
+  the gate task (`gate_task`, `attempt`, `is_final_attempt`).
+- **Dimensions, denormalized:** DAG, version, `run_date`, `day_of_week`, `month`, run type,
+  table, its layer (`conduit.set_layer`, as it was when the row was first loaded; NULL when
+  the table has no layer), check, column (or expression name) and severity.
+- **Measures of that check:** `status`, and `passed`, `warned`, `failed` as 0/1 so they
+  sum; `failing_rows` (0 when the check passed).
+- **Rates accumulated up to that run**, per DAG × table × check × column, over every check
+  (each attempt counts), in the two windows of the execution cube: `days_*` over the last N
+  days up to `run_date` (`dag_engine.analytics_window_days`, default 30) and `runs_*` over
+  the last N runs in which that check ran (`dag_engine.analytics_window_runs`, default 20).
+  Each has evaluations, pass, warn and fail rates and the failing rows summed.
+
+```sql
+-- pass rate per layer over time
+SELECT run_date, layer, round(100.0 * sum(passed) / count(*), 2) AS pass_rate
+FROM conduit.quality('daily') GROUP BY run_date, layer ORDER BY run_date, layer;
+```
+
+`conduit.diagnose` has a `quality` section: the latest check of each table × check × column,
+with its accumulated rates, lowest pass rate first.
 `dag_semantic.vw_master` and `dag_semantic.dashboard_config` were removed: the cube replaces
 the first, and nothing read the second.
 
