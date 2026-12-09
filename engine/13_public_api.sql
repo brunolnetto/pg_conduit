@@ -1946,6 +1946,10 @@ $$;
 -- ------------------------------------------------------------------------------
 -- Tabelas temporárias de trabalho (DROP TABLE IF EXISTS) não devem gerar NOTICE para o usuário
 ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN) SET client_min_messages = warning;
+-- JIT desligado em conduit.diagnose: a consulta única que monta o documento incorpora as
+-- funções SQL de todas as seções, e a estimativa de custo passa de jit_above_cost. Compilar
+-- custava ~20 s por chamada para uma consulta que roda em ~0,25 s (como no #45).
+ALTER FUNCTION conduit.diagnose(TEXT) SET jit = off;
 
 COMMENT ON SCHEMA conduit IS
     'API pública do pg_conduit (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
