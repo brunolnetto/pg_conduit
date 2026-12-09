@@ -307,7 +307,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.executions(dag_name)` | the execution cube: one row per run × task × attempt, with version, date, topology, chunk, outcome, duration, queue wait, volume, SLA and metrics accumulated up to that run, see [Execution cube](#execution-cube) |
 | `conduit.run_facts(dag_name)` | the run cube: one row per run, with version, date, origin (`trigger_source`), milestones, wall, work, parallelism, critical path, queue, tasks by status, retries and volume, see [Run cube](#run-cube) |
 | `conduit.table_layers` | tables with a registered layer or touched by active tasks: layer (NULL = not registered), tasks that write and read each one |
-| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`, `quality`, `run_facts` (the 30 latest runs)); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
+| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`, `quality`, `run_facts` (the 30 latest runs), `dora` (the last `dag_engine.analytics_window_days` days)); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
 | `conduit.version_impact(dag_name)` | per task and version, against the previous one: success rate, logical-task wall, p95, queue wait and an impact signal (INCREMENTAL runs only) |
 | `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition |
 | `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, when an attempt fails (retry or final failure), its error |
@@ -325,10 +325,13 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
 | `conduit.metrics(metrics, group_by, "where", grain, fill_gaps)`, `conduit.metrics_rows(...)`, `conduit.explain_metrics(...)` | semantic layer queries: metrics × dimensions × filter × grain as JSONB, as rows, or the generated SQL; `conduit.semantic_models`, `conduit.semantic_metrics`, `conduit.semantic_versions`, `conduit.diff_semantic(from_version_id, to_version_id)`, see [Semantic layer](#semantic-layer) |
 | `conduit.occupancy(dag_name, from_ts, to_ts, grain DEFAULT '1 minute')` | the occupancy cube: per interval of the grain, tasks running and queued (mean and peak), worker occupancy, time with a queue and time with a queue and no free slot; intervals with no activity show zero, see [Occupancy cube](#occupancy-cube) |
+| `conduit.changes(dag_name)` | the change cube: one row per published version, with bump, `deployed_by`, change types, tasks added/removed/changed, contracts tightened/loosened, lead time and whether it failed in its first N runs, see [Change and incident cubes, DORA](#change-and-incident-cubes-dora) |
+| `conduit.incidents(dag_name)` | the incident cube: one row per incident, from the first alert to the first healthy run after it, with task, alert type, version, alerts absorbed and time to recover |
+| `conduit.dora(dag_name, from_ts DEFAULT NULL, to_ts DEFAULT NULL)` | DORA metrics per DAG over a window (default: the last 30 days): deployment frequency, lead time, change failure rate and time to restore |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
 `task_performance`, `diff_versions(dag_name)`, `version_impact`, `concurrency`, `audit_trail`, `throughput`, `reliability`,
-`health_history`, `anomalies`, `alerts`, `executions`, `quality`, `occupancy`, `run_facts`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
+`health_history`, `anomalies`, `alerts`, `executions`, `quality`, `occupancy`, `run_facts`, `changes`, `incidents`, `dora`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
 triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
 ### Execution cube
@@ -477,6 +480,65 @@ with activity. Use it to size workers and to place schedules.
 SELECT dag_name, bucket_start, running_avg, running_peak, occupancy_pct, saturated_seconds
 FROM conduit.occupancy('daily', now()::timestamp - interval '1 day', now()::timestamp, '1 hour');
 ```
+
+### Change and incident cubes, DORA
+
+Two more cubes in `dag_medallion`, crossed with the run cube into the DORA metrics of the
+pipeline.
+
+**Change cube** (`gold_change_cube`, read with `conduit.changes(dag_name)`): one row per
+published version, loaded at deploy time (and, on upgrade, for every version without a row),
+diffed against its parent version.
+
+- **Dimensions:** DAG, `deployed_at` (`deploy_date`, `day_of_week`, `month`), `deployed_by`,
+  `bump` (`INITIAL`, `MAJOR`, `MINOR`, `PATCH`, from the version tags) and `change_types`:
+  `ADDED`, `REMOVED`, `PROC_CHANGED`, `DEPS_CHANGED`, `CONFIG_CHANGED` (as in
+  `conduit.diff_versions`), `CONTRACT_TIGHTENED`, `CONTRACT_LOOSENED`, `CONTRACT_CHANGED`,
+  `SCHEDULE_CHANGED` and `MANIFEST_CHANGED` (description, `allow_disconnected`,
+  `lineage_check`). The first deploy is `{INITIAL}`, with every task counted as added.
+- **Measures:** `tasks_total`, `tasks_added`, `tasks_removed`, `tasks_changed` (tasks with a
+  changed routine, dependencies or settings) and the contracts (tables) with a rule
+  tightened, loosened or changed with no possible comparison.
+- **From the runs of the version**, computed when read from the run cube:
+  `first_success_at` and `lead_time_ms`, and `first_runs` / `first_runs_failed` /
+  `change_failed` over the first N runs (see below).
+
+**Incident cube** (`gold_incident_cube`, read with `conduit.incidents(dag_name)`): an
+accumulating snapshot, one row per incident.
+
+- **Start:** an alert of the DAG (`alert_log`: health, SLA, degradation streak, failover
+  recovery) while the DAG has no open incident. It gives the incident its id (the
+  `alert_id`), task, alert type and date; the version is the one published at that moment.
+- **End:** the first healthy run after the alert: a run of the DAG, of any type, with status
+  `SUCCESS` and **created at or after the alert**, the one that finishes first. A run already
+  in progress when the alert fired does not count: it may be the one that caused it.
+  `time_to_recover_ms` = its end − the alert.
+- Alerts of the DAG fired while the incident is open join it (`alerts_count`,
+  `alert_types`, `last_alert_at`); an alert at or after the recovery opens a new one. With no
+  healthy run yet the incident stays open (`is_open`).
+- **Load:** in the global refresh after each run (and at the end of a catchup): open
+  incidents are rewritten and new ones opened; closed ones do not change. `clear_run`
+  recomputes the DAG's incidents whose recovery may depend on the cleared run; `reset_dag`
+  deletes both cubes' rows.
+
+**`conduit.dora(dag_name, from_ts, to_ts)`**: one row per DAG of the family over the window
+`[from_ts, to_ts)` (default: the last `dag_engine.analytics_window_days` days, 30, up to now):
+
+| Metric | Definition |
+|---|---|
+| `deployments`, `deploys_per_week` | versions published in the window (the first deploy counts) |
+| `lead_time_median_ms`, `lead_time_avg_ms` | deploy → end of the first successful run of that version, over the versions of the window that already have one |
+| `change_failure_rate` | `changes_failed` / `changes_evaluated` × 100: a version fails when any of its **first N runs** (creation order, any run type) ends `FAILED` or `DEADLOCK`; it is evaluated once one of them has finished. N is `dag_engine.change_failure_runs` (default 3, reported as `failure_window_runs`) |
+| `incidents`, `incidents_recovered`, `incidents_open` | incidents opened in the window |
+| `time_to_restore_median_ms`, `time_to_restore_avg_ms` | over the recovered incidents opened in the window |
+
+```sql
+-- DORA over the last quarter, and the versions that failed
+SELECT * FROM conduit.dora('daily', now()::timestamp - interval '90 days', now()::timestamp);
+SELECT version, bump, change_types, lead_time_ms FROM conduit.changes('daily') WHERE change_failed;
+```
+
+`conduit.diagnose` has a `dora` section with the default window.
 
 ### Semantic layer
 

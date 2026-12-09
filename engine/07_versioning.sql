@@ -655,6 +655,8 @@ BEGIN
     SET resolved_layers = dag_engine.fn_spec_layers(p_spec)
     WHERE version_id = v_new_version_id;
 
+    CALL dag_medallion.proc_upsert_change_cube(v_new_version_id);   -- cubo de mudança (#93, engine/14)
+
     RAISE NOTICE '✅ DAG "%" deployada como "%" (bump: %) — Version ID: % (parent: %)',
         v_dag_name,
         v_suggestion.suggested_tag,

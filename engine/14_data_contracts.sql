@@ -1160,3 +1160,412 @@ COMMENT ON FUNCTION conduit.quality(TEXT) IS
     '(de contract_results), com versão, data, camada da tabela, severidade, aprovado/aviso/reprovado, linhas '
     'reprovadas e as taxas acumuladas até aquela run em duas janelas (dias e runs; GUCs '
     'dag_engine.analytics_window_days e analytics_window_runs).';
+
+-- ============================================================
+-- GOLD: cubos de mudança e de incidentes, e métricas DORA (#93, parte 2 do #67)
+-- ============================================================
+-- Mudança (fato por evento): uma linha por versão publicada (dag_versions), com o diff
+-- contra a versão pai. Carregada no deploy (proc_deploy_dag); a carga do motor preenche
+-- as versões que ainda não têm linha. Dimensões: DAG, data do deploy, bump, deployed_by e
+-- tipos de mudança. Medidas: tasks adicionadas, removidas e alteradas; contratos
+-- apertados, afrouxados e mudados.
+--   bump: das tags (a da versão contra a da pai): INITIAL (sem pai), MAJOR, MINOR, PATCH;
+--         NULL se uma das tags não é semver.
+--   change_types (ordenados): ADDED, REMOVED, PROC_CHANGED, DEPS_CHANGED, CONFIG_CHANGED
+--         (fn_diff_versions), CONTRACT_TIGHTENED, CONTRACT_LOOSENED, CONTRACT_CHANGED
+--         (fn_contract_changes: aperta, afrouxa, muda), SCHEDULE_CHANGED e MANIFEST_CHANGED
+--         (description, allow_disconnected, lineage_check). O primeiro deploy é {INITIAL},
+--         com todas as tasks como adicionadas e nenhum contrato contado.
+--   contracts_*: contratos (tabelas) com ao menos uma regra que aperta / afrouxa / muda.
+CREATE TABLE IF NOT EXISTS dag_medallion.gold_change_cube (
+    version_id          INT          PRIMARY KEY,
+    dag_name            VARCHAR(100) NOT NULL,
+    version_tag         VARCHAR(50),
+    parent_version_id   INT,
+    parent_version_tag  VARCHAR(50),
+    deployed_at         TIMESTAMP,
+    deploy_date         DATE,
+    day_of_week         INT,           -- 0 = domingo
+    month               DATE,
+    deployed_by         TEXT,
+    bump                VARCHAR(10),   -- INITIAL | MAJOR | MINOR | PATCH | NULL
+    change_types        TEXT[],
+    change_summary      TEXT,
+    tasks_total         INT,
+    tasks_added         INT,
+    tasks_removed       INT,
+    tasks_changed       INT,
+    contracts_tightened INT,
+    contracts_loosened  INT,
+    contracts_changed   INT,
+    loaded_at           TIMESTAMP DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS idx_gold_change_cube_dag ON dag_medallion.gold_change_cube (dag_name, deployed_at);
+
+-- Sem argumento: carrega as versões que ainda não têm linha (a carga do motor faz isso).
+-- Com version_id: regrava a linha da versão (idempotente).
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_change_cube(p_version_id INT DEFAULT NULL)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_id      INT;
+    v         RECORD;
+    v_ptag    TEXT;
+    v_new     JSONB;
+    v_old     JSONB;
+    v_bump    TEXT;
+    v_types   TEXT[] := '{}';
+    v_total   INT;
+    v_added   INT := 0;
+    v_removed INT := 0;
+    v_changed INT := 0;
+    v_ct      INT := 0;
+    v_cl      INT := 0;
+    v_cc      INT := 0;
+BEGIN
+    IF p_version_id IS NULL THEN
+        FOR v_id IN
+            SELECT dv.version_id FROM dag_engine.dag_versions dv
+            WHERE NOT EXISTS (SELECT 1 FROM dag_medallion.gold_change_cube g WHERE g.version_id = dv.version_id)
+            ORDER BY dv.version_id
+        LOOP
+            CALL dag_medallion.proc_upsert_change_cube(v_id);
+        END LOOP;
+        RETURN;
+    END IF;
+
+    DELETE FROM dag_medallion.gold_change_cube WHERE version_id = p_version_id;
+    SELECT dv.version_id, dv.dag_name, dv.version_tag, dv.spec, dv.parent_version, dv.deployed_at,
+           dv.deployed_by, dv.change_summary
+    INTO v FROM dag_engine.dag_versions dv WHERE dv.version_id = p_version_id;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+
+    v_new := dag_engine.fn_normalize_spec(v.spec);
+    v_total := jsonb_array_length(COALESCE(v_new->'tasks', v_new));
+
+    IF v.parent_version IS NULL THEN
+        -- Primeiro deploy: tudo é novo; nenhum contrato conta como apertado
+        v_bump := 'INITIAL'; v_types := ARRAY['INITIAL']; v_added := v_total;
+    ELSE
+        SELECT pv.version_tag, dag_engine.fn_normalize_spec(pv.spec) INTO v_ptag, v_old
+        FROM dag_engine.dag_versions pv WHERE pv.version_id = v.parent_version;
+        BEGIN
+            SELECT CASE WHEN a.major <> b.major THEN 'MAJOR' WHEN a.minor <> b.minor THEN 'MINOR'
+                        WHEN a.patch <> b.patch THEN 'PATCH' END
+            INTO v_bump
+            FROM dag_engine.fn_parse_semver(v_ptag) a, dag_engine.fn_parse_semver(v.version_tag) b;
+        EXCEPTION WHEN OTHERS THEN
+            v_bump := NULL;   -- tag fora do semver
+        END;
+
+        SELECT count(*) FILTER (WHERE d.change_type = 'ADDED'),
+               count(*) FILTER (WHERE d.change_type = 'REMOVED'),
+               count(DISTINCT d.task_name) FILTER (WHERE d.change_type NOT IN ('ADDED', 'REMOVED')),
+               COALESCE(array_agg(DISTINCT d.change_type), '{}')
+        INTO v_added, v_removed, v_changed, v_types
+        FROM dag_engine.fn_diff_versions(v.parent_version, p_version_id) d;
+
+        WITH a AS (SELECT c->>'table' AS tbl, c FROM jsonb_array_elements(COALESCE(v_old->'contracts', '[]')) c),
+             b AS (SELECT c->>'table' AS tbl, c FROM jsonb_array_elements(COALESCE(v_new->'contracts', '[]')) c)
+        SELECT count(DISTINCT COALESCE(a.tbl, b.tbl)) FILTER (WHERE x.change = 'aperta'),
+               count(DISTINCT COALESCE(a.tbl, b.tbl)) FILTER (WHERE x.change = 'afrouxa'),
+               count(DISTINCT COALESCE(a.tbl, b.tbl)) FILTER (WHERE x.change = 'muda')
+        INTO v_ct, v_cl, v_cc
+        FROM a FULL JOIN b ON a.tbl = b.tbl
+        CROSS JOIN LATERAL dag_engine.fn_contract_changes(a.c, b.c) x
+        WHERE a.c IS DISTINCT FROM b.c;
+
+        IF v_ct > 0 THEN v_types := v_types || 'CONTRACT_TIGHTENED'::TEXT; END IF;
+        IF v_cl > 0 THEN v_types := v_types || 'CONTRACT_LOOSENED'::TEXT; END IF;
+        IF v_cc > 0 THEN v_types := v_types || 'CONTRACT_CHANGED'::TEXT; END IF;
+        IF (v_old->>'schedule') IS DISTINCT FROM (v_new->>'schedule') THEN
+            v_types := v_types || 'SCHEDULE_CHANGED'::TEXT;
+        END IF;
+        IF (v_old->>'description') IS DISTINCT FROM (v_new->>'description')
+           OR (v_old->>'allow_disconnected')::BOOLEAN IS DISTINCT FROM (v_new->>'allow_disconnected')::BOOLEAN
+           OR (v_old->>'lineage_check') IS DISTINCT FROM (v_new->>'lineage_check') THEN
+            v_types := v_types || 'MANIFEST_CHANGED'::TEXT;
+        END IF;
+        SELECT COALESCE(array_agg(DISTINCT t COLLATE "C" ORDER BY t COLLATE "C"), '{}') INTO v_types FROM unnest(v_types) t;
+    END IF;
+
+    INSERT INTO dag_medallion.gold_change_cube (
+        version_id, dag_name, version_tag, parent_version_id, parent_version_tag, deployed_at, deploy_date,
+        day_of_week, month, deployed_by, bump, change_types, change_summary,
+        tasks_total, tasks_added, tasks_removed, tasks_changed,
+        contracts_tightened, contracts_loosened, contracts_changed
+    ) VALUES (
+        v.version_id, v.dag_name, v.version_tag, v.parent_version, v_ptag, v.deployed_at, v.deployed_at::DATE,
+        EXTRACT(DOW FROM v.deployed_at)::INT, date_trunc('month', v.deployed_at)::DATE, v.deployed_by,
+        v_bump, v_types, v.change_summary,
+        v_total, v_added, v_removed, v_changed, v_ct, v_cl, v_cc
+    );
+END;
+$$;
+
+-- Incidentes (snapshot acumulativo): uma linha por incidente, de aberto a recuperado.
+--   Início: um alerta (alert_log) do DAG quando não há incidente aberto do DAG. O alerta
+--           dá o incident_id (alert_id), a task, o tipo e a data; a versão é a publicada
+--           até aquele momento (a de deployed_at mais recente <= opened_at).
+--   Fim:    a primeira run saudável depois do alerta: run do DAG (qualquer tipo) com status
+--           SUCCESS, criada a partir do alerta (created_at >= opened_at), a que termina
+--           primeiro (gold_run_cube). Uma run que já rodava quando o alerta disparou não
+--           conta: ela pode ser a que o causou.
+--   Alertas do DAG disparados com o incidente aberto (fired_at < recovered_at) entram nele
+--   (alerts_count, alert_types, last_alert_at); um alerta a partir da recuperação abre outro.
+--   Sem run saudável, o incidente fica aberto (is_open, recovered_at NULL).
+-- Carga no refresh global (proc_refresh_global_telemetry): por DAG, regrava os incidentes
+-- abertos e abre os novos, a partir da última recuperação; os fechados não mudam.
+-- clear_run recalcula os incidentes do DAG cuja recuperação pode depender da run limpa.
+CREATE TABLE IF NOT EXISTS dag_medallion.gold_incident_cube (
+    incident_id         INT          PRIMARY KEY,   -- alert_id do alerta que abriu o incidente
+    dag_name            VARCHAR(100) NOT NULL,
+    task_name           VARCHAR(100),
+    alert_type          VARCHAR(50),
+    version_id          INT,
+    version_tag         VARCHAR(50),
+    opened_at           TIMESTAMP    NOT NULL,
+    opened_date         DATE,
+    day_of_week         INT,           -- 0 = domingo
+    month               DATE,
+    last_alert_at       TIMESTAMP,
+    alerts_count        INT,
+    alert_types         TEXT[],
+    recovery_run_id     INT,
+    recovered_at        TIMESTAMP,
+    time_to_recover_ms  NUMERIC,
+    is_open             BOOLEAN      NOT NULL,
+    loaded_at           TIMESTAMP DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS idx_gold_incident_cube_dag ON dag_medallion.gold_incident_cube (dag_name, opened_at);
+
+-- Sem argumento: todos os DAGs com alertas depois da última recuperação; com dag_name, só ele
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_incident_cube(p_dag_name TEXT DEFAULT NULL)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_dag      TEXT;
+    v_from     TIMESTAMP;
+    v_alert_id INT;
+    v_type     TEXT;
+    v_task     TEXT;
+    v_opened   TIMESTAMP;
+    v_run_id   INT;
+    v_rec_at   TIMESTAMP;
+    v_last_at  TIMESTAMP;
+    v_last_id  INT;
+BEGIN
+    -- Duas cargas concorrentes (runs que terminam juntas) regravariam os mesmos incidentes
+    PERFORM pg_advisory_xact_lock(hashtext('dag_medallion.proc_upsert_incident_cube'));
+
+    FOR v_dag IN
+        SELECT DISTINCT al.dag_name FROM dag_engine.alert_log al
+        WHERE al.dag_name IS NOT NULL
+          AND (p_dag_name IS NULL OR al.dag_name = p_dag_name)
+          AND al.fired_at >= COALESCE((SELECT max(c.recovered_at) FROM dag_medallion.gold_incident_cube c
+                                       WHERE c.dag_name = al.dag_name AND NOT c.is_open), '-infinity')
+    LOOP
+        DELETE FROM dag_medallion.gold_incident_cube WHERE dag_name = v_dag AND is_open;
+        SELECT COALESCE(max(c.recovered_at), '-infinity') INTO v_from
+        FROM dag_medallion.gold_incident_cube c WHERE c.dag_name = v_dag;
+        v_last_at := '-infinity'; v_last_id := NULL;
+
+        LOOP
+            SELECT al.alert_id, al.alert_type, al.task_name, al.fired_at
+            INTO v_alert_id, v_type, v_task, v_opened
+            FROM dag_engine.alert_log al
+            WHERE al.dag_name = v_dag AND al.fired_at >= v_from
+              -- depois do alerta que abriu o anterior (recuperação no mesmo instante do alerta)
+              AND (v_last_id IS NULL OR (al.fired_at, al.alert_id) > (v_last_at, v_last_id))
+            ORDER BY al.fired_at, al.alert_id LIMIT 1;
+            EXIT WHEN NOT FOUND;
+
+            v_run_id := NULL; v_rec_at := NULL;
+            SELECT rc.run_id, rc.finished_at INTO v_run_id, v_rec_at
+            FROM dag_medallion.gold_run_cube rc
+            WHERE rc.dag_name = v_dag AND rc.run_status = 'SUCCESS'
+              AND rc.created_at >= v_opened AND rc.finished_at IS NOT NULL
+            ORDER BY rc.finished_at, rc.run_id LIMIT 1;
+
+            INSERT INTO dag_medallion.gold_incident_cube (
+                incident_id, dag_name, task_name, alert_type, version_id, version_tag,
+                opened_at, opened_date, day_of_week, month, last_alert_at, alerts_count, alert_types,
+                recovery_run_id, recovered_at, time_to_recover_ms, is_open
+            )
+            SELECT v_alert_id, v_dag, v_task, v_type, dv.version_id, dv.version_tag,
+                   v_opened, v_opened::DATE, EXTRACT(DOW FROM v_opened)::INT, date_trunc('month', v_opened)::DATE,
+                   x.last_at, x.n, x.types,
+                   v_run_id, v_rec_at, EXTRACT(EPOCH FROM (v_rec_at - v_opened)) * 1000, v_run_id IS NULL
+            FROM (SELECT max(al.fired_at) AS last_at, count(*)::INT AS n,
+                         array_agg(DISTINCT al.alert_type::TEXT ORDER BY al.alert_type::TEXT) AS types
+                  FROM dag_engine.alert_log al
+                  WHERE al.dag_name = v_dag AND al.fired_at >= v_opened
+                    AND (v_rec_at IS NULL OR al.fired_at < v_rec_at OR al.alert_id = v_alert_id)) x
+            LEFT JOIN LATERAL (
+                SELECT pv.version_id, pv.version_tag FROM dag_engine.dag_versions pv
+                WHERE pv.dag_name = v_dag AND pv.deployed_at <= v_opened
+                ORDER BY pv.deployed_at DESC, pv.version_id DESC LIMIT 1
+            ) dv ON TRUE;
+
+            EXIT WHEN v_run_id IS NULL;   -- aberto: absorve todos os alertas seguintes
+            v_from := v_rec_at; v_last_at := v_opened; v_last_id := v_alert_id;
+        END LOOP;
+    END LOOP;
+END;
+$$;
+
+-- Instalações existentes: versões e alertas anteriores aos cubos
+CALL dag_medallion.proc_upsert_change_cube();
+CALL dag_medallion.proc_upsert_incident_cube();
+
+-- N da taxa de falha por mudança: as N primeiras runs de cada versão (GUC
+-- dag_engine.change_failure_runs, padrão 3)
+CREATE OR REPLACE FUNCTION dag_engine.fn_change_failure_runs()
+RETURNS INT LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN GREATEST(COALESCE(NULLIF(current_setting('dag_engine.change_failure_runs', true), '')::INT, 3), 1);
+END;
+$$;
+
+-- Janela de conduit.dora: [from_ts, to_ts); sem argumentos, os últimos
+-- dag_engine.analytics_window_days dias (padrão 30) até agora
+CREATE OR REPLACE FUNCTION dag_engine.fn_dora_window(p_from TIMESTAMP, p_to TIMESTAMP)
+RETURNS TABLE (from_ts TIMESTAMP, to_ts TIMESTAMP) LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_to   TIMESTAMP := COALESCE(p_to, localtimestamp);
+    v_from TIMESTAMP := COALESCE(p_from, v_to - make_interval(days => GREATEST(COALESCE(
+                            NULLIF(current_setting('dag_engine.analytics_window_days', true), '')::INT, 30), 1)));
+BEGIN
+    IF v_to <= v_from THEN
+        RAISE EXCEPTION 'Janela inválida: to_ts (%) deve ser posterior a from_ts (%)', v_to, v_from;
+    END IF;
+    RETURN QUERY SELECT v_from, v_to;
+END;
+$$;
+
+-- Cubo de mudança do DAG e dos DAGs que ele dispara, com o que depende das runs da versão
+-- (gold_run_cube), calculado na leitura:
+--   first_success_at / lead_time_ms: fim da primeira run SUCCESS da versão; lead time =
+--     esse fim − deployed_at (NULL enquanto a versão não tem run bem-sucedida);
+--   first_runs / first_runs_failed: as N primeiras runs da versão (ordem de criação, todo
+--     tipo de run; N = dag_engine.change_failure_runs) e quantas terminaram FAILED ou DEADLOCK;
+--   change_failed: alguma delas falhou; NULL enquanto nenhuma terminou.
+CREATE OR REPLACE FUNCTION conduit.changes(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, version_id INT, version TEXT, parent_version TEXT, deployed_at TIMESTAMP,
+               deploy_date DATE, day_of_week INT, month DATE, deployed_by TEXT, bump TEXT, change_types TEXT[],
+               change_summary TEXT, tasks_total INT, tasks_added INT, tasks_removed INT, tasks_changed INT,
+               contracts_tightened INT, contracts_loosened INT, contracts_changed INT,
+               first_success_at TIMESTAMP, lead_time_ms NUMERIC,
+               failure_window_runs INT, first_runs INT, first_runs_failed INT, change_failed BOOLEAN)
+LANGUAGE sql STABLE AS $$
+    SELECT c.dag_name::TEXT, c.version_id, c.version_tag::TEXT, c.parent_version_tag::TEXT, c.deployed_at,
+           c.deploy_date, c.day_of_week, c.month, c.deployed_by, c.bump::TEXT, c.change_types,
+           c.change_summary, c.tasks_total, c.tasks_added, c.tasks_removed, c.tasks_changed,
+           c.contracts_tightened, c.contracts_loosened, c.contracts_changed,
+           s.first_success_at, round(EXTRACT(EPOCH FROM (s.first_success_at - c.deployed_at)) * 1000),
+           dag_engine.fn_change_failure_runs(), COALESCE(w.runs, 0)::INT, COALESCE(w.failed, 0)::INT,
+           CASE WHEN w.finished > 0 THEN w.failed > 0 END
+    FROM dag_engine.fn_dag_family(changes.dag_name) f
+    JOIN dag_medallion.gold_change_cube c ON c.dag_name = f.dag_name
+    LEFT JOIN LATERAL (
+        SELECT min(rc.finished_at) AS first_success_at FROM dag_medallion.gold_run_cube rc
+        WHERE rc.version_id = c.version_id AND rc.run_status = 'SUCCESS'
+    ) s ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT count(*) AS runs,
+               count(*) FILTER (WHERE x.run_status IN ('FAILED', 'DEADLOCK'))            AS failed,
+               count(*) FILTER (WHERE x.run_status IN ('SUCCESS', 'FAILED', 'DEADLOCK')) AS finished
+        FROM (SELECT rc.run_status FROM dag_medallion.gold_run_cube rc
+              WHERE rc.version_id = c.version_id
+              ORDER BY rc.created_at, rc.run_id LIMIT dag_engine.fn_change_failure_runs()) x
+    ) w ON TRUE
+    ORDER BY f.depth, c.dag_name, c.deployed_at, c.version_id;
+$$;
+
+-- Cubo de incidentes do DAG e dos DAGs que ele dispara (dag_medallion.gold_incident_cube)
+CREATE OR REPLACE FUNCTION conduit.incidents(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, incident_id INT, task_name TEXT, alert_type TEXT, version TEXT,
+               opened_at TIMESTAMP, opened_date DATE, day_of_week INT, month DATE, last_alert_at TIMESTAMP,
+               alerts_count INT, alert_types TEXT[], recovery_run_id INT, recovered_at TIMESTAMP,
+               time_to_recover_ms NUMERIC, is_open BOOLEAN)
+LANGUAGE sql STABLE AS $$
+    SELECT i.dag_name::TEXT, i.incident_id, i.task_name::TEXT, i.alert_type::TEXT, i.version_tag::TEXT,
+           i.opened_at, i.opened_date, i.day_of_week, i.month, i.last_alert_at,
+           i.alerts_count, i.alert_types, i.recovery_run_id, i.recovered_at,
+           i.time_to_recover_ms, i.is_open
+    FROM dag_engine.fn_dag_family(incidents.dag_name) f
+    JOIN dag_medallion.gold_incident_cube i ON i.dag_name = f.dag_name
+    ORDER BY i.opened_at, f.depth, i.dag_name, i.incident_id;
+$$;
+
+-- Métricas DORA do DAG e dos DAGs que ele dispara, uma linha por DAG, na janela
+-- [from_ts, to_ts) (fn_dora_window), cruzando mudança × run × incidente:
+--   deployments / deploys_per_week: versões publicadas na janela (o primeiro deploy conta);
+--   lead time (mediana e média): das versões publicadas na janela que já têm run bem-sucedida;
+--   change_failure_rate: % das versões publicadas na janela, com alguma das N primeiras runs
+--     terminada (changes_evaluated), em que alguma delas falhou (changes_failed);
+--   incidentes abertos na janela; tempo de recuperação (mediana e média) dos já recuperados.
+CREATE OR REPLACE FUNCTION conduit.dora(dag_name TEXT, from_ts TIMESTAMP DEFAULT NULL, to_ts TIMESTAMP DEFAULT NULL)
+RETURNS TABLE (dag_name TEXT, from_ts TIMESTAMP, to_ts TIMESTAMP, deployments INT, deploys_per_week NUMERIC,
+               lead_time_median_ms NUMERIC, lead_time_avg_ms NUMERIC,
+               changes_evaluated INT, changes_failed INT, change_failure_rate NUMERIC, failure_window_runs INT,
+               incidents INT, incidents_recovered INT, incidents_open INT,
+               time_to_restore_median_ms NUMERIC, time_to_restore_avg_ms NUMERIC)
+LANGUAGE sql STABLE AS $$
+    WITH w AS (SELECT x.from_ts AS f, x.to_ts AS t FROM dag_engine.fn_dora_window(dora.from_ts, dora.to_ts) x),
+    fam AS (SELECT f.dag_name, f.depth FROM dag_engine.fn_dag_family(dora.dag_name) f),
+    ch AS (
+        SELECT c.dag_name, count(*) AS n,
+               percentile_cont(0.5) WITHIN GROUP (ORDER BY c.lead_time_ms) AS lt_median,
+               avg(c.lead_time_ms) AS lt_avg,
+               count(*) FILTER (WHERE c.change_failed IS NOT NULL) AS evaluated,
+               count(*) FILTER (WHERE c.change_failed) AS failed
+        FROM conduit.changes(dora.dag_name) c, w
+        WHERE c.deployed_at >= w.f AND c.deployed_at < w.t
+        GROUP BY c.dag_name
+    ),
+    inc AS (
+        SELECT i.dag_name, count(*) AS n,
+               count(*) FILTER (WHERE NOT i.is_open) AS recovered,
+               count(*) FILTER (WHERE i.is_open) AS open,
+               percentile_cont(0.5) WITHIN GROUP (ORDER BY i.time_to_recover_ms) AS ttr_median,
+               avg(i.time_to_recover_ms) AS ttr_avg
+        FROM conduit.incidents(dora.dag_name) i, w
+        WHERE i.opened_at >= w.f AND i.opened_at < w.t
+        GROUP BY i.dag_name
+    )
+    SELECT fam.dag_name::TEXT, w.f, w.t,
+           COALESCE(ch.n, 0)::INT,
+           round(COALESCE(ch.n, 0) * 7 * 86400 / EXTRACT(EPOCH FROM (w.t - w.f)), 2),
+           round(ch.lt_median::NUMERIC), round(ch.lt_avg),
+           COALESCE(ch.evaluated, 0)::INT, COALESCE(ch.failed, 0)::INT,
+           round(100.0 * ch.failed / NULLIF(ch.evaluated, 0), 2),
+           dag_engine.fn_change_failure_runs(),
+           COALESCE(inc.n, 0)::INT, COALESCE(inc.recovered, 0)::INT, COALESCE(inc.open, 0)::INT,
+           round(inc.ttr_median::NUMERIC), round(inc.ttr_avg)
+    FROM fam CROSS JOIN w
+    LEFT JOIN ch  ON ch.dag_name = fam.dag_name
+    LEFT JOIN inc ON inc.dag_name = fam.dag_name
+    ORDER BY fam.depth, fam.dag_name;
+$$;
+
+COMMENT ON TABLE dag_medallion.gold_change_cube IS
+    'Cubo de mudança (#93): uma linha por versão publicada, carregada no deploy, com o diff contra a versão pai: '
+    'bump (das tags), deployed_by, tipos de mudança, tasks adicionadas/removidas/alteradas e contratos '
+    'apertados/afrouxados/mudados.';
+COMMENT ON TABLE dag_medallion.gold_incident_cube IS
+    'Cubo de incidentes (#93), snapshot acumulativo: do primeiro alerta do DAG (alert_log) à primeira run SUCCESS '
+    'criada depois dele; alertas com o incidente aberto entram nele. Carregado no refresh global.';
+COMMENT ON FUNCTION conduit.changes(TEXT) IS
+    'Cubo de mudança do DAG e dos DAGs que ele dispara (#93): uma linha por versão publicada, com bump, deployed_by, '
+    'tipos de mudança, tasks e contratos alterados, e o que vem das runs da versão: lead time (deploy → fim da '
+    'primeira run bem-sucedida) e falha nas N primeiras runs (GUC dag_engine.change_failure_runs, padrão 3).';
+COMMENT ON FUNCTION conduit.incidents(TEXT) IS
+    'Cubo de incidentes do DAG e dos DAGs que ele dispara (#93): uma linha por incidente, do primeiro alerta '
+    '(alert_log) à primeira run SUCCESS criada depois dele, com task, tipo de alerta, versão, alertas absorvidos e '
+    'tempo até a recuperação; sem run saudável, is_open.';
+COMMENT ON FUNCTION conduit.dora(TEXT, TIMESTAMP, TIMESTAMP) IS
+    'Métricas DORA do DAG e dos DAGs que ele dispara (#93), uma linha por DAG na janela [from_ts, to_ts) (padrão: '
+    'os últimos dag_engine.analytics_window_days dias): deploys e deploys por semana, lead time (mediana e média), '
+    'taxa de falha por mudança (alguma das N primeiras runs da versão falhou; GUC dag_engine.change_failure_runs) '
+    'e tempo de recuperação dos incidentes (mediana e média).';
