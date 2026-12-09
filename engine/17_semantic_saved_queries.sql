@@ -21,7 +21,8 @@
 --                    À mão: conduit.refresh_saved_query(name).
 --   deploy           ao fim de todo deploy semântico (fn_saved_queries_after_deploy): as
 --                    consultas salvas ativas precisam continuar compilando (um modelo não
---                    remove uma dimensão usada por uma delas), e cada materialização cujo
+--                    remove uma dimensão usada por uma delas; só as que dependem do que
+--                    mudou são recompiladas, #128), e cada materialização cujo
 --                    SQL ou versão mudou é refeita na mesma transação. Desligar materialize
 --                    ou conduit.drop_saved_query apagam a tabela.
 --   consulta         conduit.metrics / metrics_rows / explain_metrics desviam para a
@@ -238,15 +239,25 @@ END;
 $$;
 
 -- Fim de todo deploy semântico (fn_deploy_semantic, engine/16): as consultas salvas ativas
--- continuam compilando; no deploy de verdade (não em validate_semantic), o registro segue
--- materialize e as materializações desatualizadas (versão ou SQL) são refeitas.
-CREATE OR REPLACE FUNCTION dag_semantic.fn_saved_queries_after_deploy(p_apply BOOLEAN)
+-- afetadas pelas mudanças p_changes (as publicadas agora e as que dependem de um item
+-- mudado, fn_sem_affected; NULL: todas) continuam compilando; no deploy de verdade (não em
+-- validate_semantic), o registro segue materialize e as materializações desatualizadas
+-- (versão ou SQL) são refeitas.
+DROP FUNCTION IF EXISTS dag_semantic.fn_saved_queries_after_deploy(BOOLEAN);
+CREATE OR REPLACE FUNCTION dag_semantic.fn_saved_queries_after_deploy(p_apply BOOLEAN, p_changes JSONB DEFAULT NULL)
 RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
-    r RECORD;
+    v_cat JSONB := dag_semantic.fn_sem_catalog();
+    r     RECORD;
 BEGIN
-    FOR r IN SELECT v.spec FROM dag_semantic.semantic_versions v
+    FOR r IN SELECT v.name, v.spec FROM dag_semantic.semantic_versions v
              WHERE v.kind = 'saved_query' AND v.is_active ORDER BY v.name LOOP
+        CONTINUE WHEN p_changes IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(p_changes) c
+                            WHERE c->>'kind' = 'saved_query' AND c->>'name' = r.name)
+            AND NOT dag_semantic.fn_sem_affected(v_cat, dag_semantic.fn_sem_deps(v_cat,
+                    dag_semantic.fn_sq_names(r.spec->'metrics'), dag_semantic.fn_sq_names(r.spec->'group_by'), r.spec->>'where'),
+                p_changes);
         PERFORM dag_semantic.fn_validate_saved_query(r.spec);
     END LOOP;
     IF NOT p_apply THEN
