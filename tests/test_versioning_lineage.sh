@@ -452,8 +452,10 @@ nomm "sem p_show_tables/p_show_lineage não há tabelas" "t_versioning"
 expect_ok "run do DAG de linhagem (gera telemetria de saúde)" "CALL conduit.run('vl_lin', '2024-06-01')"
 M=$(value "SELECT conduit.mermaid('vl_lin')")
 mm "conduit.mermaid: health por padrão (classDef)" "    classDef health_critical fill:#e74c3c,stroke:#cb4335,color:#fff"
-expect_value "p_show_health classifica cada task com telemetria" "4" \
-    "SELECT COUNT(*) FROM regexp_matches(conduit.mermaid('vl_lin'), '\n    class vl_lin_[a-z]+ health_(ok|warn|critical)', 'g')"
+# Uma run só: as 4 tasks estão calibrando (< 10 execuções). Até a #145 saíam health_ok
+# (o rótulo nunca casava); agora cada rótulo tem a sua classe (tests/test_mermaid_health.sh)
+expect_value "p_show_health classifica cada task com telemetria (calibrando, #145)" "4" \
+    "SELECT COUNT(*) FROM regexp_matches(conduit.mermaid('vl_lin'), '\n    class vl_lin_[a-z]+ health_calibrating', 'g')"
 
 M=$(value "SELECT dag_engine.fn_dag_to_mermaid('vl_lin', NULL, false, true, false)")
 mm "p_show_tables: subgraph por camada" '    subgraph ART_Silver["🥈 Silver"]'
