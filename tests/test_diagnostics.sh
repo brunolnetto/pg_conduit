@@ -144,10 +144,11 @@ expect_true "version_impact: o wall é o da task lógica, como task_performance 
      FROM conduit.version_impact('dg_tp') i
      JOIN conduit.task_performance('dg_tp') p ON p.task_name = i.task_name AND p.version = i.version
      WHERE i.dag_name = 'dg_tp'"
-expect_true "o trabalho da task lógica (engine_task_exec_work_ms) é o de task_performance" \
+# #132: engine_task_exec_work_ms saiu; a substituta é engine_task_work_ms nas runs fechadas
+expect_true "o trabalho da task lógica (engine_task_work_ms, is_open = FALSE) é o de task_performance" \
     "SELECT bool_and(abs(round(m.work, 2) - p.avg_work_ms) < 0.06) AND count(*) = 2
-     FROM conduit.metrics_rows(ARRAY['engine_task_exec_work_ms'], ARRAY['logical_task_name', 'version_id'],
-                               'dag_name = ''dg_tp'' AND run_type = ''INCREMENTAL''') AS m(task_name TEXT, version_id INT, work NUMERIC)
+     FROM conduit.metrics_rows(ARRAY['engine_task_work_ms'], ARRAY['task_name', 'version_id'],
+                               'dag_name = ''dg_tp'' AND run_type = ''INCREMENTAL'' AND is_open = FALSE') AS m(task_name TEXT, version_id INT, work NUMERIC)
      JOIN dag_engine.dag_versions v ON v.version_id = m.version_id
      JOIN conduit.task_performance('dg_tp') p ON p.task_name = m.task_name AND p.version = v.version_tag"
 # #126: uma métrica só para o wall da task lógica (engine_task_wall_ms, a de task_performance),

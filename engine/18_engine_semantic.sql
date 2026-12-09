@@ -38,8 +38,9 @@
 --   engine_runs            runs e taxa de sucesso de reliability: só as runs terminadas
 --                          (uma run em andamento não é uma run sem sucesso)
 --   engine_run_log         dag_engine.dag_runs (todas as runs, inclusive em andamento)
---   engine_task_executions, engine_task_run_execs: execução final e run × task lógica, do
---                          cubo de execução; mantidos por compatibilidade (#98)
+-- Os modelos engine_task_executions e engine_task_run_execs (#98), duplicatas de
+-- engine_executions e engine_task_runs, saíram do spec com as suas métricas (#132): a
+-- carga os desativa (ciclo de vida do #127).
 -- ==============================================================================
 
 -- ------------------------------------------------------------------------------
@@ -79,23 +80,10 @@ JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
 WHERE NOT EXISTS (SELECT 1 FROM dag_medallion.gold_execution_cube c WHERE c.run_id = r.run_id)
 GROUP BY r.run_id, r.dag_name, r.version_id, r.run_date, r.run_type, COALESCE(ti.parent_task, ti.task_name);
 
--- Execução final de cada task em cada run, do cubo de execução (#126; era o fato com
--- dag_runs), com o DAG e a versão da run
-CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_executions AS
-SELECT c.run_id, c.dag_name::TEXT AS dag_name, c.version_id, c.run_date, c.run_type::TEXT AS run_type,
-       c.task_name::TEXT AS task_name, c.logical_task_name::TEXT AS logical_task_name,
-       c.outcome::TEXT AS final_status, c.had_retry, c.duration_ms, c.queue_wait_ms, c.start_ts, c.end_ts
-FROM dag_medallion.gold_execution_cube c
-WHERE c.is_final_attempt;
-
--- Run × task lógica das execuções finais (cubo): wall, trabalho e succeeded (#62)
-CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_run_execs AS
-SELECT run_id, dag_name, version_id, run_date, run_type, logical_task_name,
-       bool_and(final_status = 'SUCCESS')                             AS succeeded,
-       EXTRACT(EPOCH FROM (max(end_ts) - min(start_ts))) * 1000       AS wall_ms,
-       sum(duration_ms)                                               AS work_ms
-FROM dag_semantic.vw_engine_task_executions
-GROUP BY run_id, dag_name, version_id, run_date, run_type, logical_task_name;
+-- Fontes de engine_task_executions e engine_task_run_execs, removidos (#132): as
+-- substitutas são engine_executions (cubo de execução) e engine_task_runs (is_open = FALSE)
+DROP VIEW IF EXISTS dag_semantic.vw_engine_task_run_execs;
+DROP VIEW IF EXISTS dag_semantic.vw_engine_task_executions;
 
 -- ------------------------------------------------------------------------------
 -- Definições: modelos e métricas do motor
@@ -226,43 +214,6 @@ BEGIN
         description => 'Wall mediano da task lógica, nas runs bem-sucedidas (ms).'),
     conduit.metric('engine_task_work_ms', measure => 'engine_task_work_avg', filter => 'succeeded = TRUE',
         description => 'Trabalho médio da task lógica (soma das durações dos pedaços), nas runs bem-sucedidas (ms).'),
-
-    -- Execução final, do cubo de execução (compatibilidade: version_impact usa engine_executions)
-    conduit.semantic_model('engine_task_executions', 'dag_semantic.vw_engine_task_executions',
-        entities   => '{"engine_run": {"type": "foreign", "expr": "run_id"}}',
-        dimensions => '{"dag_name": {}, "task_name": {}, "logical_task_name": {}, "version_id": {}, "run_type": {},
-                        "final_status": {}, "run_date": {"type": "time"}}',
-        measures   => '{"engine_texec_n": {"agg": "count"},
-                        "engine_texec_ok": {"agg": "sum_boolean", "expr": "final_status = ''SUCCESS''"},
-                        "engine_texec_chunks": {"agg": "count_distinct", "expr": "task_name"},
-                        "engine_texec_p95": {"agg": "percentile", "p": 0.95, "expr": "duration_ms"},
-                        "engine_texec_queue_avg": {"agg": "avg", "expr": "queue_wait_ms"}}',
-        description => 'Telemetria do motor: execução final de cada task em cada run, do cubo de execução (dag_medallion.gold_execution_cube).'),
-    conduit.metric('engine_task_executions', measure => 'engine_texec_n', description => 'Execuções finais.'),
-    conduit.metric('engine_task_ok_executions', measure => 'engine_texec_ok', description => 'Execuções finais em SUCCESS.'),
-    conduit.metric('engine_task_success_rate', type => 'derived', expr => '100.0 * ok / nullif(n, 0)',
-        metrics => '[{"name": "engine_task_ok_executions", "alias": "ok"}, {"name": "engine_task_executions", "alias": "n"}]',
-        description => 'Taxa de sucesso das execuções finais, em %.'),
-    conduit.metric('engine_task_chunk_count', measure => 'engine_texec_chunks',
-        description => 'Tasks físicas (chunks) distintas.'),
-    conduit.metric('engine_task_p95_ms', measure => 'engine_texec_p95', filter => 'final_status = ''SUCCESS''',
-        description => 'p95 da duração das execuções bem-sucedidas (ms).'),
-    conduit.metric('engine_task_queue_wait_ms', measure => 'engine_texec_queue_avg', filter => 'final_status = ''SUCCESS''',
-        description => 'Espera média na fila das execuções bem-sucedidas (ms).'),
-
-    -- Run × task lógica das execuções finais, do cubo de execução (compatibilidade: o wall de
-    -- version_impact é engine_task_wall_ms)
-    conduit.semantic_model('engine_task_run_execs', 'dag_semantic.vw_engine_task_run_execs',
-        entities   => '{"engine_run": {"type": "foreign", "expr": "run_id"}}',
-        dimensions => '{"dag_name": {}, "logical_task_name": {}, "version_id": {}, "run_type": {}, "succeeded": {},
-                        "run_date": {"type": "time"}}',
-        measures   => '{"engine_trexec_wall_avg": {"agg": "avg", "expr": "wall_ms"},
-                        "engine_trexec_work_avg": {"agg": "avg", "expr": "work_ms"}}',
-        description => 'Telemetria do motor: run × task lógica das execuções finais, do cubo de execução (dag_medallion.gold_execution_cube).'),
-    conduit.metric('engine_task_exec_wall_ms', measure => 'engine_trexec_wall_avg', filter => 'succeeded = TRUE',
-        description => 'Wall médio da task lógica nas runs bem-sucedidas, das execuções finais (ms).'),
-    conduit.metric('engine_task_exec_work_ms', measure => 'engine_trexec_work_avg', filter => 'succeeded = TRUE',
-        description => 'Trabalho médio da task lógica nas runs bem-sucedidas, das execuções finais (ms).'),
 
     -- Cubo de qualidade (#92): aprovação de contratos
     conduit.semantic_model('engine_quality', 'dag_medallion.gold_quality_cube',
@@ -981,10 +932,6 @@ COMMENT ON VIEW dag_semantic.vw_engine_task_runs IS
 COMMENT ON VIEW dag_semantic.vw_engine_task_runs_closed IS
     'Parte de vw_engine_task_runs que vem do cubo de execução (runs fechadas, is_open = FALSE); a única lida numa '
     'réplica com o estado transitório UNLOGGED (#133).';
-COMMENT ON VIEW dag_semantic.vw_engine_task_executions IS
-    'Execução final de cada task em cada run, do cubo de execução, com DAG e versão da run. Fonte do modelo engine_task_executions (#98, #126).';
-COMMENT ON VIEW dag_semantic.vw_engine_task_run_execs IS
-    'Run × task lógica das execuções finais (cubo de execução): wall, trabalho e todos em SUCCESS. Fonte do modelo engine_task_run_execs (#98).';
 COMMENT ON FUNCTION conduit.task_performance(TEXT) IS
     'Por task e versão, chunks somados na task lógica: wall (primeiro início → último fim) e trabalho (soma das durações), '
     'das runs fechadas (cubo de execução) e das em andamento (task_instances). Métricas engine_task_* da camada semântica. '

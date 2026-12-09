@@ -3,7 +3,7 @@
 # Modelagem analítica, parte 2 (#91, #67): cubo de run (gold_run_cube, snapshot
 # acumulativo, uma linha por run), dag_runs.trigger_source e conduit.run_facts.
 #
-#   rc_dag   : a → (b, c) → d, com durações diferentes (paralelismo e caminho crítico)
+#   rc_dag   : a → (b, c) → d, com durações controladas no fato (paralelismo e caminho crítico)
 #   rc_chunk : uma task com chunk_config (wall de task_performance)
 #   rc_retry : rc_flaky (falha 2x, sucede na 3ª)
 #   rc_fail  : rc_bad falha em 2023-03-02, rc_after vira UPSTREAM_FAILED
@@ -70,6 +70,34 @@ expect_ok "run com retries" "CALL conduit.run('rc_retry', '2023-03-01')"
 for d in 01 02; do sql "CALL conduit.run('rc_fail', '2023-03-$d', raise_on_failure => false)" >/dev/null; done
 
 expect_value "uma linha por run" "2" "SELECT count(*) FROM dag_medallion.gold_run_cube WHERE dag_name = 'rc_dag'"
+
+# Durações controladas de rc_dag (#134): caminho crítico e paralelismo dependem das durações,
+# e as do pg_sleep variam com a carga da máquina (b e c podem trocar de ordem, ou o despacho
+# serializá-las). Gravadas no fato (de onde o cubo é carregado) a partir do início real da
+# primeira task, com o cubo recarregado em seguida. Ficam abaixo das reais (a ≥ 100 ms,
+# b ≥ 250, c ≥ 150): a linha do tempo controlada termina antes do fim real da run.
+#   dia 1: a 0–80, b 80–280, c 80–200, d 280–300 → caminho a → b → d = 300, trabalho 420
+#   dia 2: a 0–80, b 80–200, c 80–290, d 290–310 → caminho a → c → d = 310, trabalho 430
+expect_ok "durações controladas de rc_dag no fato e cubo recarregado" "$(cat <<SQL
+WITH ctl (run_date, task_name, off_ms, ms) AS (
+    VALUES (DATE '2023-03-01', 'a', 0, 80), ('2023-03-01', 'b', 80, 200), ('2023-03-01', 'c', 80, 120),
+           ('2023-03-01', 'd', 280, 20),
+           ('2023-03-02', 'a', 0, 80), ('2023-03-02', 'b', 80, 120), ('2023-03-02', 'c', 80, 210),
+           ('2023-03-02', 'd', 290, 20)
+), t0 AS (
+    SELECT run_id, run_date, min(start_ts) AS t0 FROM dag_medallion.fato_task_exec
+    WHERE dag_name = 'rc_dag' GROUP BY run_id, run_date
+)
+UPDATE dag_medallion.fato_task_exec f
+SET start_ts    = t0.t0 + ctl.off_ms * INTERVAL '1 millisecond',
+    end_ts      = t0.t0 + (ctl.off_ms + ctl.ms) * INTERVAL '1 millisecond',
+    duration_ms = ctl.ms
+FROM ctl JOIN t0 USING (run_date)
+WHERE f.run_id = t0.run_id AND f.task_name = ctl.task_name;
+CALL dag_medallion.proc_upsert_run_cube($(value "SELECT $(run_of rc_dag 2023-03-01)"));
+CALL dag_medallion.proc_upsert_run_cube($(value "SELECT $(run_of rc_dag 2023-03-02)"));
+SQL
+)"
 expect_true "os marcos são preenchidos na ordem: criada, primeira task, última task, fim, carga do Gold" \
     "SELECT bool_and(created_at <= first_task_start_at AND first_task_start_at <= last_task_end_at
                      AND last_task_end_at <= finished_at AND finished_at <= loaded_at)
@@ -84,15 +112,23 @@ expect_value "o wall das tasks é o de task_performance (chunks: do primeiro in�
 expect_true "wall não é soma: as tasks em paralelo fazem o trabalho passar do wall" \
     "SELECT bool_and(work_ms > tasks_wall_ms AND avg_parallelism > 1 AND tasks_wall_ms <= wall_ms)
      FROM dag_medallion.gold_run_cube WHERE dag_name = 'rc_dag'"
+expect_value "wall das tasks, trabalho e paralelismo das durações controladas" \
+    "2023-03-01:300:420:1.40|2023-03-02:310:430:1.39" \
+    "SELECT string_agg(concat_ws(':', run_date, round(tasks_wall_ms), round(work_ms), avg_parallelism), '|' ORDER BY run_date)
+     FROM dag_medallion.gold_run_cube WHERE dag_name = 'rc_dag'"
 expect_true "trabalho = soma das durações; paralelismo = trabalho / wall das tasks" \
     "SELECT bool_and(c.work_ms = f.work AND c.avg_parallelism = round(f.work / c.tasks_wall_ms, 2))
      FROM dag_medallion.gold_run_cube c
      JOIN (SELECT run_id, sum(duration_ms) AS work FROM dag_medallion.fato_task_exec GROUP BY run_id) f USING (run_id)
      WHERE c.dag_name LIKE 'rc\_%'"
-expect_true "caminho crítico: a → b → d (a cadeia mais longa)" \
+expect_true "caminho crítico: a → b → d no dia 1, a → c → d no dia 2 (a cadeia mais longa)" \
     "SELECT bool_and(c.critical_path_ms = (SELECT sum(f.duration_ms) FROM dag_medallion.fato_task_exec f
-                                           WHERE f.run_id = c.run_id AND f.task_name IN ('a', 'b', 'd')))
+                                           WHERE f.run_id = c.run_id
+                                             AND f.task_name IN ('a', CASE c.run_date WHEN '2023-03-01' THEN 'b' ELSE 'c' END, 'd')))
      FROM dag_medallion.gold_run_cube c WHERE c.dag_name = 'rc_dag'"
+expect_value "caminho crítico: 80 + 200 + 20 no dia 1, 80 + 210 + 20 no dia 2" "2023-03-01:300|2023-03-02:310" \
+    "SELECT string_agg(run_date || ':' || round(critical_path_ms), '|' ORDER BY run_date)
+     FROM dag_medallion.gold_run_cube WHERE dag_name = 'rc_dag'"
 expect_true "fila total = soma da fila das execuções" \
     "SELECT bool_and(c.queue_ms = (SELECT sum(f.queue_wait_ms) FROM dag_medallion.fato_task_exec f
                                    WHERE f.run_id = c.run_id AND f.is_final_attempt))
