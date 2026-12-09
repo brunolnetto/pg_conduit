@@ -172,9 +172,8 @@ jobs:
       - name: Engine tests against the extension
         run: INSTALL=extension tests/run.sh
       - name: Upgrade and pg_dump/restore
-        # versão anterior simulada a partir do último commit sem a extensão (907e500);
-        # depois da 1ª release, use a tag dela com SIMULATE_OLDER=0
-        run: scripts/test_extension.sh 907e500 0.9.0
+        # upgrade real a partir da última release publicada (a tag dela, sem simular)
+        run: SIMULATE_OLDER=0 scripts/test_extension.sh v0.1.0 0.1.0
       - name: PGXN bundle installs with the pgxn client
         run: |
           make uninstall && make clean

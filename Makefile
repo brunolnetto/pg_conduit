@@ -11,7 +11,7 @@
 # ==============================================================================
 EXTENSION    = pg_conduit
 EXTVERSION   = $(shell sed -n "s/^default_version = '\(.*\)'/\1/p" $(EXTENSION).control)
-UPGRADE_FROM =
+UPGRADE_FROM = 0.1.0
 
 EXT_SCRIPT   = sql/$(EXTENSION)--$(EXTVERSION).sql
 UPGRADES     = $(foreach v,$(UPGRADE_FROM),sql/$(EXTENSION)--$(v)--$(EXTVERSION).sql)
