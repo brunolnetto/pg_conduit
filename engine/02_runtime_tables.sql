@@ -65,16 +65,34 @@ CREATE TABLE IF NOT EXISTS dag_engine.coordinator_lease (
 -- é do nó que a reivindicou. proc_run_dag grava a reivindicação antes de criar a run:
 -- entre primários, o lock e o lease não se cruzam e os run_id intercalados (#101) não
 -- colidem, então é ela que impede duas runs do mesmo (DAG, data). LOGGED de propósito:
--- replicada. Em conflito de replicação fica a de menor (claimed_at, system_identifier),
--- regra que a resolução de conflitos da replicação precisa preservar. Sem FK para
--- dag_runs: a reivindicação vem antes da run (e a run de outro nó chega depois dela).
+-- replicada. Sem FK para dag_runs: a reivindicação vem antes da run (e a run de outro
+-- nó chega depois dela).
+-- Cada nó grava a sua linha, (DAG, data, nó), e a dona da data é a de menor
+-- (claimed_at, system_identifier) (fn_claim_owner, #104): duas reivindicações
+-- simultâneas não conflitam na replicação, e todo nó chega ao mesmo vencedor sem
+-- depender da resolução de conflitos (o Spock 5 só tem last_update_wins, que daria a
+-- data à reivindicação mais nova; a replicação nativa para no conflito).
 CREATE TABLE IF NOT EXISTS dag_engine.run_claims (
     dag_name          TEXT      NOT NULL,
     run_date          DATE      NOT NULL,
-    system_identifier BIGINT,     -- nó dono (fn_node_identity); NULL sem acesso ao pg_control
+    system_identifier BIGINT    NOT NULL DEFAULT 0,   -- nó (fn_claim_node); 0 sem acesso ao pg_control
     claimed_at        TIMESTAMP NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (dag_name, run_date)
+    PRIMARY KEY (dag_name, run_date, system_identifier)
 );
+-- Migração (#104): a chave era (dag_name, run_date), uma linha por data, e o nó
+-- desconhecido era NULL
+DO $$
+BEGIN
+    IF (SELECT array_length(k.conkey, 1) FROM pg_constraint k
+        WHERE k.conrelid = 'dag_engine.run_claims'::REGCLASS AND k.contype = 'p') = 2 THEN
+        UPDATE dag_engine.run_claims SET system_identifier = 0 WHERE system_identifier IS NULL;
+        ALTER TABLE dag_engine.run_claims
+            ALTER COLUMN system_identifier SET DEFAULT 0,
+            ALTER COLUMN system_identifier SET NOT NULL,
+            DROP CONSTRAINT run_claims_pkey,
+            ADD CONSTRAINT run_claims_pkey PRIMARY KEY (dag_name, run_date, system_identifier);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS dag_engine.task_instances (
     instance_id SERIAL PRIMARY KEY,
