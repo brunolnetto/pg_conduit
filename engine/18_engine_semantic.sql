@@ -18,6 +18,12 @@
 -- versão. As versões do motor têm version_id negativo (engine/16), fora do pg_dump da
 -- extensão: o restore as recria.
 --
+-- Ciclo de vida (#127): a carga desativa o item engine_* que saiu do spec (o histórico
+-- fica) e as métricas e consultas salvas do usuário que deixam de compilar (WARNING e
+-- alerta SEMANTIC_DEACTIVATED, sem falhar a carga), e refaz as materializações cujo SQL
+-- mudou. Uma definição que mude o tipo de uma coluna declarada por uma função por DAG é
+-- recusada na compilação (engine_queries.types), e o deploy inteiro é desfeito.
+--
 -- Fontes. Cada cubo é um modelo (engine_executions, engine_runs, engine_quality,
 -- engine_occupancy, engine_changes, engine_incidents). As funções por DAG leem hoje
 -- fontes que os cubos não cobrem linha a linha (runs em andamento, task_instances,
@@ -284,27 +290,182 @@ BEGIN
 END;
 $$;
 
--- Publica as definições do motor que mudaram (ou são novas), num deploy só. Idempotente:
--- sem mudança, não cria versão nem revalida nada. Só no nó de controle (multi-primário:
--- os demais recebem as linhas pela replicação).
+-- Carga do motor (#98, #127), só no nó de controle (multi-primário: os demais recebem as
+-- linhas pela replicação). Idempotente: sem mudança, não cria versão nem revalida nada.
+-- Com mudança:
+--   1. as métricas e consultas salvas do usuário que deixam de compilar com as definições
+--      novas do motor são desativadas, com WARNING e alerta (fn_retire_user_semantic): a
+--      carga não falha por causa de dado do usuário;
+--   2. os itens engine_* ativos que saíram do spec são desativados (o histórico fica);
+--   3. as definições que mudaram (ou são novas) são publicadas num deploy só, que
+--      recompila as consultas das funções por DAG e verifica os tipos declarados;
+--   4. as materializações das consultas salvas cujo SQL mudou são refeitas
+--      (fn_refresh_engine_materializations).
+-- Devolve quantas definições publicou ou desativou do motor.
 CREATE OR REPLACE FUNCTION dag_semantic.fn_install_engine_semantic()
 RETURNS INT LANGUAGE plpgsql AS $$
 DECLARE
+    v_spec    JSONB;
     v_changed JSONB;
+    v_removed INT;
+    r         RECORD;
 BEGIN
     IF NOT dag_engine.fn_is_control_node() THEN
         RETURN 0;
     END IF;
+    v_spec := dag_semantic.fn_engine_semantic_spec();
     SELECT jsonb_agg(e.spec ORDER BY e.n) INTO v_changed
-    FROM jsonb_array_elements(dag_semantic.fn_engine_semantic_spec()) WITH ORDINALITY e(spec, n)
+    FROM jsonb_array_elements(v_spec) WITH ORDINALITY e(spec, n)
     WHERE NOT EXISTS (SELECT 1 FROM dag_semantic.semantic_versions sv
                       WHERE sv.kind = e.spec->>'kind' AND sv.name = e.spec->>'name' AND sv.is_active
                         AND sv.spec_hash = md5(dag_semantic.fn_normalize_semantic(e.spec)::TEXT));
-    IF v_changed IS NULL THEN
+    IF v_changed IS NULL AND NOT EXISTS (
+        SELECT 1 FROM dag_semantic.semantic_versions sv
+        WHERE sv.is_active AND sv.kind IN ('semantic_model', 'metric') AND dag_semantic.fn_is_engine_name(sv.name)
+          AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_spec) e WHERE e->>'kind' = sv.kind AND e->>'name' = sv.name)) THEN
         RETURN 0;
     END IF;
-    PERFORM dag_semantic.fn_deploy_semantic(v_changed, 'telemetria do motor (pg_conduit)', FALSE);
-    RETURN jsonb_array_length(v_changed);
+
+    PERFORM dag_semantic.fn_retire_user_semantic(v_spec);
+
+    v_removed := 0;
+    FOR r IN
+        UPDATE dag_semantic.semantic_versions sv SET is_active = FALSE
+        WHERE sv.is_active AND sv.kind IN ('semantic_model', 'metric') AND dag_semantic.fn_is_engine_name(sv.name)
+          AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_spec) e WHERE e->>'kind' = sv.kind AND e->>'name' = sv.name)
+        RETURNING sv.kind, sv.name, sv.version_tag
+    LOOP
+        RAISE NOTICE '🗑️  telemetria do motor: % "%" (%) saiu do motor e foi desativado(a); o histórico fica',
+            CASE r.kind WHEN 'metric' THEN 'métrica' ELSE 'modelo' END, r.name, r.version_tag;
+        v_removed := v_removed + 1;
+    END LOOP;
+
+    IF v_changed IS NOT NULL THEN
+        PERFORM dag_semantic.fn_deploy_semantic(v_changed, 'telemetria do motor (pg_conduit)', FALSE);
+    ELSE
+        PERFORM dag_semantic.fn_compile_engine_queries();
+    END IF;
+    PERFORM dag_semantic.fn_refresh_engine_materializations();
+    RETURN COALESCE(jsonb_array_length(v_changed), 0) + v_removed;
+END;
+$$;
+
+-- Itens do usuário que deixam de compilar com as definições do motor p_engine (o spec,
+-- antes de normalizar): métricas (simple, ratio, derived, cumulative) e consultas salvas
+-- validadas contra o catálogo que a carga vai criar (os modelos e métricas ativos do
+-- usuário e as definições do motor de p_engine). Uma métrica que cai tira do catálogo as
+-- que dependem dela. Cada item que cai é desativado (o histórico fica; a materialização
+-- da consulta salva é apagada), com WARNING e um alerta SEMANTIC_DEACTIVATED (alert_log
+-- e pg_notify em dag_alerts) com o motivo. Para voltar, o usuário publica uma versão
+-- que compile. Devolve quantos desativou.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_retire_user_semantic(p_engine JSONB)
+RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE
+    v_cat     JSONB;
+    v_out     JSONB := '[]';
+    v_more    BOOLEAN := TRUE;
+    v_payload JSONB;
+    r         RECORD;
+BEGIN
+    SELECT jsonb_build_object(
+        'models',  COALESCE(jsonb_object_agg(d.name, d.spec) FILTER (WHERE d.kind = 'semantic_model'), '{}'),
+        'metrics', COALESCE(jsonb_object_agg(d.name, d.spec) FILTER (WHERE d.kind = 'metric'), '{}'))
+    INTO v_cat
+    FROM (SELECT sv.kind, sv.name, sv.spec FROM dag_semantic.semantic_versions sv
+          WHERE sv.is_active AND sv.kind IN ('semantic_model', 'metric') AND NOT dag_semantic.fn_is_engine_name(sv.name)
+          UNION ALL
+          SELECT n->>'kind', n->>'name', n
+          FROM (SELECT dag_semantic.fn_normalize_semantic(e) AS n FROM jsonb_array_elements(p_engine) e) x) d;
+
+    WHILE v_more LOOP
+        v_more := FALSE;
+        FOR r IN SELECT sv.name, sv.version_tag, sv.spec FROM dag_semantic.semantic_versions sv
+                 WHERE sv.is_active AND sv.kind = 'metric' AND NOT dag_semantic.fn_is_engine_name(sv.name)
+                   AND v_cat->'metrics' ? sv.name
+                 ORDER BY (sv.spec->>'type' = 'derived'), sv.name LOOP
+            BEGIN
+                PERFORM dag_semantic.fn_validate_metric(r.spec, v_cat);
+            EXCEPTION WHEN OTHERS THEN
+                v_cat  := v_cat #- ARRAY['metrics', r.name];
+                v_out  := v_out || jsonb_build_object('kind', 'metric', 'name', r.name, 'version', r.version_tag, 'reason', SQLERRM);
+                v_more := TRUE;
+            END;
+        END LOOP;
+    END LOOP;
+    FOR r IN SELECT sv.name, sv.version_tag, sv.spec FROM dag_semantic.semantic_versions sv
+             WHERE sv.is_active AND sv.kind = 'saved_query' ORDER BY sv.name LOOP
+        BEGIN
+            PERFORM dag_semantic.fn_metrics_sql_cat(v_cat,
+                dag_semantic.fn_sq_names(r.spec->'metrics'), dag_semantic.fn_sq_names(r.spec->'group_by'),
+                r.spec->>'where', r.spec->>'grain', (r.spec->>'fill_gaps')::BOOLEAN);
+        EXCEPTION WHEN OTHERS THEN
+            v_out := v_out || jsonb_build_object('kind', 'saved_query', 'name', r.name, 'version', r.version_tag, 'reason', SQLERRM);
+        END;
+    END LOOP;
+
+    FOR r IN SELECT x.value AS item FROM jsonb_array_elements(v_out) x LOOP
+        UPDATE dag_semantic.semantic_versions sv SET is_active = FALSE
+        WHERE sv.kind = r.item->>'kind' AND sv.name = r.item->>'name' AND sv.is_active;
+        IF r.item->>'kind' = 'saved_query' THEN
+            PERFORM dag_semantic.fn_drop_materialization(r.item->>'name');
+        END IF;
+        RAISE WARNING '⚠️  % "%" (%) desativada: não compila com a telemetria do motor desta instalação: %',
+            CASE r.item->>'kind' WHEN 'metric' THEN 'métrica' ELSE 'consulta salva' END,
+            r.item->>'name', r.item->>'version', r.item->>'reason'
+            USING HINT = 'O histórico fica em dag_semantic.semantic_versions; publique uma versão que compile (conduit.deploy_semantic).';
+        v_payload := jsonb_build_object('alert_type', 'SEMANTIC_DEACTIVATED', 'ts', clock_timestamp()) || r.item;
+        INSERT INTO dag_engine.alert_log (alert_type, payload) VALUES ('SEMANTIC_DEACTIVATED', v_payload);
+        PERFORM pg_notify('dag_alerts', v_payload::TEXT);
+    END LOOP;
+    RETURN jsonb_array_length(v_out);
+END;
+$$;
+
+-- Materializações de consultas salvas desatualizadas pela carga do motor (versão ou SQL
+-- diferentes dos de hoje: uma métrica engine_* mudou), refeitas cada uma na sua
+-- subtransação: uma falha fica em last_error, com WARNING, como no refresh depois das runs.
+-- Na extensão (CREATE/ALTER EXTENSION) a tabela recriada viraria membro da extensão: lá
+-- elas só ficam desatualizadas (status stale; conduit.metrics calcula na hora) até o
+-- próximo refresh (depois de uma run ou conduit.refresh_saved_query()). Devolve quantas refez.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_refresh_engine_materializations()
+RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE
+    v_ext     BOOLEAN := EXISTS (
+        SELECT 1 FROM pg_depend d
+        WHERE d.classid = 'pg_proc'::REGCLASS AND d.objid = 'dag_semantic.fn_install_engine_semantic()'::REGPROCEDURE
+          AND d.refclassid = 'pg_extension'::REGCLASS AND d.deptype = 'e');
+    v_n       INT := 0;
+    v_pending INT := 0;
+    r         RECORD;
+BEGIN
+    FOR r IN SELECT m.name, m.version_id, m.sql_hash, m.table_name, v.version_id AS active_id, v.spec
+             FROM dag_semantic.saved_query_materializations m
+             JOIN dag_semantic.semantic_versions v ON v.kind = 'saved_query' AND v.name = m.name AND v.is_active
+             WHERE (v.spec->>'materialize')::BOOLEAN
+             ORDER BY m.name LOOP
+        BEGIN
+            IF r.version_id IS DISTINCT FROM r.active_id
+               OR r.sql_hash IS DISTINCT FROM md5(dag_semantic.fn_saved_query_sql(r.spec))
+               OR to_regclass(format('dag_medallion.%I', r.table_name)) IS NULL THEN
+                IF v_ext THEN
+                    v_pending := v_pending + 1;
+                ELSE
+                    PERFORM dag_semantic.fn_refresh_materialization(r.name);
+                    v_n := v_n + 1;
+                END IF;
+            END IF;
+        EXCEPTION WHEN OTHERS THEN
+            UPDATE dag_semantic.saved_query_materializations m
+            SET last_error = SQLERRM, last_error_at = clock_timestamp()
+            WHERE m.name = r.name;
+            RAISE WARNING '⚠️  consulta salva "%": refresh da materialização falhou: %', r.name, SQLERRM;
+        END;
+    END LOOP;
+    IF v_pending > 0 THEN
+        RAISE NOTICE 'telemetria do motor: % materialização(ões) de consulta salva desatualizada(s); refeitas no próximo refresh '
+                     '(depois de uma run ou com conduit.refresh_saved_query())', v_pending;
+    END IF;
+    RETURN v_n;
 END;
 $$;
 
@@ -329,36 +490,48 @@ CREATE TABLE IF NOT EXISTS dag_semantic.engine_queries (
 );
 COMMENT ON TABLE dag_semantic.engine_queries IS
     'Consultas de métricas das funções por DAG (#98), com o SQL gerado pela camada semântica para o conjunto de versões ativas (catalog_state).';
+-- A função pública que lê a consulta e o tipo que ela declara para cada coluna (group_by
+-- e depois as métricas, na ordem): a compilação recusa uma definição que mude um deles (#127)
+ALTER TABLE dag_semantic.engine_queries ADD COLUMN IF NOT EXISTS consumer TEXT;
+ALTER TABLE dag_semantic.engine_queries ADD COLUMN IF NOT EXISTS types TEXT[];
 
-INSERT INTO dag_semantic.engine_queries AS q (name, metrics, group_by, "where", grain) VALUES
+INSERT INTO dag_semantic.engine_queries AS q (name, metrics, group_by, "where", grain, consumer, types) VALUES
     ('task_performance',
      ARRAY['engine_task_chunks', 'engine_task_ok_runs', 'engine_task_wall_ms', 'engine_task_wall_median_ms', 'engine_task_work_ms'],
-     ARRAY['dag_name', 'task_name', 'version_id'], NULL, 'day'),
+     ARRAY['dag_name', 'task_name', 'version_id'], NULL, 'day',
+     'conduit.task_performance', ARRAY['TEXT', 'TEXT', 'INT', 'INT', 'NUMERIC', 'NUMERIC', 'NUMERIC', 'NUMERIC']),
     ('version_impact',
      ARRAY['engine_task_chunk_count', 'engine_task_executions', 'engine_task_success_rate'],
-     ARRAY['dag_name', 'logical_task_name', 'version_id'], 'run_type = ''INCREMENTAL''', 'day'),
+     ARRAY['dag_name', 'logical_task_name', 'version_id'], 'run_type = ''INCREMENTAL''', 'day',
+     'conduit.version_impact', ARRAY['TEXT', 'TEXT', 'INT', 'NUMERIC', 'NUMERIC', 'NUMERIC']),
     ('version_impact_chunks',
      ARRAY['engine_task_p95_ms', 'engine_task_queue_wait_ms'],
-     ARRAY['dag_name', 'logical_task_name', 'version_id', 'task_name'], 'run_type = ''INCREMENTAL''', 'day'),
+     ARRAY['dag_name', 'logical_task_name', 'version_id', 'task_name'], 'run_type = ''INCREMENTAL''', 'day',
+     'conduit.version_impact', ARRAY['TEXT', 'TEXT', 'INT', 'TEXT', 'NUMERIC', 'NUMERIC']),
     ('version_impact_wall',
      ARRAY['engine_task_exec_wall_ms'],
-     ARRAY['dag_name', 'logical_task_name', 'version_id'], 'run_type = ''INCREMENTAL''', 'day'),
+     ARRAY['dag_name', 'logical_task_name', 'version_id'], 'run_type = ''INCREMENTAL''', 'day',
+     'conduit.version_impact', ARRAY['TEXT', 'TEXT', 'INT', 'NUMERIC']),
     ('reliability_weekly',
      ARRAY['engine_run_count', 'engine_run_ok_count', 'engine_run_success_rate'],
-     ARRAY['dag_name', 'metric_time'], 'run_type = ''INCREMENTAL'' AND run_date >= ''{{since}}''', 'week'),
+     ARRAY['dag_name', 'metric_time'], 'run_type = ''INCREMENTAL'' AND run_date >= ''{{since}}''', 'week',
+     'conduit.reliability', ARRAY['TEXT', 'DATE', 'NUMERIC', 'NUMERIC', 'NUMERIC']),
     ('reliability_monthly',
      ARRAY['engine_run_count', 'engine_run_ok_count', 'engine_run_success_rate'],
-     ARRAY['dag_name', 'metric_time'], 'run_type = ''INCREMENTAL''', 'month'),
+     ARRAY['dag_name', 'metric_time'], 'run_type = ''INCREMENTAL''', 'month',
+     'conduit.reliability', ARRAY['TEXT', 'DATE', 'NUMERIC', 'NUMERIC', 'NUMERIC']),
     ('dora',
      ARRAY['engine_deployments', 'engine_lead_time_median_ms', 'engine_lead_time_avg_ms',
            'engine_changes_evaluated', 'engine_changes_failed', 'engine_change_failure_rate',
            'engine_incidents', 'engine_incidents_recovered', 'engine_incidents_open',
            'engine_time_to_restore_median_ms', 'engine_time_to_restore_avg_ms'],
-     ARRAY['dag_name'], 'metric_time >= ''{{from}}'' AND metric_time < ''{{to}}''', 'day')
+     ARRAY['dag_name'], 'metric_time >= ''{{from}}'' AND metric_time < ''{{to}}''', 'day',
+     'conduit.dora', ARRAY['TEXT'] || array_fill('NUMERIC'::TEXT, ARRAY[11]))
 ON CONFLICT (name) DO UPDATE SET metrics = EXCLUDED.metrics, group_by = EXCLUDED.group_by, "where" = EXCLUDED."where",
-                                 grain = EXCLUDED.grain, catalog_state = NULL, sql = NULL
-WHERE (q.metrics, q.group_by, q."where", q.grain) IS DISTINCT FROM
-      (EXCLUDED.metrics, EXCLUDED.group_by, EXCLUDED."where", EXCLUDED.grain);
+                                 grain = EXCLUDED.grain, consumer = EXCLUDED.consumer, types = EXCLUDED.types,
+                                 catalog_state = NULL, sql = NULL
+WHERE (q.metrics, q.group_by, q."where", q.grain, q.consumer, q.types) IS DISTINCT FROM
+      (EXCLUDED.metrics, EXCLUDED.group_by, EXCLUDED."where", EXCLUDED.grain, EXCLUDED.consumer, EXCLUDED.types);
 
 -- Conjunto de versões ativas de modelos e métricas (muda a cada deploy semântico)
 CREATE OR REPLACE FUNCTION dag_semantic.fn_semantic_state()
@@ -378,18 +551,56 @@ BEGIN
 END;
 $$;
 
--- Recompila as consultas geradas para outro conjunto de versões. Chamada no fim de todo
--- deploy semântico (fn_deploy_semantic, engine/16) e na instalação.
+-- Tipo de saída do SQL gerado (#127): as funções por DAG declaram o tipo de cada coluna
+-- (types), e RETURN QUERY falha se o resultado vier com outro. O tipo é o do plano, sem
+-- ler dados (LIMIT 0; os marcadores viram NULL). Recusa com a métrica (ou dimensão), a
+-- função, o tipo declarado e o obtido. Só as consultas do motor declaram tipos: as
+-- métricas do usuário não passam por aqui.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_check_engine_query_types(p_query dag_semantic.engine_queries, p_sql TEXT)
+RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    v_cols TEXT[] := p_query.group_by || p_query.metrics;
+    v_got  TEXT[];
+    i      INT;
+BEGIN
+    IF p_query.types IS NULL THEN
+        RETURN;
+    END IF;
+    EXECUTE format('SELECT ARRAY[%s] FROM (SELECT 1) d LEFT JOIN (SELECT * FROM (%s) q LIMIT 0) s ON TRUE',
+                   (SELECT string_agg(format('pg_typeof(s.%I)::TEXT', c), ', ' ORDER BY n)
+                    FROM unnest(v_cols) WITH ORDINALITY x(c, n)),
+                   regexp_replace(p_sql, '''\{\{[a-z_]+\}\}''', 'NULL', 'g'))
+    INTO v_got;
+    FOR i IN 1 .. cardinality(v_cols) LOOP
+        IF v_got[i]::REGTYPE IS DISTINCT FROM p_query.types[i]::REGTYPE THEN
+            RAISE EXCEPTION 'Semantic Error: % "%" passaria a dar %, mas % a declara % (consulta do motor "%")',
+                CASE WHEN i > cardinality(p_query.group_by) THEN 'métrica' ELSE 'dimensão' END, v_cols[i],
+                v_got[i], p_query.consumer, p_query.types[i]::REGTYPE, p_query.name
+                USING HINT = 'As funções por DAG declaram o tipo de cada coluna: mantenha o tipo na definição nova '
+                             '(ex.: um cast na expr da medida) ou mude a função e os tipos de dag_semantic.engine_queries junto.';
+        END IF;
+    END LOOP;
+END;
+$$;
+
+-- Recompila as consultas geradas para outro conjunto de versões, verificando o tipo de
+-- cada coluna. Chamada no fim de todo deploy semântico (fn_deploy_semantic, engine/16) e
+-- na instalação: uma definição que mude um tipo declarado desfaz o deploy inteiro.
 CREATE OR REPLACE FUNCTION dag_semantic.fn_compile_engine_queries()
 RETURNS INT LANGUAGE plpgsql AS $$
 DECLARE
     v_state TEXT := dag_semantic.fn_semantic_state();
-    v_n     INT;
+    v_sql   TEXT;
+    v_n     INT := 0;
+    q       dag_semantic.engine_queries;
 BEGIN
-    UPDATE dag_semantic.engine_queries q
-    SET sql = dag_semantic.fn_engine_query_compile(q), catalog_state = v_state, compiled_at = clock_timestamp()
-    WHERE q.catalog_state IS DISTINCT FROM v_state;
-    GET DIAGNOSTICS v_n = ROW_COUNT;
+    FOR q IN SELECT * FROM dag_semantic.engine_queries e WHERE e.catalog_state IS DISTINCT FROM v_state ORDER BY e.name LOOP
+        v_sql := dag_semantic.fn_engine_query_compile(q);
+        PERFORM dag_semantic.fn_check_engine_query_types(q, v_sql);
+        UPDATE dag_semantic.engine_queries e SET sql = v_sql, catalog_state = v_state, compiled_at = clock_timestamp()
+        WHERE e.name = q.name;
+        v_n := v_n + 1;
+    END LOOP;
     RETURN v_n;
 END;
 $$;
@@ -621,13 +832,23 @@ COMMENT ON FUNCTION conduit.dora(TEXT, TIMESTAMP, TIMESTAMP) IS
 COMMENT ON FUNCTION dag_semantic.fn_engine_semantic_spec() IS
     'Modelos e métricas engine_* da telemetria do motor (#98), na forma de conduit.deploy_semantic.';
 COMMENT ON FUNCTION dag_semantic.fn_install_engine_semantic() IS
-    'Publica as definições engine_* que mudaram (version_id negativo); só no nó de controle. Devolve quantas publicou (#98).';
+    'Carga do motor: publica as definições engine_* que mudaram (version_id negativo), desativa as que saíram do spec, '
+    'os itens do usuário que deixam de compilar e refaz as materializações desatualizadas; só no nó de controle. '
+    'Devolve quantas definições do motor publicou ou desativou (#98, #127).';
+COMMENT ON FUNCTION dag_semantic.fn_retire_user_semantic(JSONB) IS
+    'Carga do motor: desativa as métricas e consultas salvas do usuário que não compilam com as definições engine_* novas, '
+    'com WARNING e alerta SEMANTIC_DEACTIVATED (#127).';
+COMMENT ON FUNCTION dag_semantic.fn_refresh_engine_materializations() IS
+    'Carga do motor: refaz as materializações de consultas salvas desatualizadas (na extensão, ficam para o próximo refresh) (#127).';
+COMMENT ON FUNCTION dag_semantic.fn_check_engine_query_types(dag_semantic.engine_queries, TEXT) IS
+    'Recusa o SQL de uma consulta de engine_queries cujas colunas não têm os tipos que a função por DAG declara (#127).';
 COMMENT ON FUNCTION dag_semantic.fn_semantic_state() IS
     'Hash das versões ativas de modelos e métricas: muda a cada deploy semântico (marca o SQL de engine_queries).';
 COMMENT ON FUNCTION dag_semantic.fn_engine_query_compile(dag_semantic.engine_queries) IS
     'SQL gerado pela camada semântica para uma consulta de engine_queries, com os marcadores {{dags}} e {{parâmetro}}.';
 COMMENT ON FUNCTION dag_semantic.fn_compile_engine_queries() IS
-    'Recompila as consultas de engine_queries geradas para outras versões ativas; chamada no fim de todo deploy semântico.';
+    'Recompila as consultas de engine_queries geradas para outras versões ativas, verificando os tipos declarados; '
+    'chamada no fim de todo deploy semântico.';
 COMMENT ON FUNCTION dag_semantic.fn_engine_metrics_sql(TEXT[], TEXT, JSONB) IS
     'SQL pronto de uma consulta de engine_queries para os DAGs dados, com os parâmetros como literais.';
 COMMENT ON FUNCTION dag_semantic.fn_engine_metrics(TEXT, BOOLEAN, TEXT, JSONB) IS
