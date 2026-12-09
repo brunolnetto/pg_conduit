@@ -124,6 +124,19 @@ jobs:
       - name: Orchestrator cluster + remote cluster
         run: PG_IMAGE=postgres:16 ./ci/topologies/clusters.sh
 
+  # Multi-primário (#104, #76): dois nós Spock (pgEdge) com replicação bidirecional;
+  # deploy no nó de controle, IDs intercalados, a mesma data nos dois nós (uma run só),
+  # classificação de erro e job agendado sem conflito. Opcional: imagem externa e custo.
+  multimaster:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Two Spock nodes
+        run: SPOCK_IMAGE=ghcr.io/pgedge/pgedge-postgres:16.16-spock5.0.15-standard-1 ./ci/topologies/multimaster.sh
+
   # Extensão (#50): make install, a suíte inteira contra CREATE EXTENSION (com DROP
   # EXTENSION no fim), upgrade de versão anterior + pg_dump/restore, e o pacote do PGXN
   # (pgxn-bundle) instalado com o cliente pgxn num banco limpo.

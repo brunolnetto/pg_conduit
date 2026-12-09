@@ -667,20 +667,26 @@ SELECT
 FROM dag_engine.coordinator_lease l
 JOIN dag_engine.dag_runs r ON r.run_id = l.run_id;
 
--- Reivindicações de run (#103, multi-primário): de que nó é cada (DAG, data). run_id
--- NULL: a run ainda não existe neste nó (na janela de assentamento, ou a run de outro
--- nó ainda não chegou pela replicação).
+-- Reivindicações de run (#103, multi-primário): de que nó é cada (DAG, data), uma
+-- linha por data: a reivindicação dona, a de menor (claimed_at, system_identifier)
+-- (#104). run_id NULL: a run ainda não existe neste nó (na janela de assentamento, ou a
+-- run de outro nó ainda não chegou pela replicação). claims: quantos nós reivindicaram.
 CREATE OR REPLACE VIEW conduit.run_claims AS
 SELECT
     c.dag_name,
     c.run_date,
-    c.system_identifier,
+    NULLIF(c.system_identifier, 0)                                       AS system_identifier,
     c.claimed_at,
-    c.system_identifier IS NOT DISTINCT FROM (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n)
-                                                                         AS is_this_node,
+    c.system_identifier = dag_engine.fn_claim_node()                     AS is_this_node,
     r.run_id,
-    r.status                                                             AS run_status
-FROM dag_engine.run_claims c
+    r.status                                                             AS run_status,
+    c.claims
+FROM (
+    SELECT DISTINCT ON (x.dag_name, x.run_date) x.*,
+           count(*) OVER (PARTITION BY x.dag_name, x.run_date)::INT AS claims
+    FROM dag_engine.run_claims x
+    ORDER BY x.dag_name, x.run_date, x.claimed_at, x.system_identifier
+) c
 LEFT JOIN dag_engine.dag_runs r ON r.dag_name = c.dag_name AND r.run_date = c.run_date;
 
 -- ------------------------------------------------------------------------------
@@ -2246,10 +2252,12 @@ COMMENT ON VIEW conduit.coordinators IS
     'Lease de coordenador por run em andamento (#75): nó (system_identifier), timeline e pid de quem '
     'coordena, prazo e tempo restante. expired = coordenador morto ou travado; o lease pode ser assumido.';
 COMMENT ON VIEW conduit.run_claims IS
-    'Reivindicação de run por (DAG, data) (#103, multi-primário): o nó dono (system_identifier), quando '
-    'reivindicou, se é este nó e a run (NULL enquanto ela não existe aqui). conduit.clear_run libera a data.';
+    'Reivindicação de run por (DAG, data) (#103, multi-primário): o nó dono (system_identifier, a reivindicação de '
+    'menor claimed_at e system_identifier), quando reivindicou, se é este nó, a run (NULL enquanto ela não existe '
+    'aqui) e quantos nós reivindicaram (claims). conduit.clear_run libera a data.';
 COMMENT ON TABLE dag_engine.run_claims IS
-    'Interno: a que nó pertence cada (DAG, data) (#103), gravada antes da run; replicada. Consulte conduit.run_claims.';
+    'Interno: as reivindicações de cada (DAG, data), uma por nó (#103, #104), gravadas antes da run; replicada. '
+    'A dona é a de menor (claimed_at, system_identifier). Consulte conduit.run_claims.';
 COMMENT ON VIEW conduit.versions IS
     'Histórico de versões de todos os DAGs, com o spec publicado e a versão pai.';
 

@@ -129,6 +129,53 @@ expect_error "fn_claim_check: reivindicação removida durante a janela" "foi re
     "SELECT dag_engine.fn_claim_check('clm_dag', '2024-07-09')"
 
 # ------------------------------------------------------------------------------
+# Desempate na própria tabela (#104): o Spock 5 só resolve conflitos por
+# last_update_wins (fica a reivindicação commitada por último), e a replicação nativa
+# para no primeiro conflito. Por isso cada nó grava a sua linha, (DAG, data, nó), e
+# a dona da data é a de menor (claimed_at, system_identifier), em qualquer nó, sem
+# conflito de replicação.
+section "cada nó grava a sua reivindicação; a menor (claimed_at, system_identifier) vence"
+# claim_from_other <data> <deslocamento>: quando a reivindicação deste nó aparece, a do
+# nó 999 chega pela "replicação", ao lado dela, com claimed_at deslocado
+claim_from_other() {
+    for _ in $(seq 1 100); do
+        n=$(value "INSERT INTO dag_engine.run_claims (dag_name, run_date, system_identifier, claimed_at)
+                   SELECT dag_name, run_date, 999, claimed_at + INTERVAL '$2'
+                   FROM dag_engine.run_claims WHERE dag_name = 'clm_dag' AND run_date = '$1' AND system_identifier = $ME
+                   RETURNING 1")
+        [[ "$n" == "1" ]] && break
+        sleep 0.05
+    done
+}
+claim_from_other 2024-07-07 '-1 second' &
+settle 3s expect_error "a reivindicação mais antiga de outro nó chega na janela: este nó desiste" \
+    "a run de clm_dag em 2024-07-07 pertence ao nó 999" "CALL conduit.run('clm_dag', '2024-07-07')"
+wait
+expect_value "as duas reivindicações ficam lado a lado" "2" \
+    "SELECT count(*) FROM dag_engine.run_claims WHERE dag_name = 'clm_dag' AND run_date = '2024-07-07'"
+expect_value "a run não foi criada e nada foi despachado" "0|0" \
+    "SELECT ($(RUNS clm_dag 2024-07-07)) || '|' || ($(RAN clm_dag 2024-07-07))"
+expect_value "conduit.run_claims mostra só a dona, o outro nó" "1|999" \
+    "SELECT count(*) || '|' || max(system_identifier) FROM conduit.run_claims WHERE dag_name = 'clm_dag' AND run_date = '2024-07-07'"
+
+claim_from_other 2024-07-08 '1 second' &
+settle 2s expect_ok "a reivindicação mais nova de outro nó não toma a data" "CALL conduit.run('clm_dag', '2024-07-08')"
+wait
+expect_value "duas reivindicações; a run é deste nó" "2|SUCCESS|1" \
+    "SELECT (SELECT count(*) FROM dag_engine.run_claims WHERE dag_name = 'clm_dag' AND run_date = '2024-07-08')
+            || '|' || (SELECT status FROM conduit.runs WHERE dag_name = 'clm_dag' AND run_date = '2024-07-08')
+            || '|' || ($(RAN clm_dag 2024-07-08))"
+expect_value "conduit.run_claims: a dona é este nó" "$ME|true" \
+    "SELECT system_identifier || '|' || is_this_node FROM conduit.run_claims WHERE dag_name = 'clm_dag' AND run_date = '2024-07-08'"
+expect_value "empate em claimed_at: vence o menor system_identifier" "999" \
+    "INSERT INTO dag_engine.run_claims (dag_name, run_date, system_identifier, claimed_at)
+     VALUES ('clm_dag', '2024-07-10', $ME, '2024-07-10 00:00'), ('clm_dag', '2024-07-10', 999, '2024-07-10 00:00');
+     SELECT system_identifier FROM conduit.run_claims WHERE dag_name = 'clm_dag' AND run_date = '2024-07-10'"
+expect_ok "clear_run remove a reivindicação de todos os nós" "CALL conduit.clear_run('clm_dag', '2024-07-10')"
+expect_value "nenhuma linha da data" "0" \
+    "SELECT count(*) FROM dag_engine.run_claims WHERE dag_name = 'clm_dag' AND run_date = '2024-07-10'"
+
+# ------------------------------------------------------------------------------
 section "reivindicação sobrescrita no meio da run: o coordenador aborta"
 deploy "$(spec clm_steal '[{"task_name":"clm_s","call_fn":"t_clm.steal"},
     {"task_name":"clm_after","call_fn":"t_clm.mark","call_args":["$1",{"literal":"after"}],"dependencies":["clm_s"]}]')"
@@ -154,6 +201,8 @@ expect_ok "recover_runs" "CALL conduit.recover_runs()"
 expect_value "a run terminou, e a data passou a este nó" "SUCCESS|$ME" \
     "SELECT r.status || '|' || c.system_identifier FROM conduit.runs r
      JOIN conduit.run_claims c USING (dag_name, run_date) WHERE r.dag_name = 'clm_dag' AND r.run_date = '2024-07-06'"
+expect_value "a reivindicação do nó que caiu saiu: uma linha só" "1" \
+    "SELECT count(*) FROM dag_engine.run_claims WHERE dag_name = 'clm_dag' AND run_date = '2024-07-06'"
 
 # ------------------------------------------------------------------------------
 section "reset_dag remove as reivindicações do DAG"

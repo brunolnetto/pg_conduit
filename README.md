@@ -24,6 +24,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - [Async Execution Notes](#async-execution-notes)
 - [Remote executors](#remote-executors)
 - [Orchestration across clusters](#orchestration-across-clusters)
+- [Multi-primary clusters](#multi-primary-clusters)
 - [Multi-primary clusters: the control node](#multi-primary-clusters-the-control-node)
 - [Multi-primary: collision-free IDs](#multi-primary-collision-free-ids)
 - [Multi-primary: run claims](#multi-primary-run-claims)
@@ -300,7 +301,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
 | `conduit.control_node` | the designated control node (`system_identifier`, `set_at`, `is_this_node`); empty = single node ([details](#multi-primary-clusters-the-control-node)) |
-| `conduit.run_claims` | which node each (DAG, date) belongs to (`system_identifier`, `claimed_at`, `is_this_node`) and its run (`run_id` NULL while the run does not exist here) ([details](#multi-primary-run-claims)) |
+| `conduit.run_claims` | which node each (DAG, date) belongs to (`system_identifier`, `claimed_at`, `is_this_node`), its run (`run_id` NULL while the run does not exist here) and how many nodes claimed it (`claims`) ([details](#multi-primary-run-claims)) |
 | `conduit.coordinators` | one row per run in progress: the coordinator that owns it (node `system_identifier`, timeline, pid), lease expiry, time remaining and `expired` ([details](#coordinator-lease-and-fencing)) |
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
@@ -1520,6 +1521,82 @@ CALL conduit.deploy('{"name": "global_daily", "schedule": "0 3 * * *", "tasks": 
 - **Security.** The DSN is stored in `dag_engine.remotes` as written; prefer a `.pgpass`
   file and a role on the remote that can run its DAGs. `conduit.remotes` masks passwords.
 
+## Multi-primary clusters
+
+pg_conduit runs on a cluster where every node accepts writes and the engine state is
+replicated both ways by logical replication (pgEdge/Spock, PGD, ...). Three pieces make
+it safe: [collision-free IDs](#multi-primary-collision-free-ids) (`configure_node`), a
+[control node](#multi-primary-clusters-the-control-node) for the global work
+(`set_control_node`) and [run claims](#multi-primary-run-claims), so a DAG and date run
+on one node only. CI runs two Spock nodes on every pull request
+(`ci/topologies/multimaster.sh`, an optional job): deploy on the control node only, IDs
+from both nodes side by side, the same DAG and date started on both nodes at once (one
+run, `SUCCESS`; the other node gives up before dispatching), failing tasks classified on
+both nodes, a scheduled job that runs once, and no replication conflict or apply error.
+The image is pgEdge's public `ghcr.io/pgedge/pgedge-postgres:16.16-spock5.0.15-standard-1`
+(PostgreSQL 16.16 + Spock 5.0.15; the `standard` variant, because the engine needs
+`dblink` and the `minimal` one lacks it).
+
+**What replicates and what does not.**
+
+| Replicated (the `conduit` replication set) | Local to each node (leave out) |
+|--------------------------------------------|--------------------------------|
+| Definitions: `dag_engine.tasks`, `dag_versions`, `dag_semantic.*` | `dag_engine.node_config`: the node's own `configure_node` setting |
+| Runs: `dag_runs`, `run_claims`, `coordinator_lease`, `remote_child_runs` | `dag_medallion.dim_error_class`: reference data, the same seed with the same keys (1 to 7) on every node |
+| Global settings: `control_node`, `executors`, `executor_routines`, `remotes`, `table_layer_registry` | Execution state of the node that runs the run: `dag_engine.task_instances`, `state_transitions`, `async_workers` and their Bronze snapshots `dag_medallion.brnz_task_instances_snap`, `brnz_state_transitions_snap` (transient; UNLOGGED in a reinstalled engine, and logical replication skips unlogged tables) |
+| Observability: `alert_log`, `contract_results`, the Medallion Silver and Gold tables (`dim_run`, `dim_task`, `dim_dependency_edge`, `fato_task_exec`, `gold_*`, `task_health_*`) | Sequences (interleaved per node), materialized views (`mgold_*`, refreshed locally) and `cron.job` |
+
+So the live state of a run in progress (`conduit.run_status`, the task instances) is only
+on the node that coordinates it; every other node sees the run in `conduit.runs`
+(`dag_runs`), the versions, and, once the run ends, its Medallion rows and cubes.
+
+**Recommended replication set** (Spock; one set, every engine table but the local ones):
+
+```sql
+-- on every node
+SELECT spock.node_create('node_a', 'host=node_a dbname=conduit user=conduit');
+SELECT spock.repset_create('conduit');
+SELECT spock.repset_add_all_tables('conduit', ARRAY['dag_engine', 'dag_medallion', 'dag_semantic']);
+SELECT spock.repset_remove_table('conduit', t::regclass) FROM unnest(ARRAY[
+    'dag_engine.node_config', 'dag_medallion.dim_error_class',
+    'dag_engine.task_instances', 'dag_engine.state_transitions', 'dag_engine.async_workers',
+    'dag_medallion.brnz_task_instances_snap', 'dag_medallion.brnz_state_transitions_snap']) t;
+-- on node_a, one subscription per other node (and the mirror on node_b)
+SELECT spock.sub_create('sub_a_b', 'host=node_b dbname=conduit user=conduit', ARRAY['conduit']);
+```
+
+The tables your tasks write go in a set or not as your data needs; the engine does not
+require them. After an upgrade that adds tables, add them to the set (Spock does not,
+unless DDL replication is on).
+
+**Conflict resolution.** In normal operation the engine causes no replication conflicts:
+IDs are interleaved, the global writes happen on the control node, and each node writes
+its own run claim row, so two claims of the same date made at once both arrive everywhere
+and every node gives the date to the smaller `(claimed_at, system_identifier)`, whatever
+the replication keeps. That tie-break therefore needs no resolver setting: Spock 5 only
+offers `last_update_wins` (the default, which needs `track_commit_timestamp = on`), and
+it is fine. What the claims do need is a settle window (`dag_engine.claim_settle`, 2 s by
+default with `node_count > 1`) longer than the replication lag between the nodes. CI
+checks that `spock.resolutions` (with `spock.save_resolutions = on`) and
+`spock.exception_log` stay empty.
+
+**Steps.**
+
+1. Start each node with logical replication on. For Spock: `shared_preload_libraries =
+   'spock'` (plus `pg_cron` for schedules), `wal_level = logical`,
+   `track_commit_timestamp = on`; pgEdge's PostgreSQL also needs
+   `output_plugin_libraries = 'pgoutput, spock_output'`.
+2. Install pg_conduit on every node **before** replication starts, so each gets the same
+   seed; subscribe without copying structure or data (Spock's default:
+   `synchronize_structure` and `synchronize_data` false).
+3. Create the replication set and the subscriptions (above).
+4. On every node, with no run in progress, `SELECT * FROM conduit.configure_node(i, n)`:
+   a different `i` on each, `n` = number of nodes.
+5. On one node, `SELECT conduit.set_control_node()`; deploy there. The deploy registers a
+   DAG's pg_cron job on that node only (`cron.job` is not replicated); a node that becomes
+   the control node later registers it with `CALL dag_engine.proc_register_cron_job('<dag>')`.
+   A job left on a node that is no longer the control node does nothing.
+
 ## Multi-primary clusters: the control node
 
 In a multi-primary cluster (BDR/PGD, pgEdge, Spock) every node accepts writes and the
@@ -1614,7 +1691,7 @@ coordinator **claims** its natural key, `(dag_name, run_date)`, for its node in
 `dag_engine.run_claims`, a replicated table (shown by `conduit.run_claims`):
 
 ```sql
-SELECT dag_name, run_date, system_identifier, claimed_at, is_this_node, run_id, run_status
+SELECT dag_name, run_date, system_identifier, claimed_at, is_this_node, run_id, run_status, claims
 FROM conduit.run_claims;
 ```
 
@@ -1629,9 +1706,13 @@ FROM conduit.run_claims;
   `conduit.configure_node`, and **zero on a single node**, so the common case does not
   wait. Setting the GUC always wins (`'0'` turns it off):
   `ALTER DATABASE conduit SET dag_engine.claim_settle = '5s';`
-- **Tie-break.** When replication applies two claims of the same date, the one with the
-  smaller `(claimed_at, system_identifier)` must win; configure the conflict resolution of
-  the replication extension to keep it.
+- **Tie-break.** Each node writes its own row, `(dag_name, run_date, system_identifier)`,
+  so two claims of the same date made at once never conflict in replication: both rows
+  reach every node, and the date belongs to the one with the smaller `(claimed_at,
+  system_identifier)` on all of them. `conduit.run_claims` shows that owner (one row per
+  date) and how many nodes claimed it (`claims`). No conflict resolution setting is
+  involved (see [Multi-primary clusters](#multi-primary-clusters)). The losing claim stays
+  until `clear_run` or `reset_dag`; it changes nothing.
 - **During the run**, the coordinator checks on every loop turn, next to the lease, that
   the claim is still its node's. If a conflict applied later gave the date to another node,
   it stops with `pg_conduit: a reivindicação da run ... passou ao nó ...`, like a lost
