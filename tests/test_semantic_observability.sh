@@ -122,7 +122,7 @@ WITH ctl AS (
     UPDATE dag_engine.task_instances ti SET duration_ms = ctl.ms
     FROM ctl WHERE ti.run_id = ctl.run_id AND ti.task_name = ctl.task_name
 )
--- Na fato, end_ts acompanha a duração: o wall da task lógica em rpt_version_impact vem dos
+-- Na fato, end_ts acompanha a duração: o wall da task lógica em conduit.version_impact vem dos
 -- timestamps (task_instances fica com os reais: a linha do tempo de fila depende deles)
 UPDATE dag_medallion.fato_task_exec f
 SET duration_ms = ctl.ms, end_ts = f.start_ts + ctl.ms * INTERVAL '1 millisecond'
@@ -282,17 +282,21 @@ expect_value "rpt_oncall_handoff: última run de so_main OK c/ SLA breach em so_
 expect_value "rpt_oncall_handoff: so_alert falhou com detalhe do erro" "2025-01-09|🔴 FALHOU|1|so_alert_fail: sempre falha (2025-01-09)" \
     "SELECT run_date, status_icon, failed_tasks, failure_detail FROM dag_semantic.rpt_oncall_handoff WHERE dag_name = 'so_alert'"
 
-expect_value "rpt_weekly_reliability: só runs INCREMENTAL (15) com 1 falha" "15|14|1" \
-    "SELECT SUM(total_runs), SUM(ok_runs), SUM(failed_runs) FROM dag_semantic.rpt_weekly_reliability WHERE dag_name = 'so_main'"
-expect_true "rpt_weekly_reliability: semana de D12 tem a falha e não é Excelente" \
-    "SELECT failed_runs = 1 AND success_rate = ROUND(100.0 * (total_runs - 1) / total_runs, 2)
-            AND weekly_signal <> '🟢 Excelente'
-     FROM dag_semantic.rpt_weekly_reliability WHERE dag_name = 'so_main' AND week_start = DATE_TRUNC('week', DATE '$D12')::DATE"
-expect_true "rpt_weekly_reliability: primeira semana sem histórico anterior (delta 0)" \
-    "SELECT prev_4w_avg_success_rate IS NULL AND success_rate_delta = 0
-     FROM dag_semantic.rpt_weekly_reliability WHERE dag_name = 'so_main' ORDER BY week_start LIMIT 1"
-expect_value "rpt_weekly_reliability: janela de 8 semanas exclui runs antigas (2025)" "0" \
-    "SELECT COUNT(*) FROM dag_semantic.rpt_weekly_reliability WHERE dag_name IN ('so_wk', 'so_alert')"
+# Confiabilidade semanal: conduit.reliability sobre a métrica engine_run_success_rate (#98)
+expect_value "reliability semanal: só runs INCREMENTAL (15) com 1 falha" "15|14|1" \
+    "SELECT SUM(total_runs), SUM(ok_runs), SUM(total_runs - ok_runs) FROM conduit.reliability('so_main')
+     WHERE dag_name = 'so_main' AND grain = 'week'"
+expect_true "reliability semanal: semana de D12 tem a falha e não é Excelente" \
+    "SELECT total_runs - ok_runs = 1 AND success_rate = ROUND(100.0 * (total_runs - 1) / total_runs, 2)
+            AND signal <> '🟢 Excelente'
+     FROM conduit.reliability('so_main') WHERE dag_name = 'so_main' AND grain = 'week'
+       AND period_start = DATE_TRUNC('week', DATE '$D12')::DATE"
+expect_true "reliability semanal: primeira semana sem histórico anterior (delta 0)" \
+    "SELECT success_rate_delta = 0
+     FROM conduit.reliability('so_main') WHERE dag_name = 'so_main' AND grain = 'week' ORDER BY period_start LIMIT 1"
+expect_value "reliability semanal: janela de 8 semanas exclui runs antigas (2025)" "0" \
+    "SELECT (SELECT COUNT(*) FROM conduit.reliability('so_wk') WHERE grain = 'week')
+          + (SELECT COUNT(*) FROM conduit.reliability('so_alert') WHERE grain = 'week')"
 
 expect_value "rpt_monthly_sla_delivery: totais INCREMENTAL do mês somam 15/14" "15|14" \
     "SELECT SUM(total_runs), SUM(ok_runs) FROM dag_semantic.rpt_monthly_sla_delivery WHERE dag_name = 'so_main'"
@@ -302,13 +306,14 @@ expect_value "rpt_monthly_sla_delivery: mês com a falha de D12 viola o SLA" "�
 expect_value "rpt_monthly_sla_delivery: so_alert (9 runs, 0% de sucesso) viola o SLA" "9|0|🔴 SLA Violado" \
     "SELECT total_runs, ok_runs, commitment_status FROM dag_semantic.rpt_monthly_sla_delivery WHERE dag_name = 'so_alert'"
 
-expect_value "rpt_version_impact: so_transform na v2 é regressão de performance" "$V1|7|8|🔴 Regressão de Performance" \
-    "SELECT prev_version_tag, (SELECT total_execs FROM dag_semantic.rpt_version_impact WHERE task_name = 'so_transform' AND version_tag = '$V1'),
-            total_execs, impact_signal
-     FROM dag_semantic.rpt_version_impact WHERE task_name = 'so_transform' AND version_tag = '$V2'"
-expect_value "rpt_version_impact: primeira versão e queda de sucesso de so_load (6/7)" "🆕 Primeira Versão|7|6|85.71" \
-    "SELECT impact_signal, total_execs, ok_execs, success_rate FROM dag_semantic.rpt_version_impact
-     WHERE task_name = 'so_load' AND version_tag = '$V1'"
+# Impacto por versão: conduit.version_impact sobre as métricas engine_task_* (#98)
+expect_value "version_impact: so_transform na v2 é regressão de performance" "$V1|7|8|🔴 Regressão de Performance" \
+    "SELECT prev_version, (SELECT executions FROM conduit.version_impact('so_main') WHERE task_name = 'so_transform' AND version = '$V1'),
+            executions, signal
+     FROM conduit.version_impact('so_main') WHERE task_name = 'so_transform' AND version = '$V2'"
+expect_value "version_impact: primeira versão e queda de sucesso de so_load (6/7)" "🆕 Primeira Versão|7|6|85.71" \
+    "SELECT signal, executions, round(executions * success_rate / 100), success_rate FROM conduit.version_impact('so_main')
+     WHERE task_name = 'so_load' AND version = '$V1'"
 
 expect_value "rpt_historical_incidents: D3 é CASCADE (extract → transform, camadas 0 e 1)" "CASCADE|so_extract, so_transform|2|4.80|$V1" \
     "SELECT incident_type, affected_tasks, task_count, max_z_score, version_tag

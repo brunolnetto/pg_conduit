@@ -42,7 +42,8 @@ cat <<'SQL'
 -- pg_dump: as tabelas do motor guardam dados do usuário (specs versionados, runs,
 -- telemetria, registro de camadas). Tabelas de extensão ficam fora do dump, a menos
 -- que marcadas aqui; as sequences dos SERIAL vão junto. Ficam de fora as tabelas que o
--- próprio script popula (dim_error_class, time_spine): o restore as recria. Só membros
+-- próprio script popula (dim_error_class, time_spine, engine_queries) e as versões
+-- semânticas do motor (engine/18): o restore as recria. Só membros
 -- da extensão: as tabelas que o motor cria depois, em uso (consultas salvas
 -- materializadas, dag_medallion.gold_sq_*), não são da extensão e o pg_dump já as leva.
 -- ==============================================================================
@@ -50,15 +51,19 @@ DO $$
 DECLARE r RECORD;
 BEGIN
     FOR r IN
-        SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        SELECT c.oid, n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname IN ('dag_engine', 'dag_medallion', 'dag_semantic', 'conduit')
           AND c.relkind IN ('r', 'S')
-          AND c.relname NOT IN ('dim_error_class', 'dim_error_class_error_class_sk_seq', 'time_spine')
+          AND c.relname NOT IN ('dim_error_class', 'dim_error_class_error_class_sk_seq', 'time_spine', 'engine_queries')
           AND EXISTS (SELECT 1 FROM pg_depend d
                       WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
         ORDER BY c.relkind DESC, c.oid
     LOOP
-        PERFORM pg_catalog.pg_extension_config_dump(r.oid::regclass, '');
+        -- Versões semânticas: só as do usuário; as do motor (engine_*, version_id < 0) o
+        -- próprio script recria no restore. Pelo nome (não ::regclass): o script de uma
+        -- versão antiga, sem a tabela, sai do mesmo gerador (scripts/test_extension.sh)
+        PERFORM pg_catalog.pg_extension_config_dump(r.oid::regclass,
+            CASE WHEN (r.nspname, r.relname) = ('dag_semantic', 'semantic_versions') THEN 'WHERE version_id > 0' ELSE '' END);
     END LOOP;
 END $$;
 SQL

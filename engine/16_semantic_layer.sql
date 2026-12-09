@@ -179,6 +179,54 @@ EXCEPTION WHEN OTHERS THEN
 END;
 $$;
 
+-- Prefixo engine_ (#98): reservado aos modelos, métricas e medidas que o próprio motor
+-- publica (telemetria, engine/18). O deploy do usuário não pode criar nem redefinir um
+-- deles, nem declarar uma entidade engine_* como primary/unique (o motor é o dono delas);
+-- como foreign, ela liga um modelo do usuário à telemetria do motor.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_is_engine_name(p_name TEXT)
+RETURNS BOOLEAN LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    RETURN COALESCE(p_name LIKE 'engine\_%', FALSE);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION dag_semantic.fn_assert_user_semantic(p_spec JSONB)
+RETURNS VOID LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_item JSONB;
+    v_bad  TEXT;
+BEGIN
+    FOR v_item IN SELECT e FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_spec) = 'array' THEN p_spec
+                                                          ELSE jsonb_build_array(p_spec) END) e LOOP
+        CONTINUE WHEN jsonb_typeof(v_item) IS DISTINCT FROM 'object';
+        IF dag_semantic.fn_is_engine_name(v_item->>'name') THEN
+            v_bad := format('"%s"', v_item->>'name');
+        END IF;
+        IF v_bad IS NULL AND jsonb_typeof(v_item->'measures') = 'object' THEN
+            SELECT format('medida "%s"', min(k)) INTO v_bad FROM jsonb_object_keys(v_item->'measures') k
+            WHERE dag_semantic.fn_is_engine_name(k) HAVING count(*) > 0;
+        END IF;
+        IF v_bad IS NULL AND jsonb_typeof(v_item->'entities') = 'object' THEN
+            SELECT format('entidade "%s" (%s)', min(e.key), min(COALESCE(e.value->>'type', e.value #>> '{}'))) INTO v_bad
+            FROM jsonb_each(v_item->'entities') e
+            WHERE dag_semantic.fn_is_engine_name(e.key)
+              AND COALESCE(e.value->>'type', e.value #>> '{}') IN ('primary', 'unique')
+            HAVING count(*) > 0;
+        END IF;
+        IF v_bad IS NOT NULL THEN
+            RAISE EXCEPTION 'Semantic Error: % usa o prefixo engine_, reservado à telemetria do motor', v_bad
+                USING HINT = 'Os modelos, métricas e medidas engine_* são instalados pelo motor (pg_conduit.sql, ALTER EXTENSION UPDATE) '
+                             'e não são redefinidos pelo usuário; use outro nome. Uma entidade engine_* só entra como foreign.';
+        END IF;
+    END LOOP;
+END;
+$$;
+
+COMMENT ON FUNCTION dag_semantic.fn_is_engine_name(TEXT) IS
+    'O nome tem o prefixo engine_, reservado à telemetria do motor (#98).';
+COMMENT ON FUNCTION dag_semantic.fn_assert_user_semantic(JSONB) IS
+    'Recusa, no deploy do usuário, nomes, medidas e entidades primary/unique engine_* (#98).';
+
 -- ------------------------------------------------------------------------------
 -- Normalização: formas curtas expandidas e defaults explícitos (o que se versiona)
 -- ------------------------------------------------------------------------------
@@ -1356,9 +1404,15 @@ BEGIN
             UPDATE dag_semantic.semantic_versions sv SET is_active = FALSE WHERE sv.version_id = v_cur_id;
         END IF;
 
+        -- Definições do motor (engine_*, engine/18) ficam com ids negativos: o pg_dump da
+        -- extensão leva só as do usuário (version_id > 0) e o restore recria as do motor,
+        -- sem colidir com os ids restaurados
         INSERT INTO dag_semantic.semantic_versions
-            (kind, name, version_tag, spec, spec_hash, change_summary, parent_version)
-        VALUES (v_kind, v_name, v_tag, v_spec, v_hash, COALESCE(p_summary, v_diff), v_cur_id)
+            (version_id, kind, name, version_tag, spec, spec_hash, change_summary, parent_version)
+        VALUES (CASE WHEN dag_semantic.fn_is_engine_name(v_name)
+                     THEN (SELECT LEAST(COALESCE(min(sv.version_id), 0), 0) - 1 FROM dag_semantic.semantic_versions sv)
+                     ELSE nextval(pg_get_serial_sequence('dag_semantic.semantic_versions', 'version_id')) END,
+                v_kind, v_name, v_tag, v_spec, v_hash, COALESCE(p_summary, v_diff), v_cur_id)
         RETURNING semantic_versions.version_id INTO v_id;
 
         IF p_notify THEN
@@ -1373,6 +1427,8 @@ BEGIN
     END LOOP;
     -- Consultas salvas ativas continuam válidas; as materializadas acompanham (engine/17)
     PERFORM dag_semantic.fn_saved_queries_after_deploy(p_notify);
+    -- Consultas das funções por DAG sobre as métricas do motor (engine/18)
+    PERFORM dag_semantic.fn_compile_engine_queries();
 END;
 $$;
 
@@ -1822,6 +1878,7 @@ LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.deploy_semantic');
     PERFORM dag_engine.fn_assert_control_node('conduit.deploy_semantic');
+    PERFORM dag_semantic.fn_assert_user_semantic(spec);
     PERFORM dag_semantic.fn_deploy_semantic(spec, summary, TRUE);
 END;
 $$;
@@ -1834,6 +1891,7 @@ DECLARE
     v_rows JSONB;
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.validate_semantic');
+    PERFORM dag_semantic.fn_assert_user_semantic(spec);
     BEGIN
         SELECT jsonb_agg(to_jsonb(d)) INTO v_rows FROM dag_semantic.fn_deploy_semantic(spec, NULL, FALSE) d;
         RAISE EXCEPTION USING ERRCODE = 'SMDRY';

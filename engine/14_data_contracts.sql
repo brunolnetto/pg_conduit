@@ -1443,13 +1443,37 @@ BEGIN
 END;
 $$;
 
--- Cubo de mudança do DAG e dos DAGs que ele dispara, com o que depende das runs da versão
--- (gold_run_cube), calculado na leitura:
+-- Cubo de mudança com o que depende das runs da versão (gold_run_cube), calculado na
+-- leitura. Fonte de conduit.changes e do modelo semântico engine_changes (engine/18):
 --   first_success_at / lead_time_ms: fim da primeira run SUCCESS da versão; lead time =
 --     esse fim − deployed_at (NULL enquanto a versão não tem run bem-sucedida);
 --   first_runs / first_runs_failed: as N primeiras runs da versão (ordem de criação, todo
 --     tipo de run; N = dag_engine.change_failure_runs) e quantas terminaram FAILED ou DEADLOCK;
 --   change_failed: alguma delas falhou; NULL enquanto nenhuma terminou.
+CREATE OR REPLACE VIEW dag_semantic.vw_engine_changes AS
+SELECT c.dag_name::TEXT AS dag_name, c.version_id, c.version_tag::TEXT AS version, c.parent_version_tag::TEXT AS parent_version,
+       c.deployed_at, c.deploy_date, c.day_of_week, c.month, c.deployed_by, c.bump::TEXT AS bump, c.change_types,
+       c.change_summary, c.tasks_total, c.tasks_added, c.tasks_removed, c.tasks_changed,
+       c.contracts_tightened, c.contracts_loosened, c.contracts_changed,
+       s.first_success_at, round(EXTRACT(EPOCH FROM (s.first_success_at - c.deployed_at)) * 1000) AS lead_time_ms,
+       dag_engine.fn_change_failure_runs() AS failure_window_runs, COALESCE(w.runs, 0)::INT AS first_runs,
+       COALESCE(w.failed, 0)::INT AS first_runs_failed,
+       CASE WHEN w.finished > 0 THEN w.failed > 0 END AS change_failed
+FROM dag_medallion.gold_change_cube c
+LEFT JOIN LATERAL (
+    SELECT min(rc.finished_at) AS first_success_at FROM dag_medallion.gold_run_cube rc
+    WHERE rc.version_id = c.version_id AND rc.run_status = 'SUCCESS'
+) s ON TRUE
+LEFT JOIN LATERAL (
+    SELECT count(*) AS runs,
+           count(*) FILTER (WHERE x.run_status IN ('FAILED', 'DEADLOCK'))            AS failed,
+           count(*) FILTER (WHERE x.run_status IN ('SUCCESS', 'FAILED', 'DEADLOCK')) AS finished
+    FROM (SELECT rc.run_status FROM dag_medallion.gold_run_cube rc
+          WHERE rc.version_id = c.version_id
+          ORDER BY rc.created_at, rc.run_id LIMIT dag_engine.fn_change_failure_runs()) x
+) w ON TRUE;
+
+-- Cubo de mudança do DAG e dos DAGs que ele dispara (dag_semantic.vw_engine_changes)
 CREATE OR REPLACE FUNCTION conduit.changes(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, version_id INT, version TEXT, parent_version TEXT, deployed_at TIMESTAMP,
                deploy_date DATE, day_of_week INT, month DATE, deployed_by TEXT, bump TEXT, change_types TEXT[],
@@ -1458,27 +1482,14 @@ RETURNS TABLE (dag_name TEXT, version_id INT, version TEXT, parent_version TEXT,
                first_success_at TIMESTAMP, lead_time_ms NUMERIC,
                failure_window_runs INT, first_runs INT, first_runs_failed INT, change_failed BOOLEAN)
 LANGUAGE sql STABLE AS $$
-    SELECT c.dag_name::TEXT, c.version_id, c.version_tag::TEXT, c.parent_version_tag::TEXT, c.deployed_at,
-           c.deploy_date, c.day_of_week, c.month, c.deployed_by, c.bump::TEXT, c.change_types,
+    SELECT c.dag_name, c.version_id, c.version, c.parent_version, c.deployed_at,
+           c.deploy_date, c.day_of_week, c.month, c.deployed_by, c.bump, c.change_types,
            c.change_summary, c.tasks_total, c.tasks_added, c.tasks_removed, c.tasks_changed,
            c.contracts_tightened, c.contracts_loosened, c.contracts_changed,
-           s.first_success_at, round(EXTRACT(EPOCH FROM (s.first_success_at - c.deployed_at)) * 1000),
-           dag_engine.fn_change_failure_runs(), COALESCE(w.runs, 0)::INT, COALESCE(w.failed, 0)::INT,
-           CASE WHEN w.finished > 0 THEN w.failed > 0 END
+           c.first_success_at, c.lead_time_ms, c.failure_window_runs, c.first_runs, c.first_runs_failed,
+           c.change_failed
     FROM dag_engine.fn_dag_family(changes.dag_name) f
-    JOIN dag_medallion.gold_change_cube c ON c.dag_name = f.dag_name
-    LEFT JOIN LATERAL (
-        SELECT min(rc.finished_at) AS first_success_at FROM dag_medallion.gold_run_cube rc
-        WHERE rc.version_id = c.version_id AND rc.run_status = 'SUCCESS'
-    ) s ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT count(*) AS runs,
-               count(*) FILTER (WHERE x.run_status IN ('FAILED', 'DEADLOCK'))            AS failed,
-               count(*) FILTER (WHERE x.run_status IN ('SUCCESS', 'FAILED', 'DEADLOCK')) AS finished
-        FROM (SELECT rc.run_status FROM dag_medallion.gold_run_cube rc
-              WHERE rc.version_id = c.version_id
-              ORDER BY rc.created_at, rc.run_id LIMIT dag_engine.fn_change_failure_runs()) x
-    ) w ON TRUE
+    JOIN dag_semantic.vw_engine_changes c ON c.dag_name = f.dag_name
     ORDER BY f.depth, c.dag_name, c.deployed_at, c.version_id;
 $$;
 
@@ -1498,56 +1509,7 @@ LANGUAGE sql STABLE AS $$
     ORDER BY i.opened_at, f.depth, i.dag_name, i.incident_id;
 $$;
 
--- Métricas DORA do DAG e dos DAGs que ele dispara, uma linha por DAG, na janela
--- [from_ts, to_ts) (fn_dora_window), cruzando mudança × run × incidente:
---   deployments / deploys_per_week: versões publicadas na janela (o primeiro deploy conta);
---   lead time (mediana e média): das versões publicadas na janela que já têm run bem-sucedida;
---   change_failure_rate: % das versões publicadas na janela, com alguma das N primeiras runs
---     terminada (changes_evaluated), em que alguma delas falhou (changes_failed);
---   incidentes abertos na janela; tempo de recuperação (mediana e média) dos já recuperados.
-CREATE OR REPLACE FUNCTION conduit.dora(dag_name TEXT, from_ts TIMESTAMP DEFAULT NULL, to_ts TIMESTAMP DEFAULT NULL)
-RETURNS TABLE (dag_name TEXT, from_ts TIMESTAMP, to_ts TIMESTAMP, deployments INT, deploys_per_week NUMERIC,
-               lead_time_median_ms NUMERIC, lead_time_avg_ms NUMERIC,
-               changes_evaluated INT, changes_failed INT, change_failure_rate NUMERIC, failure_window_runs INT,
-               incidents INT, incidents_recovered INT, incidents_open INT,
-               time_to_restore_median_ms NUMERIC, time_to_restore_avg_ms NUMERIC)
-LANGUAGE sql STABLE AS $$
-    WITH w AS (SELECT x.from_ts AS f, x.to_ts AS t FROM dag_engine.fn_dora_window(dora.from_ts, dora.to_ts) x),
-    fam AS (SELECT f.dag_name, f.depth FROM dag_engine.fn_dag_family(dora.dag_name) f),
-    ch AS (
-        SELECT c.dag_name, count(*) AS n,
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY c.lead_time_ms) AS lt_median,
-               avg(c.lead_time_ms) AS lt_avg,
-               count(*) FILTER (WHERE c.change_failed IS NOT NULL) AS evaluated,
-               count(*) FILTER (WHERE c.change_failed) AS failed
-        FROM conduit.changes(dora.dag_name) c, w
-        WHERE c.deployed_at >= w.f AND c.deployed_at < w.t
-        GROUP BY c.dag_name
-    ),
-    inc AS (
-        SELECT i.dag_name, count(*) AS n,
-               count(*) FILTER (WHERE NOT i.is_open) AS recovered,
-               count(*) FILTER (WHERE i.is_open) AS open,
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY i.time_to_recover_ms) AS ttr_median,
-               avg(i.time_to_recover_ms) AS ttr_avg
-        FROM conduit.incidents(dora.dag_name) i, w
-        WHERE i.opened_at >= w.f AND i.opened_at < w.t
-        GROUP BY i.dag_name
-    )
-    SELECT fam.dag_name::TEXT, w.f, w.t,
-           COALESCE(ch.n, 0)::INT,
-           round(COALESCE(ch.n, 0) * 7 * 86400 / EXTRACT(EPOCH FROM (w.t - w.f)), 2),
-           round(ch.lt_median::NUMERIC), round(ch.lt_avg),
-           COALESCE(ch.evaluated, 0)::INT, COALESCE(ch.failed, 0)::INT,
-           round(100.0 * ch.failed / NULLIF(ch.evaluated, 0), 2),
-           dag_engine.fn_change_failure_runs(),
-           COALESCE(inc.n, 0)::INT, COALESCE(inc.recovered, 0)::INT, COALESCE(inc.open, 0)::INT,
-           round(inc.ttr_median::NUMERIC), round(inc.ttr_avg)
-    FROM fam CROSS JOIN w
-    LEFT JOIN ch  ON ch.dag_name = fam.dag_name
-    LEFT JOIN inc ON inc.dag_name = fam.dag_name
-    ORDER BY fam.depth, fam.dag_name;
-$$;
+-- conduit.dora: engine/18 (consulta as métricas DORA da camada semântica, #98)
 
 COMMENT ON TABLE dag_medallion.gold_change_cube IS
     'Cubo de mudança (#93): uma linha por versão publicada, carregada no deploy, com o diff contra a versão pai: '
@@ -1564,8 +1526,6 @@ COMMENT ON FUNCTION conduit.incidents(TEXT) IS
     'Cubo de incidentes do DAG e dos DAGs que ele dispara (#93): uma linha por incidente, do primeiro alerta '
     '(alert_log) à primeira run SUCCESS criada depois dele, com task, tipo de alerta, versão, alertas absorvidos e '
     'tempo até a recuperação; sem run saudável, is_open.';
-COMMENT ON FUNCTION conduit.dora(TEXT, TIMESTAMP, TIMESTAMP) IS
-    'Métricas DORA do DAG e dos DAGs que ele dispara (#93), uma linha por DAG na janela [from_ts, to_ts) (padrão: '
-    'os últimos dag_engine.analytics_window_days dias): deploys e deploys por semana, lead time (mediana e média), '
-    'taxa de falha por mudança (alguma das N primeiras runs da versão falhou; GUC dag_engine.change_failure_runs) '
-    'e tempo de recuperação dos incidentes (mediana e média).';
+COMMENT ON VIEW dag_semantic.vw_engine_changes IS
+    'Cubo de mudança com lead time (deploy → fim da primeira run bem-sucedida) e falha nas N primeiras runs da versão, '
+    'calculados na leitura: fonte de conduit.changes e do modelo semântico engine_changes (#98).';

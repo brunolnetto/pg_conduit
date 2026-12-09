@@ -29,5 +29,6 @@
 \ir engine/15_node_ids.sql
 \ir engine/16_semantic_layer.sql
 \ir engine/17_semantic_saved_queries.sql
+\ir engine/18_engine_semantic.sql
 -- Sempre o último: passos que dependem de todo o motor
 \ir engine/99_finalize.sql
