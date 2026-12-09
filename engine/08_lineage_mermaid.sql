@@ -576,7 +576,7 @@ BEGIN
         v_lines := array_append(v_lines, '    classDef health_ok fill:#2ecc71,stroke:#27ae60,color:#000');
         v_lines := array_append(v_lines, '    classDef health_warn fill:#f39c12,stroke:#d68910,color:#000');
         v_lines := array_append(v_lines, '    classDef health_critical fill:#e74c3c,stroke:#cb4335,color:#fff');
-        FOR v_rec IN SELECT t.task_name, g.health_label FROM jsonb_to_recordset(v_topo) AS t(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[]) JOIN dag_medallion.gold_pipeline_health g ON g.dag_name = p_dag_name AND g.task_name = t.task_name LOOP
+        FOR v_rec IN SELECT t.task_name, g.health_label FROM jsonb_to_recordset(v_topo) AS t(task_name TEXT, layer INT, sem_layer TEXT, call_fn TEXT, proc_call TEXT, deps TEXT[]) JOIN dag_semantic.fn_engine_health(ARRAY[p_dag_name]) g ON g.task_name = t.task_name LOOP
             v_node_id := replace(replace(v_rec.task_name, '-', '_'), '.', '_');
             v_lines := array_append(v_lines, '    class ' || v_node_id || ' ' || CASE WHEN v_rec.health_label LIKE '%ANOMALIA%' THEN 'health_critical' WHEN v_rec.health_label LIKE '%MODERADO%' THEN 'health_warn' ELSE 'health_ok' END);
         END LOOP;

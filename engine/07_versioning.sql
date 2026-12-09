@@ -435,9 +435,9 @@ BEGIN
                 THEN (thc.health_bitmap_32d |  (1::BIGINT << 31))
                 ELSE (thc.health_bitmap_32d & ~(1::BIGINT << 31))
             END
-        FROM dag_medallion.gold_pipeline_health g
+        FROM dag_medallion.fn_task_health(
+                 (SELECT v.dag_name::TEXT FROM dag_engine.dag_versions v WHERE v.version_id = v_version_id)) g
         WHERE thc.task_name     = g.task_name
-          AND g.dag_name        = (SELECT v.dag_name FROM dag_engine.dag_versions v WHERE v.version_id = v_version_id)
           AND thc.version_id    = v_version_id
           AND thc.data_snapshot = v_run_date;
         RETURN;
@@ -457,13 +457,13 @@ BEGIN
                               )
     ),
     today AS (
-        -- gold_pipeline_health cobre todos os DAGs: só as tasks desta run entram
-        SELECT task_name,
-               health_score >= 95
-               AND health_label != '🔵 CALIBRANDO' AS is_healthy
-        FROM dag_medallion.gold_pipeline_health
-        WHERE dag_name = (SELECT r.dag_name FROM dag_engine.dag_runs r WHERE r.run_id = p_run_id)
-          AND task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
+        -- saúde por task do DAG da run (fn_task_health, #142): só as tasks desta run entram
+        SELECT g.task_name,
+               g.health_score >= 95
+               AND g.health_label != '🔵 CALIBRANDO' AS is_healthy
+        FROM dag_medallion.fn_task_health(
+                 (SELECT r.dag_name::TEXT FROM dag_engine.dag_runs r WHERE r.run_id = p_run_id)) g
+        WHERE g.task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
     ),
     merged AS (
         SELECT
@@ -529,11 +529,11 @@ BEGIN
           AND mes_referencia = v_primeiro_dia
     ),
     today AS (
-        -- gold_pipeline_health cobre todos os DAGs: só as tasks desta run entram
-        SELECT task_name, health_score
-        FROM dag_medallion.gold_pipeline_health
-        WHERE dag_name = (SELECT r.dag_name FROM dag_engine.dag_runs r WHERE r.run_id = p_run_id)
-          AND task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
+        -- saúde por task do DAG da run (fn_task_health, #142): só as tasks desta run entram
+        SELECT g.task_name, g.health_score
+        FROM dag_medallion.fn_task_health(
+                 (SELECT r.dag_name::TEXT FROM dag_engine.dag_runs r WHERE r.run_id = p_run_id)) g
+        WHERE g.task_name IN (SELECT ti.task_name FROM dag_engine.task_instances ti WHERE ti.run_id = p_run_id)
     ),
     merged AS (
         SELECT

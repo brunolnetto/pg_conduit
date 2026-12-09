@@ -154,7 +154,7 @@ ORDER BY run_date DESC, dag_name;
 -- 10.3 GAP 3: Alertas Proativos (pg_cron + pg_notify)
 -- ============================================================
 -- A infraestrutura já existia (pg_cron carregado, pg_notify no motor de
--- estado, gold_pipeline_health e gold_sla_breach no Medallion) — faltava
+-- estado, saúde por task e gold_sla_breach no Medallion) — faltava
 -- o elo de conexão entre observabilidade passiva e disparo ativo.
 --
 -- Canal pg_notify: 'dag_alerts' (separado de 'dag_events' que é infra)
@@ -212,11 +212,15 @@ BEGIN
     -- --------------------------------------------------------
     -- CONDIÇÃO 1: Health Score abaixo do threshold
     -- --------------------------------------------------------
+    -- Saúde por task de todos os DAGs com execução no cubo (fn_engine_health, #142; a view
+    -- antiga vinha na ordem da camada topológica, agora por DAG e task)
     FOR v_rec IN
-        SELECT dag_name, task_name, health_score, health_label, total_runs, success_rate, retry_rate
-        FROM dag_medallion.gold_pipeline_health
-        WHERE health_score < p_health_threshold
-          AND health_label != '🔵 CALIBRANDO'  -- NOVO: ignora tasks ainda sem histórico suficiente
+        SELECT h.dag_name, h.task_name, h.health_score, h.health_label, h.total_runs, h.success_rate, h.retry_rate
+        FROM dag_semantic.fn_engine_health(
+                 ARRAY(SELECT DISTINCT c.dag_name::TEXT FROM dag_medallion.gold_execution_cube c)) h
+        WHERE h.health_score < p_health_threshold
+          AND h.health_label != '🔵 CALIBRANDO'  -- NOVO: ignora tasks ainda sem histórico suficiente
+        ORDER BY h.dag_name, h.task_name
     LOOP
         -- Deduplicação: só dispara se não houve alerta do mesmo tipo para esta task recentemente
         CONTINUE WHEN EXISTS (

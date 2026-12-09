@@ -303,7 +303,7 @@ expect_ok "catchup (BACKFILL) na versão ativa" "CALL conduit.catchup('vl_h', '2
 expect_value "runs BACKFILL não alimentam o bitmap" "0" \
     "SELECT COUNT(*) FROM dag_medallion.task_health_cumulative WHERE task_name = 'vl_h_a' AND data_snapshot = '2024-05-10'"
 expect_value "outros DAGs já têm telemetria de saúde (pré-condição)" "t" \
-    "SELECT COUNT(*) > 0 FROM dag_medallion.gold_pipeline_health WHERE task_name LIKE 'vl\_ver\_%'"
+    "SELECT COUNT(*) > 0 FROM dag_medallion.gold_execution_cube WHERE task_name LIKE 'vl\_ver\_%' AND is_final_attempt"
 expect_value "bitmap da versão de vl_h só contém tasks de vl_h" "vl_h_a" \
     "SELECT string_agg(DISTINCT task_name, ',') FROM dag_medallion.task_health_cumulative WHERE version_id IN ($HV1, $HV2)"
 expect_value "array mensal da versão de vl_h só contém tasks de vl_h" "vl_h_a" \
