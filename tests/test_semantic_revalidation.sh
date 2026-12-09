@@ -91,7 +91,8 @@ expect_ok "deploy dos modelos, métricas (derived em cadeia, filtros por join) e
         conduit.metric('sr_b2b', measure => 'revenue', filter => 'segment = ''b2b'''),
         conduit.metric('sr_other_m', measure => 'other_sum'),
         conduit.saved_query('sr_sq_zone', ARRAY['sr_revenue'], ARRAY['zone'])))"
-expect_value "as consultas do motor estão compiladas para as versões ativas" "7|7" "$(fresh_engine_sql)"
+# #125: 8 consultas do motor (mais a de conduit.health)
+expect_value "as consultas do motor estão compiladas para as versões ativas" "8|8" "$(fresh_engine_sql)"
 
 # ------------------------------------------------------------------------------
 section "Quebras indiretas continuam sendo pegas"
@@ -161,12 +162,12 @@ section "Consultas do motor: só as afetadas são recompiladas"
 BEFORE=$(value "$(compiled)")
 expect_ok "deploy de um modelo do usuário" "$(deploy_sem "$(orders ', "note": {"description": "d"}')")"
 expect_value "nenhuma consulta do motor recompilada" "$BEFORE" "$(compiled)"
-expect_value "... e todas seguem em dia, com o SQL que a compilação daria" "7|7" "$(fresh_engine_sql)"
+expect_value "... e todas seguem em dia, com o SQL que a compilação daria" "8|8" "$(fresh_engine_sql)"
 expect_ok "modelo do usuário ligado ao motor (entidade engine_run foreign)" \
     "$(deploy_sem "conduit.semantic_model('sr_custo', 'sr.other', entities => '{\"engine_run\": {\"type\": \"foreign\", \"expr\": \"id\"}}',
         measures => '{\"sr_custo_v\": {\"agg\": \"sum\", \"expr\": \"x\"}}')")"
 expect_value "nenhuma consulta do motor recompilada (os nomes que elas usam são dos próprios modelos)" "$BEFORE" "$(compiled)"
-expect_value "... e todas seguem em dia" "7|7" "$(fresh_engine_sql)"
+expect_value "... e todas seguem em dia" "8|8" "$(fresh_engine_sql)"
 OUT=$(sql_script <<'SQL'
 \pset tuples_only on
 \pset format unaligned
@@ -193,9 +194,9 @@ SQL
 grep -q "^recompiladas:reliability_monthly,reliability_weekly$" <<<"$OUT" \
     && pass "modelo do motor mudado: só as consultas sobre ele (reliability) recompilam" \
     || fail "modelo do motor mudado: só as consultas sobre ele (reliability) recompilam" "$OUT"
-grep -q "^em_dia:7$" <<<"$OUT" && pass "... e as 7 ficam em dia, com o SQL que a compilação daria" \
-    || fail "... e as 7 ficam em dia, com o SQL que a compilação daria" "$OUT"
-grep -q "^todas:7$" <<<"$OUT" && pass "consulta desatualizada por fora do deploy é recompilada no próximo" \
+grep -q "^em_dia:8$" <<<"$OUT" && pass "... e as 8 ficam em dia, com o SQL que a compilação daria" \
+    || fail "... e as 8 ficam em dia, com o SQL que a compilação daria" "$OUT"
+grep -q "^todas:8$" <<<"$OUT" && pass "consulta desatualizada por fora do deploy é recompilada no próximo" \
     || fail "consulta desatualizada por fora do deploy é recompilada no próximo" "$OUT"
 
 cleanup

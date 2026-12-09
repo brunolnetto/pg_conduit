@@ -312,7 +312,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.diff_versions(from_version_id, to_version_id)` | added / removed / changed tasks |
 | `conduit.report(dag_name)` | on-call summary of the latest run: status, failures, retries, SLA breaches, anomalies |
 | `conduit.run_profile(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest): start relative to the run, queue wait, duration, volume, status, SLA, anomaly |
-| `conduit.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score and label |
+| `conduit.health(dag_name)` | per active task: executions, success and retry rates, p50/p95, health score (with the standard deviation of the duration) and label, from the final executions in the execution cube (`engine_execution_*` metrics) |
 | `conduit.version_performance(dag_name)` | per version: runs, success rate, mean and median wall time |
 | `conduit.task_performance(dag_name)` | per task and version, chunks summed into their task: wall time (first start → last end) and total work (sum of durations); finished runs from the execution cube, runs in progress from the live task state (on a replica with the transient state UNLOGGED, only the runs already in the cube, with a `NOTICE`) |
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
@@ -562,10 +562,15 @@ MetricFlow; #71, phases 1 and 2). A semantic model binds a table or view to:
   `primary` in one model only), `unique` or `foreign`. `primary`/`unique` are checked
   against the data (or a single-column unique index) at deploy time;
 - **dimensions**: `categorical` (default) or `time`, with a minimum `grain` (`day`, `week`, `month`);
-- **measures**: `sum`, `count`, `count_distinct`, `avg`, `min`, `max`, `percentile` (`p`)
-  and `sum_boolean`, each with its time dimension of aggregation (`agg_time_dimension`:
-  the measure's, the model's, or the model's only time dimension). Measure names are unique
-  across models.
+- **measures**: `sum`, `count`, `count_distinct`, `avg`, `min`, `max`, `percentile` (`p`),
+  `stddev`, `stddev_pop` and `sum_boolean`, each with its time dimension of aggregation
+  (`agg_time_dimension`: the measure's, the model's, or the model's only time dimension).
+  Measure names are unique across models. `sum`, `avg`, `percentile`, `stddev` and
+  `stddev_pop` need a numeric `expr`. `stddev` is the sample standard deviation
+  (PostgreSQL's `stddev`/`stddev_samp`, the one `conduit.health` uses) and `stddev_pop` the
+  population one; as in PostgreSQL, both are `NULL` over no rows, and over one row `stddev`
+  is `NULL` and `stddev_pop` is 0. In a `cumulative` metric the deviation is computed over
+  the rows of the window.
 
 `expr` (default: the column with the item's name; `count` without `expr` counts rows) is
 either one word, a column, quoted for you, or a scalar SQL expression over one row, written
@@ -736,7 +741,7 @@ percentiles, wall times and DORA figures are metrics. They are installed with th
 
 | Model | Source | Metrics (examples) |
 |---|---|---|
-| `engine_executions` | `gold_execution_cube` | `engine_executions`, `engine_execution_success_rate`, `engine_execution_retry_rate`, `engine_execution_p50_ms`, `engine_execution_p95_ms`, `engine_execution_queue_wait_ms`, `engine_execution_tasks`, `engine_rows_processed` (`conduit.version_impact`) |
+| `engine_executions` | `gold_execution_cube` | `engine_executions`, `engine_execution_success_rate`, `engine_execution_retry_rate`, `engine_execution_p50_ms`, `engine_execution_p95_ms`, `engine_execution_queue_wait_ms`, `engine_execution_tasks`, `engine_rows_processed` (`conduit.version_impact`); `engine_execution_duration_p50_ms`, `engine_execution_duration_p95_ms`, `engine_execution_duration_stddev_ms` (all final executions, failed ones included; `conduit.health`) |
 | `engine_runs` | `gold_run_cube` | `engine_run_count`, `engine_run_ok_count`, `engine_run_success_rate` (`conduit.reliability`), `engine_run_wall_ms`, `engine_run_wall_p95_ms`, `engine_run_parallelism`, `engine_run_critical_path_ms`, `engine_run_queue_ms` |
 | `engine_task_runs` | `dag_semantic.vw_engine_task_runs`: run × logical task, from `gold_execution_cube` (`vw_engine_task_runs_closed`), or from `task_instances` while the run is not in the cube yet (`is_open`); on a replica with the transient state UNLOGGED, the engine queries read only `vw_engine_task_runs_closed` | `engine_task_chunks`, `engine_task_ok_runs`, `engine_task_wall_ms`, `engine_task_wall_median_ms`, `engine_task_work_ms` (`conduit.task_performance`; the wall of `conduit.version_impact`) |
 | `engine_run_log` | `dag_engine.dag_runs` (every run, in progress included) | measures only |
@@ -755,8 +760,9 @@ SELECT * FROM conduit.metrics_rows(ARRAY['engine_execution_p95_ms'], ARRAY['task
 ```
 
 - **The functions read the metrics.** `conduit.task_performance`, `version_impact`,
-  `reliability` and `dora` compute their figures with these metrics (rounding, the
-  comparison with the previous version or weeks and the signals stay in the function), so
+  `reliability`, `dora` and `health` compute their figures with these metrics (rounding,
+  the comparison with the previous version or weeks, the health score and the signals stay
+  in the function), so
   a metric means the same thing in a function and in `conduit.metrics`. Their queries are
   compiled when the semantic catalog changes (`dag_semantic.engine_queries`), not on each
   call, and filter the DAG family (`dag_name IN (...)`) before aggregating.
