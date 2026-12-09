@@ -208,7 +208,7 @@ expect_value "versions: geração, versão pai e runs de cada versão" "v1.0.0:0
 
 section "conduit.diagnose"
 expect_value "JSON com uma chave por seção" \
-    "alerts,anomalies,audit_trail,concurrency,contracts,dag,dag_name,diff,generated_at,health,health_history,lineage,mermaid,node,reliability,remote_dags,report,run_profile,task_performance,throughput,version_impact,version_performance" \
+    "alerts,anomalies,audit_trail,concurrency,contracts,dag,dag_name,diff,generated_at,health,health_history,lineage,mermaid,node,reliability,remote_dags,report,run_facts,run_profile,task_performance,throughput,version_impact,version_performance" \
     "SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_object_keys(conduit.diagnose('dg_orch')) k"
 expect_true "cada seção traz as linhas da função de origem" \
     "SELECT d->'report' = (SELECT jsonb_agg(to_jsonb(x)) FROM conduit.report('dg_orch') x)
@@ -230,7 +230,7 @@ expect_true "format json: o mesmo documento, indentado" \
         AND conduit.diagnose('dg_orch', 'json') LIKE E'{\\n%'"
 MD=$(value "SELECT conduit.diagnose('dg_orch', 'markdown')")
 expect_value "markdown: título e uma seção por chave, na ordem do documento" \
-    "# Diagnóstico de \`dg_orch\`|## DAG|## Resumo de plantão da última run|## Perfil da última run|## Saúde por task|## Desempenho por versão|## Desempenho por task e versão (chunks somados)|## Impacto de cada versão por task|## O que mudou na última versão|## Data contracts da última run|## dependencies × linhagem de tabelas|## Concorrência e fila da última run|## Trilha de auditoria da última run|## Throughput por dia|## Confiabilidade por semana e por mês|## Histórico de saúde por task|## Anomalias de duração e volume, e incidentes|## Alertas disparados|## DAGs disparados em outros clusters|## Topologia" \
+    "# Diagnóstico de \`dg_orch\`|## DAG|## Resumo de plantão da última run|## Perfil da última run|## Saúde por task|## Desempenho por versão|## Desempenho por task e versão (chunks somados)|## Impacto de cada versão por task|## O que mudou na última versão|## Data contracts da última run|## dependencies × linhagem de tabelas|## Concorrência e fila da última run|## Trilha de auditoria da última run|## Throughput por dia|## Confiabilidade por semana e por mês|## Histórico de saúde por task|## Anomalias de duração e volume, e incidentes|## Alertas disparados|## DAGs disparados em outros clusters|## Fatos por run|## Topologia" \
     "SELECT string_agg(l, '|' ORDER BY i) FROM unnest(string_to_array(\$md\$$MD\$md\$, E'\\n')) WITH ORDINALITY u(l, i) WHERE l LIKE '#%'"
 if grep -qx '| dag_name | task_name | status | attempt | start_offset_ms | queue_wait_ms | duration_ms | rows_processed | sla_status | anomaly |' <<<"$MD" \
    && grep -q '^| dg_c1 | dg_c1_a | SUCCESS | 1 | ' <<<"$MD" \

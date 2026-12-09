@@ -75,6 +75,8 @@ expect_value "a run filha rodou no remoto" "SUCCESS" \
 expect_value "o DAG local de mesmo nome não rodou" "0" \
     "SELECT count(*) FROM conduit.runs WHERE dag_name = 'rm_child'"
 REMOTE_RUN=$(remote "SELECT run_id FROM conduit.runs WHERE dag_name = 'rm_child' AND run_date = '2024-09-01'")
+REMOTE_SRC=$(remote "SELECT trigger_source FROM dag_engine.dag_runs WHERE dag_name = 'rm_child' AND run_date = '2024-09-01'")
+expect_value "a run remota grava trigger_source = orchestrator (#91)" "orchestrator" "SELECT '${REMOTE_SRC//\'/}'"
 expect_value "conduit.remote_runs liga a task à run remota" "rm_go|rm1|rm_child|2024-09-01|SUCCESS|$REMOTE_RUN" \
     "SELECT concat_ws('|', task_name, remote, dag_name, run_date, status, remote_run_id)
      FROM conduit.remote_runs WHERE parent_dag_name = 'rm_orq'"
