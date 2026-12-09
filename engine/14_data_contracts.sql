@@ -735,3 +735,203 @@ COMMENT ON VIEW conduit.contract_results IS
 COMMENT ON FUNCTION conduit.check_contract(TEXT, TEXT, DATE) IS
     'Avalia agora o contrato de uma tabela (versão ativa do DAG) para uma data (NULL: a tabela inteira), '
     'sem registrar nada.';
+
+-- ------------------------------------------------------------------------------
+-- Cubo de qualidade de dados (#67, #92)
+-- ------------------------------------------------------------------------------
+-- dag_medallion.gold_quality_cube: uma linha por run × tabela × check × tentativa, de
+-- contract_results, com as dimensões desnormalizadas (DAG, versão, data e calendário,
+-- tipo de run, task-portão, tabela, camada, check, coluna, severidade) e as medidas
+-- daquela checagem (aprovado, aviso, reprovado: 0/1, somáveis; linhas reprovadas, 0 no
+-- PASS). Carregado por run em proc_run_medallion, também em BACKFILL, como o cubo de
+-- execução. A camada é a da tabela (conduit.set_layer) na primeira carga da linha: uma
+-- linha histórica não muda quando a tabela é reclassificada, nem quando a run é recarregada.
+--
+-- Taxas acumuladas *até aquela run* (point-in-time), por série (DAG, tabela, check,
+-- coluna), sobre todas as checagens (cada tentativa da portão conta):
+--   days_*: as dos últimos N dias até a run_date (dag_engine.analytics_window_days, 30);
+--   runs_*: as das últimas N runs em que a série foi checada, inclusive
+--           (dag_engine.analytics_window_runs, 20).
+-- Checagens, taxa de aprovação, de aviso e de reprovação, e linhas reprovadas somadas.
+CREATE TABLE IF NOT EXISTS dag_medallion.gold_quality_cube (
+    result_id           BIGINT       PRIMARY KEY,   -- dag_engine.contract_results
+    run_id              INT          NOT NULL,
+    dag_name            VARCHAR(100),
+    version_id          INT,
+    version_tag         VARCHAR(50),
+    run_date            DATE         NOT NULL,
+    run_type            VARCHAR(20),
+    day_of_week         INT,           -- 0 = domingo
+    month               DATE,
+    gate_task           VARCHAR(100),
+    attempt             INT,
+    is_final_attempt    BOOLEAN,
+    table_name          TEXT         NOT NULL,
+    layer               TEXT,          -- Bronze, Silver, Gold, Semantic; NULL = sem registro
+    check_name          TEXT         NOT NULL,
+    column_name         TEXT,
+    severity            TEXT,
+    status              TEXT,          -- PASS, WARN, FAIL
+    passed              INT,
+    warned              INT,
+    failed              INT,
+    failing_rows        BIGINT,
+    detail              TEXT,
+    checked_at          TIMESTAMP,
+    window_days         INT,
+    days_evaluations    INT,
+    days_pass_rate      NUMERIC,
+    days_warn_rate      NUMERIC,
+    days_fail_rate      NUMERIC,
+    days_failing_rows   BIGINT,
+    window_runs         INT,
+    runs_evaluations    INT,
+    runs_pass_rate      NUMERIC,
+    runs_warn_rate      NUMERIC,
+    runs_fail_rate      NUMERIC,
+    runs_failing_rows   BIGINT,
+    loaded_at           TIMESTAMP DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS idx_gold_quality_cube_run      ON dag_medallion.gold_quality_cube (run_id);
+CREATE INDEX IF NOT EXISTS idx_gold_quality_cube_dag_date ON dag_medallion.gold_quality_cube (dag_name, run_date);
+
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_quality_cube(p_run_id INT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_days INT := GREATEST(COALESCE(NULLIF(current_setting('dag_engine.analytics_window_days', true), '')::INT, 30), 1);
+    v_runs INT := GREATEST(COALESCE(NULLIF(current_setting('dag_engine.analytics_window_runs', true), '')::INT, 20), 1);
+BEGIN
+    -- Recarga: regrava as linhas da run, mas a camada de uma linha já carregada fica a da
+    -- primeira carga (point-in-time)
+    DELETE FROM dag_medallion.gold_quality_cube q
+    WHERE q.run_id = p_run_id
+      AND NOT EXISTS (SELECT 1 FROM dag_engine.contract_results c WHERE c.result_id = q.result_id);
+
+    INSERT INTO dag_medallion.gold_quality_cube (
+        result_id, run_id, dag_name, version_id, version_tag, run_date, run_type, day_of_week, month,
+        gate_task, attempt, is_final_attempt, table_name, layer, check_name, column_name, severity,
+        status, passed, warned, failed, failing_rows, detail, checked_at,
+        window_days, days_evaluations, days_pass_rate, days_warn_rate, days_fail_rate, days_failing_rows,
+        window_runs, runs_evaluations, runs_pass_rate, runs_warn_rate, runs_fail_rate, runs_failing_rows
+    )
+    WITH cur AS (
+        SELECT c.result_id, c.run_id, c.task_name, c.attempt, c.table_name, c.check_name, c.column_name,
+               c.severity, c.status, c.detail, c.checked_at,
+               r.dag_name, r.run_date, r.run_type, r.version_id,
+               CASE WHEN c.status = 'PASS' THEN 0 ELSE COALESCE(c.failing_rows, 0) END AS bad_rows
+        FROM dag_engine.contract_results c
+        JOIN dag_engine.dag_runs r ON r.run_id = c.run_id
+        WHERE c.run_id = p_run_id
+    ),
+    series AS (
+        SELECT DISTINCT dag_name, run_date, table_name, check_name, column_name FROM cur
+    ),
+    hist AS (
+        -- checagens da série até esta run; rn = 1 é esta run, 2 a anterior em que a série foi checada
+        SELECT s.table_name, s.check_name, s.column_name, h.status,
+               CASE WHEN h.status = 'PASS' THEN 0 ELSE COALESCE(h.failing_rows, 0) END AS bad_rows,
+               hr.run_date > s.run_date - v_days                                          AS in_days,
+               dense_rank() OVER (PARTITION BY s.table_name, s.check_name, s.column_name
+                                  ORDER BY hr.run_date DESC, hr.run_id DESC)             AS rn
+        FROM series s
+        JOIN dag_engine.dag_runs hr
+          ON hr.dag_name = s.dag_name
+         AND (hr.run_date < s.run_date OR (hr.run_date = s.run_date AND hr.run_id <= p_run_id))
+        JOIN dag_engine.contract_results h
+          ON h.run_id = hr.run_id AND h.table_name = s.table_name AND h.check_name = s.check_name
+         AND h.column_name IS NOT DISTINCT FROM s.column_name
+    ),
+    win AS (
+        SELECT table_name, check_name, column_name,
+               count(*) FILTER (WHERE in_days)                                                     AS d_n,
+               round(100.0 * count(*) FILTER (WHERE in_days AND status = 'PASS')
+                     / NULLIF(count(*) FILTER (WHERE in_days), 0), 2)                             AS d_pass,
+               round(100.0 * count(*) FILTER (WHERE in_days AND status = 'WARN')
+                     / NULLIF(count(*) FILTER (WHERE in_days), 0), 2)                             AS d_warn,
+               round(100.0 * count(*) FILTER (WHERE in_days AND status = 'FAIL')
+                     / NULLIF(count(*) FILTER (WHERE in_days), 0), 2)                             AS d_fail,
+               COALESCE(sum(bad_rows) FILTER (WHERE in_days), 0)                                  AS d_rows,
+               count(*) FILTER (WHERE rn <= v_runs)                                                AS r_n,
+               round(100.0 * count(*) FILTER (WHERE rn <= v_runs AND status = 'PASS')
+                     / NULLIF(count(*) FILTER (WHERE rn <= v_runs), 0), 2)                        AS r_pass,
+               round(100.0 * count(*) FILTER (WHERE rn <= v_runs AND status = 'WARN')
+                     / NULLIF(count(*) FILTER (WHERE rn <= v_runs), 0), 2)                        AS r_warn,
+               round(100.0 * count(*) FILTER (WHERE rn <= v_runs AND status = 'FAIL')
+                     / NULLIF(count(*) FILTER (WHERE rn <= v_runs), 0), 2)                        AS r_fail,
+               COALESCE(sum(bad_rows) FILTER (WHERE rn <= v_runs), 0)                             AS r_rows
+        FROM hist
+        GROUP BY table_name, check_name, column_name
+    )
+    SELECT c.result_id, c.run_id, c.dag_name, c.version_id, dv.version_tag, c.run_date, c.run_type,
+           EXTRACT(DOW FROM c.run_date)::INT, date_trunc('month', c.run_date)::DATE,
+           c.task_name, c.attempt,
+           c.attempt IS NOT DISTINCT FROM max(c.attempt) OVER (PARTITION BY c.task_name, c.table_name),
+           c.table_name, lay.layer, c.check_name, c.column_name, c.severity,
+           c.status, (c.status = 'PASS')::INT, (c.status = 'WARN')::INT, (c.status = 'FAIL')::INT,
+           c.bad_rows, c.detail, c.checked_at,
+           v_days, w.d_n, w.d_pass, w.d_warn, w.d_fail, w.d_rows,
+           v_runs, w.r_n, w.r_pass, w.r_warn, w.r_fail, w.r_rows
+    FROM cur c
+    LEFT JOIN dag_engine.dag_versions dv ON dv.version_id = c.version_id
+    LEFT JOIN win w ON w.table_name = c.table_name AND w.check_name = c.check_name
+                   AND w.column_name IS NOT DISTINCT FROM c.column_name
+    -- camada da tabela agora (conduit.set_layer); tabela que não existe mais: sem camada
+    LEFT JOIN LATERAL (
+        SELECT reg.layer
+        FROM pg_class pc
+        JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+        JOIN dag_engine.table_layer_registry reg ON reg.table_schema = pn.nspname AND reg.table_name = pc.relname
+        WHERE pc.oid = to_regclass(c.table_name)
+    ) lay ON true
+    ON CONFLICT (result_id) DO UPDATE SET
+        run_id = EXCLUDED.run_id, dag_name = EXCLUDED.dag_name, version_id = EXCLUDED.version_id,
+        version_tag = EXCLUDED.version_tag, run_date = EXCLUDED.run_date, run_type = EXCLUDED.run_type,
+        day_of_week = EXCLUDED.day_of_week, month = EXCLUDED.month, gate_task = EXCLUDED.gate_task,
+        attempt = EXCLUDED.attempt, is_final_attempt = EXCLUDED.is_final_attempt,
+        table_name = EXCLUDED.table_name, check_name = EXCLUDED.check_name,
+        column_name = EXCLUDED.column_name, severity = EXCLUDED.severity, status = EXCLUDED.status,
+        passed = EXCLUDED.passed, warned = EXCLUDED.warned, failed = EXCLUDED.failed,
+        failing_rows = EXCLUDED.failing_rows, detail = EXCLUDED.detail, checked_at = EXCLUDED.checked_at,
+        window_days = EXCLUDED.window_days, days_evaluations = EXCLUDED.days_evaluations,
+        days_pass_rate = EXCLUDED.days_pass_rate, days_warn_rate = EXCLUDED.days_warn_rate,
+        days_fail_rate = EXCLUDED.days_fail_rate, days_failing_rows = EXCLUDED.days_failing_rows,
+        window_runs = EXCLUDED.window_runs, runs_evaluations = EXCLUDED.runs_evaluations,
+        runs_pass_rate = EXCLUDED.runs_pass_rate, runs_warn_rate = EXCLUDED.runs_warn_rate,
+        runs_fail_rate = EXCLUDED.runs_fail_rate, runs_failing_rows = EXCLUDED.runs_failing_rows, loaded_at = clock_timestamp();
+END;
+$$;
+
+-- Cubo de qualidade (#92): uma linha por run × tabela × check × tentativa do DAG e dos
+-- DAGs que ele dispara (dag_medallion.gold_quality_cube), com as taxas acumuladas até
+-- cada run.
+CREATE OR REPLACE FUNCTION conduit.quality(dag_name TEXT)
+RETURNS TABLE (dag_name TEXT, run_id INT, run_date DATE, version TEXT, run_type TEXT,
+               day_of_week INT, month DATE, gate_task TEXT, attempt INT, is_final_attempt BOOLEAN,
+               table_name TEXT, layer TEXT, check_name TEXT, column_name TEXT, severity TEXT,
+               status TEXT, passed INT, warned INT, failed INT, failing_rows BIGINT, detail TEXT,
+               checked_at TIMESTAMP,
+               window_days INT, days_evaluations INT, days_pass_rate NUMERIC, days_warn_rate NUMERIC,
+               days_fail_rate NUMERIC, days_failing_rows BIGINT,
+               window_runs INT, runs_evaluations INT, runs_pass_rate NUMERIC, runs_warn_rate NUMERIC,
+               runs_fail_rate NUMERIC, runs_failing_rows BIGINT)
+LANGUAGE sql STABLE AS $$
+    SELECT q.dag_name::TEXT, q.run_id, q.run_date, q.version_tag::TEXT, q.run_type::TEXT,
+           q.day_of_week, q.month, q.gate_task::TEXT, q.attempt, q.is_final_attempt,
+           q.table_name, q.layer, q.check_name, q.column_name, q.severity,
+           q.status, q.passed, q.warned, q.failed, q.failing_rows, q.detail,
+           q.checked_at,
+           q.window_days, q.days_evaluations, q.days_pass_rate, q.days_warn_rate,
+           q.days_fail_rate, q.days_failing_rows,
+           q.window_runs, q.runs_evaluations, q.runs_pass_rate, q.runs_warn_rate,
+           q.runs_fail_rate, q.runs_failing_rows
+    FROM dag_engine.fn_dag_family(quality.dag_name) f
+    JOIN dag_medallion.gold_quality_cube q ON q.dag_name = f.dag_name
+    ORDER BY q.run_date, f.depth, q.dag_name, q.table_name, q.check_name, q.column_name NULLS FIRST,
+             q.attempt, q.result_id;
+$$;
+
+COMMENT ON FUNCTION conduit.quality(TEXT) IS
+    'Cubo de qualidade de dados do DAG e dos DAGs que ele dispara: uma linha por run × tabela × check × tentativa '
+    '(de contract_results), com versão, data, camada da tabela, severidade, aprovado/aviso/reprovado, linhas '
+    'reprovadas e as taxas acumuladas até aquela run em duas janelas (dias e runs; GUCs '
+    'dag_engine.analytics_window_days e analytics_window_runs).';

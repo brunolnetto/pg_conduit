@@ -24,6 +24,8 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 - [Async Execution Notes](#async-execution-notes)
 - [Remote executors](#remote-executors)
 - [Orchestration across clusters](#orchestration-across-clusters)
+- [Multi-primary clusters: the control node](#multi-primary-clusters-the-control-node)
+- [Multi-primary: collision-free IDs](#multi-primary-collision-free-ids)
 - [Important Caveats](#important-caveats)
 - [Development Workflow](#development-workflow)
 - [License](#license)
@@ -46,7 +48,7 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
    Observability model:
    - **Bronze**: raw execution/state snapshots
    - **Silver**: normalized dimensions/facts (`dim_task` per version, `dim_run`, `fato_task_exec` per attempt)
-   - **Gold**: the execution cube (`gold_execution_cube`) and SLA, critical-path, and health-oriented analytics
+   - **Gold**: the execution cube (`gold_execution_cube`), the data quality cube (`gold_quality_cube`) and SLA, critical-path, and health-oriented analytics
 
 3. **`dag_semantic`**  
    Reporting/consumption layer for operational and management views.
@@ -75,7 +77,8 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 11_scheduler_runner.sql # pg_cron registration, dblink dispatch, proc_run_dag, clear run
 │   ├── 12_proactive_observability.sql  # Queue depth, throughput, alerts
 │   ├── 13_public_api.sql       # pg_conduit schema: the public, documented API
-│   └── 14_data_contracts.sql   # Data contracts: deploy checks, gate tasks, results
+│   ├── 14_data_contracts.sql   # Data contracts: deploy checks, gate tasks, results
+│   └── 15_node_ids.sql         # Multi-primary: interleaved sequences (configure_node)
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
 │   ├── <domain>/
 │   │   ├── setup.sql           # Raw data: the source system's schema + seed (the only input)
@@ -157,6 +160,10 @@ psql -d mydb -v ON_ERROR_STOP=1 -f pg_conduit.sql   # idempotent: re-running it 
   marked for `pg_dump`. Restore with triggers off, so the engine's state-change triggers
   do not log the restored rows a second time:
   `PGOPTIONS='-c session_replication_role=replica' psql -d newdb -f dump.sql`.
+  The dump of an extension carries each sequence's value but not its `INCREMENT BY`: on a
+  node set up for multi-primary, run `conduit.configure_node` again after the restore
+  (the restored `dag_engine.node_config` has the values; `conduit.diagnose` shows
+  `ids_interleaved = false` until then).
 - **Removal:** `DROP EXTENSION pg_conduit CASCADE` removes every engine schema and object,
   and with them anything of yours that depends on them. Jobs in `pg_cron` belong to
   `pg_cron` and stay: unschedule them first
@@ -266,6 +273,8 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
 | Run a task on another PostgreSQL server | `SELECT conduit.set_executor(name, dsn)`, `conduit.install_executor(name)`, then `"executor": "<name>"` in the task; `conduit.unset_executor(name)`, see [Remote executors](#remote-executors) |
 | Run a DAG on another pg_conduit cluster | `SELECT conduit.set_remote(name, dsn)`, then `"trigger": "<dag>", "remote": "<name>"` in the task; `conduit.unset_remote(name)`, see [Orchestration across clusters](#orchestration-across-clusters) |
+| Make this node the control node of a multi-primary cluster | `SELECT conduit.set_control_node()`, `conduit.unset_control_node()`, see [Multi-primary clusters](#multi-primary-clusters-the-control-node) |
+| Accept writes on several primaries without ID collisions | `SELECT * FROM conduit.configure_node(node_index, node_count)` on each node, see [Multi-primary: collision-free IDs](#multi-primary-collision-free-ids) |
 | Report rows processed, from inside a task | `PERFORM conduit.report_rows(n)` |
 | Run date, from inside a task (error outside a run) | `conduit.run_date()` |
 | Previous scheduled date, from inside a task | `conduit.prev_run_date(d DEFAULT conduit.run_date())` |
@@ -279,6 +288,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.remotes`, `conduit.remote_runs`, `conduit.federated_runs` | registered remote clusters (DSN masked); the remote child run each task triggered; the runs of this cluster and of every remote in one view, see [Orchestration across clusters](#orchestration-across-clusters) |
 | `conduit.versions` | version history with the published spec, generation in the version tree, parent version tag and runs executed |
 | `conduit.executors` | remote executors: name and DSN (password masked) ([details](#remote-executors)) |
+| `conduit.control_node` | the designated control node (`system_identifier`, `set_at`, `is_this_node`); empty = single node ([details](#multi-primary-clusters-the-control-node)) |
 | `conduit.coordinators` | one row per run in progress: the coordinator that owns it (node `system_identifier`, timeline, pid), lease expiry, time remaining and `expired` ([details](#coordinator-lease-and-fencing)) |
 | `conduit.run_status(dag_name, run_date DEFAULT NULL)` | the tasks of a run (default: the latest), with `rows_processed` |
 | `conduit.mermaid(dag_name, version_id DEFAULT NULL)` | Mermaid flowchart of the DAG |
@@ -291,7 +301,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.diff_versions(dag_name)` | the diff between the two latest versions |
 | `conduit.executions(dag_name)` | the execution cube: one row per run × task × attempt, with version, date, topology, chunk, outcome, duration, queue wait, volume, SLA and metrics accumulated up to that run, see [Execution cube](#execution-cube) |
 | `conduit.table_layers` | tables with a registered layer or touched by active tasks: layer (NULL = not registered), tasks that write and read each one |
-| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
+| `conduit.diagnose(dag_name)`, `conduit.diagnose(dag_name, format)` | all of the above for one DAG in one document: JSONB with a key per section (`dag`, `report`, `run_profile`, `health`, `version_performance`, `task_performance`, `version_impact`, `diff`, `contracts`, `lineage`, `concurrency`, `audit_trail`, `throughput`, `reliability`, `health_history`, `anomalies`, `alerts`, `remote_dags`, `mermaid`, `quality`); `format => 'json'` (indented text) or `'markdown'` (a table per section, Mermaid in a fenced block) |
 | `conduit.version_impact(dag_name)` | per task and version, against the previous one: success rate, logical-task wall, p95, queue wait and an impact signal (INCREMENTAL runs only) |
 | `conduit.concurrency(dag_name, run_date DEFAULT NULL)` | timeline of a run (default: the latest) and its child runs: tasks running, queued and blocked by dependencies at each transition |
 | `conduit.audit_trail(dag_name, run_date DEFAULT NULL)` | every state change of the tasks of a run (default: the latest) and its child runs, in order: attempt and, when an attempt fails (retry or final failure), its error |
@@ -305,12 +315,13 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | `conduit.contracts` | the data contracts of each DAG's active version: table, gate task, writer tasks, severity |
 | `conduit.contract_results` | every contract check of every run: status, failing rows, detail |
 | `conduit.check_contract(dag_name, table_name, run_date DEFAULT NULL)` | evaluates a contract now, without recording |
+| `conduit.quality(dag_name)` | the data quality cube: one row per run × table × check × attempt, with version, date, table layer, severity, pass/warn/fail, failing rows and pass rates accumulated up to that run, see [Data quality cube](#data-quality-cube) |
 | `conduit.lineage_check(dag_name)`, `conduit.lineage_check(spec jsonb)` | `dependencies` that disagree with the tables the routines read and write, for the active version or for a spec before the deploy ([details](#dependencies-and-table-lineage)) |
 | `conduit.occupancy(dag_name, from_ts, to_ts, grain DEFAULT '1 minute')` | the occupancy cube: per interval of the grain, tasks running and queued (mean and peak), worker occupancy, time with a queue and time with a queue and no free slot; intervals with no activity show zero, see [Occupancy cube](#occupancy-cube) |
 
 The diagnosis functions (`report`, `run_profile`, `health`, `version_performance`,
 `task_performance`, `diff_versions(dag_name)`, `version_impact`, `concurrency`, `audit_trail`, `throughput`, `reliability`,
-`health_history`, `anomalies`, `alerts`, `executions`, `occupancy`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
+`health_history`, `anomalies`, `alerts`, `executions`, `quality`, `occupancy`, `diagnose`) filter by DAG; for an orchestrator they include the DAGs it
 triggers, recursively, and every row carries its `dag_name`, so DAGs never mix.
 
 ### Execution cube
@@ -344,6 +355,34 @@ FROM conduit.executions('daily') WHERE is_final_attempt ORDER BY task_name, run_
 Underneath, `dag_engine.state_transitions` records the attempt of each transition and, when
 an attempt fails, its error; `fato_task_exec` has one row per attempt, and `dim_task` one
 row per version × task, so an old execution keeps the topology it ran with.
+
+### Data quality cube
+
+`conduit.quality(dag_name)` reads `dag_medallion.gold_quality_cube`, loaded for each run
+(backfills included) from `conduit.contract_results`, in the same telemetry step as the
+execution cube:
+
+- **Grain: run × table × check × attempt**, one row per contract check of each attempt of
+  the gate task (`gate_task`, `attempt`, `is_final_attempt`).
+- **Dimensions, denormalized:** DAG, version, `run_date`, `day_of_week`, `month`, run type,
+  table, its layer (`conduit.set_layer`, as it was when the row was first loaded; NULL when
+  the table has no layer), check, column (or expression name) and severity.
+- **Measures of that check:** `status`, and `passed`, `warned`, `failed` as 0/1 so they
+  sum; `failing_rows` (0 when the check passed).
+- **Rates accumulated up to that run**, per DAG × table × check × column, over every check
+  (each attempt counts), in the two windows of the execution cube: `days_*` over the last N
+  days up to `run_date` (`dag_engine.analytics_window_days`, default 30) and `runs_*` over
+  the last N runs in which that check ran (`dag_engine.analytics_window_runs`, default 20).
+  Each has evaluations, pass, warn and fail rates and the failing rows summed.
+
+```sql
+-- pass rate per layer over time
+SELECT run_date, layer, round(100.0 * sum(passed) / count(*), 2) AS pass_rate
+FROM conduit.quality('daily') GROUP BY run_date, layer ORDER BY run_date, layer;
+```
+
+`conduit.diagnose` has a `quality` section: the latest check of each table × check × column,
+with its accumulated rates, lowest pass rate first.
 `dag_semantic.vw_master` and `dag_semantic.dashboard_config` were removed: the cube replaces
 the first, and nothing read the second.
 
@@ -1161,6 +1200,36 @@ CALL conduit.deploy('{"name": "global_daily", "schedule": "0 3 * * *", "tasks": 
 - **Security.** The DSN is stored in `dag_engine.remotes` as written; prefer a `.pgpass`
   file and a role on the remote that can run its DAGs. `conduit.remotes` masks passwords.
 
+## Multi-primary clusters: the control node
+
+In a multi-primary cluster (BDR/PGD, pgEdge, Spock) every node accepts writes and the
+engine state is replicated asynchronously. Deploying on two nodes at once would create two
+versions with the same number, and the pg_cron jobs, registered on every node, would fire
+on all of them. So the global work happens on one **control node**, identified by its
+`system_identifier` (`pg_control_system()`):
+
+```sql
+SELECT conduit.set_control_node();   -- run on the chosen node; returns its system_identifier
+SELECT * FROM conduit.control_node;  -- system_identifier, set_at, is_this_node
+```
+
+- The designation is a one-row table (`dag_engine.control_node`), replicated with the rest
+  of the state. **Without it, every node acts as the control node**: the single-node
+  behavior, unchanged.
+- On any other node, `deploy`, `reset_dag`, `set_layer`/`unset_layer`,
+  `set_executor`/`unset_executor`, `set_remote`/`unset_remote` and `check_alerts` fail at
+  once with `pg_conduit: este nó não é o nó de controle (system_identifier ...); execute
+  conduit.deploy no nó de controle (system_identifier ...)`.
+- The pg_cron jobs stay registered on every node but act only on the control node; on the
+  others they return at once: a DAG's schedule (`dag_run_<dag>`, which calls
+  `dag_engine.proc_scheduled_run`), `dag_alert_check` and `dag_recover_runs`.
+- `conduit.run`, `catchup` and `clear_run` still run on any node, and every query works
+  everywhere. `conduit.diagnose` reports `is_control_node` and `control_node` under `node`.
+- To move the role (the control node is down), run `conduit.set_control_node()` on the new
+  one; `conduit.unset_control_node()` goes back to single-node behavior. A promoted
+  physical standby keeps the `system_identifier` of its primary, so it stays the control
+  node after a failover.
+
 ## Citus
 
 Install pg_conduit on the **coordinator**. Orchestration (state, workers, schedules)
@@ -1182,6 +1251,34 @@ pull request (`ci/topologies/citus.sh`: coordinator + 2 workers), covering idemp
 - Citus already parallelizes a distributed statement across workers; chunking adds
   parallelism on top only when one task's statement is the bottleneck.
 
+## Multi-primary: collision-free IDs
+
+With two nodes accepting writes (logical replication both ways), `SERIAL` keys would
+get the same values on both, and applying the other node's row would fail or overwrite.
+`conduit.configure_node` interleaves the engine's sequences instead, keeping the keys
+as integers (`run_id` and friends stay `INT`):
+
+```sql
+SELECT * FROM conduit.configure_node(0, 2);   -- on node A
+SELECT * FROM conduit.configure_node(1, 2);   -- on node B
+```
+
+- Every sequence in the engine's schemas (`conduit`, `dag_engine`, `dag_medallion`,
+  `dag_semantic`, found in the catalog, not from a fixed list) gets `INCREMENT BY
+  node_count`, with its next value ≡ `node_index` (mod `node_count`) and above the largest
+  value already used, in the sequence or in its column (which may hold rows replicated
+  from the other node). It returns one row per sequence (`sequence_name`, `next_value`).
+- `node_index` goes from 0 to `node_count - 1`, a different one on each primary;
+  anything else is refused. `configure_node(0, 1)` goes back to a single node.
+- The setting is local to the node, in `dag_engine.node_config`: leave that table out of
+  the publication. Reinstalling the engine (`pg_conduit.sql` again, or
+  `ALTER EXTENSION pg_conduit UPDATE`) keeps it and applies it again, including to
+  sequences a new version adds.
+- `conduit.diagnose` shows it in `node`: `node_index`, `node_count` (0 and 1 when not
+  configured) and `ids_interleaved` (every engine sequence follows the setting).
+- Configure while no run is in progress: an insert racing with the adjustment can take a
+  value outside the interleaving.
+
 ## Important Caveats
 
 - `conduit.run` and `conduit.catchup` `COMMIT` between steps, so they cannot run inside a
@@ -1193,10 +1290,11 @@ pull request (`ci/topologies/citus.sh`: coordinator + 2 workers), covering idemp
 - Scheduling behavior depends on correct `pg_cron` environment/configuration.
 - **Replicas (hot standby):** orchestration runs on the primary only. On a replica, the
   routines that write (`deploy`, `run`, `catchup`, `clear_run`, `reset_dag`, `trigger_dag`,
-  `check_alerts`, `set_layer`, `unset_layer`) fail at once with
+  `check_alerts`, `set_layer`, `unset_layer`, `configure_node`) fail at once with
   `pg_conduit: este nó é uma réplica (somente leitura)`. Every query (`conduit.runs`,
   `run_status`, `report`, `health`, `diagnose`, ...) works there and offloads the primary;
-  `conduit.diagnose` reports the node in `node` (`is_replica`, `replay_lag_s`).
+  `conduit.diagnose` reports the node in `node` (`is_replica`, `replay_lag_s`, and
+  `node_index`, `node_count`, `ids_interleaved` from [multi-primary](#multi-primary-collision-free-ids)).
   pg_cron also runs jobs only on the primary: after a failover the jobs, replicated in
   `cron.job`, run on the new primary. The runs that were in progress are resumed with
   `conduit.recover_runs` ([details](#recovering-runs-after-a-failover)).

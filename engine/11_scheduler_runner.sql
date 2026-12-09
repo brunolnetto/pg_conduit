@@ -44,8 +44,9 @@ BEGIN
     END IF;
 
     -- Agenda: schedule do manifest é literalmente a cron expression
-    -- Convenção D-1: passa CURRENT_DATE - 1 para processar o dia anterior
-    v_sql := format('CALL dag_engine.proc_run_dag(%L, CURRENT_DATE - 1)', p_dag_name);
+    -- Convenção D-1: passa CURRENT_DATE - 1 para processar o dia anterior.
+    -- proc_scheduled_run (engine/13) só age no primário e no nó de controle (#102).
+    v_sql := format('CALL dag_engine.proc_scheduled_run(%L, CURRENT_DATE - 1)', p_dag_name);
 
     PERFORM cron.schedule(v_job_name, v_schedule, v_sql);
 
@@ -1052,6 +1053,7 @@ BEGIN
     DELETE FROM dag_medallion.brnz_state_transitions_snap WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.gold_execution_cube         WHERE run_id = v_run_id;
+    DELETE FROM dag_medallion.gold_quality_cube           WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.dim_run                     WHERE run_id = v_run_id;
 
@@ -1097,6 +1099,7 @@ BEGIN
     DELETE FROM dag_medallion.brnz_state_transitions_snap WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.gold_execution_cube         WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_medallion.gold_quality_cube           WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.gold_occupancy_cube         WHERE dag_name = p_dag_name;
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.dim_run                     WHERE dag_name = p_dag_name;

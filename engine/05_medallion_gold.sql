@@ -651,6 +651,7 @@ BEGIN
     END IF;
     CALL dag_medallion.proc_upsert_fato_task_exec(p_run_id);
     CALL dag_medallion.proc_upsert_execution_cube(p_run_id);     -- cubo de execução (#67)
+    CALL dag_medallion.proc_upsert_quality_cube(p_run_id);       -- cubo de qualidade (#92, engine/14)
     CALL dag_medallion.proc_upsert_health_cumulative(p_run_id);  -- NOVO (DATINT)
     CALL dag_medallion.proc_upsert_health_array(p_run_id);       -- NOVO (DATINT)
     CALL dag_medallion.proc_upsert_dim_run(p_run_id);             -- dim_run Silver
