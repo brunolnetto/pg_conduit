@@ -122,18 +122,44 @@ ORDER BY pipeline_name, step_name;
 --     "p DATE DEFAULT NULL" e as sobrecargas f() + f(date) recebem $1;
 --   - aceita só a chamada sem argumentos → [];
 --   - não aceita nenhuma das duas, ou não existe → ["$1"] (fn_validate_spec recusa).
-CREATE OR REPLACE FUNCTION dag_engine.fn_default_call_args(p_call_fn TEXT)
-RETURNS JSONB LANGUAGE sql STABLE AS $$
+-- Task remota (#88, p_executor): a mesma regra, aplicada pelo deploy no catálogo do
+-- executor (fn_refresh_remote_arity) e lida de dag_engine.executor_routines; nunca lida
+-- lá, ["$1"]. p_routines: a regra sobre rotinas já lidas (o JSON de fn_remote_routine).
+DROP FUNCTION IF EXISTS dag_engine.fn_default_call_args(TEXT);
+CREATE OR REPLACE FUNCTION dag_engine.fn_default_call_args(
+    p_call_fn  TEXT,
+    p_executor TEXT  DEFAULT NULL,
+    p_routines JSONB DEFAULT NULL
+) RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_out JSONB;
+BEGIN
+    IF p_routines IS NOT NULL THEN
+        SELECT CASE
+            WHEN NOT bool_or((r->>'nargs')::INT >= 1 AND (r->>'nargs')::INT - (r->>'ndefaults')::INT <= 1)
+             AND bool_or((r->>'nargs')::INT - (r->>'ndefaults')::INT = 0) THEN '[]'::JSONB
+            ELSE '["$1"]'::JSONB
+        END INTO v_out
+        FROM jsonb_array_elements(p_routines) r;
+        RETURN COALESCE(v_out, '["$1"]');
+    END IF;
+    IF p_executor IS NOT NULL THEN
+        SELECT er.call_args INTO v_out FROM dag_engine.executor_routines er
+        WHERE er.executor = p_executor AND er.call_fn = p_call_fn;
+        RETURN COALESCE(v_out, '["$1"]');
+    END IF;
     SELECT CASE
         WHEN NOT bool_or(p.pronargs >= 1 AND p.pronargs - p.pronargdefaults <= 1)
          AND bool_or(p.pronargs - p.pronargdefaults = 0) THEN '[]'::JSONB
         ELSE '["$1"]'::JSONB
-    END
+    END INTO v_out
     FROM pg_catalog.pg_proc p
     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = split_part(p_call_fn, '.', 1)
       AND p.proname = split_part(p_call_fn, '.', 2)
       AND p_call_fn ~ '^[^.]+\.[^.]+$';
+    RETURN v_out;
+END;
 $$;
 
 -- fn_normalize_layer: valor canônico da chave "layer". O vocabulário do
@@ -157,7 +183,8 @@ $$;
 --   - "medallion_layer" (obsoleta) vira "layer"; as duas com valores diferentes: erro.
 --     layer com caixa normalizada (fn_normalize_layer)
 --   - call_args ausente: resolvido pela aridade de call_fn (fn_default_call_args): ["$1"]
---     se a rotina aceita 1 argumento, [] se aceita só 0
+--     se a rotina aceita 1 argumento, [] se aceita só 0; numa task remota, a aridade
+--     lida no executor pelo último deploy (dag_engine.executor_routines, #88)
 --   - defaults da task: dependencies [], max_retries 0, retry_delay_seconds 5
 --   - defaults de chunk_config: buckets 4, method "range"
 --   - defaults do manifest: allow_disconnected false, lineage_check "warn"
@@ -236,7 +263,9 @@ BEGIN
             IF NOT v_task ? 'call_args' THEN
                 v_task := v_task || jsonb_build_object('call_args', COALESCE(
                     CASE WHEN jsonb_typeof(v_task->'call_fn') = 'string'
-                         THEN dag_engine.fn_default_call_args(v_task->>'call_fn') END,
+                         THEN dag_engine.fn_default_call_args(v_task->>'call_fn',
+                                  CASE WHEN jsonb_typeof(v_task->'executor') = 'string'
+                                       THEN v_task->>'executor' END) END,
                     '["$1"]'::JSONB));
             END IF;
             v_task := jsonb_build_object('dependencies', '[]'::JSONB,
@@ -471,6 +500,7 @@ DECLARE
     v_rsrc     JSONB := '{}';   -- task → corpo da rotina no executor (checagem de chunking)
     v_rname    TEXT;
     v_rok      BOOLEAN;
+    v_fetched  JSONB := '{}';   -- "executor:call_fn" → rotinas lidas no executor (#88)
 BEGIN
     -- Tasks sem call_args no spec escrito: a normalização os resolve pela aridade
     SELECT array_agg(t->>'task_name') INTO v_implicit
@@ -481,6 +511,20 @@ BEGIN
     FROM jsonb_array_elements(CASE WHEN jsonb_typeof(COALESCE(p_spec->'tasks', p_spec)) = 'array'
                                    THEN COALESCE(p_spec->'tasks', p_spec) ELSE '[]' END) t
     WHERE jsonb_typeof(t) = 'object' AND t ? 'medallion_layer';
+
+    -- Tasks remotas sem call_args (#88): a aridade é lida no catálogo do executor antes
+    -- da normalização, que a usa (fn_refresh_remote_arity grava dag_engine.executor_routines)
+    FOR v_task IN
+        SELECT t FROM jsonb_array_elements(CASE WHEN jsonb_typeof(COALESCE(p_spec->'tasks', p_spec)) = 'array'
+                                                THEN COALESCE(p_spec->'tasks', p_spec) ELSE '[]' END) t
+        WHERE jsonb_typeof(t) = 'object' AND NOT t ? 'call_args' AND NOT t ? 'trigger'
+          AND jsonb_typeof(t->'executor') = 'string' AND jsonb_typeof(t->'call_fn') = 'string'
+    LOOP
+        v_remote := dag_engine.fn_refresh_remote_arity(v_task->>'executor', v_task->>'call_fn');
+        IF v_remote IS NOT NULL THEN
+            v_fetched := v_fetched || jsonb_build_object((v_task->>'executor') || ':' || (v_task->>'call_fn'), v_remote);
+        END IF;
+    END LOOP;
 
     p_spec  := dag_engine.fn_normalize_spec(p_spec);
     IF p_warn AND v_legacy IS NOT NULL THEN
@@ -612,7 +656,8 @@ BEGIN
         IF v_task ? 'executor' THEN
             v_exec := v_task->>'executor';
             BEGIN
-                v_remote := dag_engine.fn_remote_routine(v_exec, v_task->>'call_fn');
+                v_remote := COALESCE(v_fetched->(v_exec || ':' || (v_task->>'call_fn')),
+                                     dag_engine.fn_remote_routine(v_exec, v_task->>'call_fn'));
             EXCEPTION WHEN OTHERS THEN
                 GET STACKED DIAGNOSTICS v_bad = MESSAGE_TEXT;
                 v_remote := NULL;
@@ -639,6 +684,20 @@ BEGIN
                 END IF;
                 v_rsrc := v_rsrc || jsonb_build_object(v_tname,
                     (SELECT string_agg(r->>'src', E'\n') FROM jsonb_array_elements(v_remote) r));
+                -- call_args resolvido para ["$1"] (#88): a mesma checagem da rotina local,
+                -- com os tipos do catálogo do executor
+                IF p_warn AND v_tname = ANY (v_implicit) AND v_task->'call_args' = '["$1"]'::JSONB THEN
+                    SELECT string_agg(DISTINCT r->>'arg0', ', ') INTO v_bad
+                    FROM jsonb_array_elements(v_remote) r
+                    WHERE (r->>'nargs')::INT >= 1 AND (r->>'nargs')::INT - (r->>'ndefaults')::INT <= 1
+                    HAVING NOT bool_or(r->>'arg0' IN ('date', 'timestamp without time zone',
+                                                      'timestamp with time zone'));
+                    IF v_bad IS NOT NULL THEN
+                        RAISE WARNING 'DAG Spec: a task "%" não declara call_args e recebe a data da run ($1) num parâmetro % de "%" no executor "%".',
+                            v_tname, v_bad, v_task->>'call_fn', v_exec
+                            USING HINT = 'Se o parâmetro não é a data da run, declare "call_args".';
+                    END IF;
+                END IF;
             END IF;
         ELSIF NOT EXISTS (
             SELECT 1 FROM pg_catalog.pg_proc
@@ -814,7 +873,7 @@ BEGIN
 
     -- Data contracts (engine/14): catálogo, escritores e nomes das tasks-portão.
     -- task_name só precisa ser único dentro do DAG (#28): outro DAG pode usar os mesmos nomes.
-    PERFORM dag_engine.fn_validate_contracts(p_spec);
+    PERFORM dag_engine.fn_validate_contracts(p_spec, p_warn);
 
     -- DAG de DAGs: conduit.trigger_dag recebe o DAG filho como literal; ele precisa
     -- existir e não pode (direta ou indiretamente) disparar este DAG.
@@ -888,7 +947,7 @@ BEGIN
         INTO v_bad
         FROM dag_engine.fn_lineage_findings(p_spec) f
         JOIN LATERAL (SELECT k.dag_name FROM conduit.contracts k
-                      WHERE k.role = 'producer' AND to_regclass(k.table_name) = to_regclass(f.table_name)
+                      WHERE k.role = 'producer' AND dag_engine.fn_contract_key(k.table_name) = dag_engine.fn_contract_key(f.table_name)
                       ORDER BY k.dag_name LIMIT 1) c ON TRUE
         WHERE f.finding = 'MISSING_DAG_ORDER';
         IF v_bad IS NOT NULL THEN

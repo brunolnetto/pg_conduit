@@ -380,27 +380,22 @@ $$;
 -- Data agendada anterior a d (padrão: a data da run), pelo schedule da versão que a
 -- run executa. DAG sem schedule (filho de um DAG de DAGs) usa o schedule do
 -- orquestrador que o disparou (parent_run_id, subindo enquanto não houver schedule);
--- sem schedule em nenhum nível, ou fora de uma run, d - 1.
+-- sem schedule em nenhum nível, ou fora de uma run, d - 1. Dentro de uma task, o
+-- contexto da run (fn_task_context) já traz o valor e o schedule (#88): assim ela
+-- funciona também num executor remoto, que não tem dag_runs.
 CREATE OR REPLACE FUNCTION conduit.prev_run_date(d DATE DEFAULT NULL)
 RETURNS DATE LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    v_date     DATE := COALESCE(prev_run_date.d, conduit.run_date());
-    v_schedule TEXT;
+    v_date DATE := COALESCE(prev_run_date.d, conduit.run_date());
+    v_ctx  DATE := NULLIF(current_setting('conduit.prev_run_date', true), '')::DATE;
 BEGIN
-    WITH RECURSIVE chain AS (
-        SELECT r.run_id, r.parent_run_id, v.spec->>'schedule' AS schedule, 1 AS depth
-        FROM dag_engine.dag_runs r
-        LEFT JOIN dag_engine.dag_versions v ON v.version_id = r.version_id
-        WHERE r.run_id = conduit.run_id()
-        UNION ALL
-        SELECT r.run_id, r.parent_run_id, v.spec->>'schedule', c.depth + 1
-        FROM chain c
-        JOIN dag_engine.dag_runs r ON r.run_id = c.parent_run_id
-        LEFT JOIN dag_engine.dag_versions v ON v.version_id = r.version_id
-        WHERE c.schedule IS NULL AND c.depth < 32
-    )
-    SELECT schedule INTO v_schedule FROM chain WHERE schedule IS NOT NULL ORDER BY depth LIMIT 1;
-    RETURN dag_engine.fn_prev_scheduled_date(v_schedule, v_date);
+    IF v_ctx IS NOT NULL THEN
+        IF v_date = conduit.run_date() THEN
+            RETURN v_ctx;
+        END IF;
+        RETURN dag_engine.fn_prev_scheduled_date(NULLIF(current_setting('conduit.current_schedule', true), ''), v_date);
+    END IF;
+    RETURN dag_engine.fn_prev_scheduled_date(dag_engine.fn_run_schedule(conduit.run_id()), v_date);
 END;
 $$;
 
@@ -730,8 +725,9 @@ $$;
 --   (fn_task_context) na sessão, chama a rotina (CALL ou SELECT, pelo catálogo de lá) e
 --   devolve {"rows": n} — o volume de conduit.report_rows ou o retorno inteiro da função.
 --   Com p_context (o executor não é um nó pg_conduit): o schema conduit com as funções
---   de contexto que uma rotina pode chamar — run_id, dag_name e run_date (lidas da
---   sessão), report_rows, in_chunk, chunk_modulus, chunk_slot e chunk_window (as daqui).
+--   de contexto que uma rotina pode chamar — run_id, dag_name, run_date e prev_run_date
+--   (lidas da sessão), report_rows, in_chunk, chunk_modulus, chunk_slot e chunk_window
+--   (as daqui) — e conduit_executor.prev_scheduled_date (a regra de fn_prev_scheduled_date).
 CREATE OR REPLACE FUNCTION dag_engine.fn_executor_script(p_context BOOLEAN)
 RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
 DECLARE
@@ -789,7 +785,23 @@ BEGIN
     RETURN v_date;
 END;
 $f$;
-$s$ || (
+-- prev_run_date (#88): o valor da data da run vem pronto no contexto; outra data usa o
+-- schedule do contexto com a mesma regra do coordenador (conduit_executor.prev_scheduled_date)
+CREATE OR REPLACE FUNCTION conduit.prev_run_date(d DATE DEFAULT NULL)
+RETURNS DATE LANGUAGE plpgsql STABLE AS $f$
+DECLARE
+    v_date DATE := COALESCE(d, conduit.run_date());
+BEGIN
+    IF v_date = NULLIF(current_setting('conduit.current_run_date', true), '')::DATE
+       AND NULLIF(current_setting('conduit.prev_run_date', true), '') IS NOT NULL THEN
+        RETURN current_setting('conduit.prev_run_date')::DATE;
+    END IF;
+    RETURN conduit_executor.prev_scheduled_date(NULLIF(current_setting('conduit.current_schedule', true), ''), v_date);
+END;
+$f$;
+$s$ || replace((
+            SELECT pg_get_functiondef('dag_engine.fn_prev_scheduled_date(text,date)'::regprocedure)),
+            'dag_engine.fn_prev_scheduled_date', 'conduit_executor.prev_scheduled_date') || E';\n' || (
             SELECT string_agg(pg_get_functiondef(p.oid) || ';', E'\n' ORDER BY p.proname)
             FROM pg_catalog.pg_proc p
             WHERE p.pronamespace = 'conduit'::regnamespace
@@ -1949,6 +1961,7 @@ COMMENT ON PROCEDURE conduit.recover_runs(TEXT, BOOLEAN) IS
     'Recupera runs RUNNING sem coordenador vivo, como as que ficam de um failover (#73). '
     'mode => requeue (padrão): as tasks RUNNING voltam a PENDING com tentativa nova e a run é retomada, '
     'sem refazer as SUCCESS; mode => fail: a run fecha FAILED com o erro de failover. '
+    'Antes, cancela no executor as consultas de tasks remotas que estavam rodando (cancelled_remote no alerta). '
     'Gera o alerta FAILOVER_RECOVERY. O job dag_recover_runs do pg_cron a chama com dag_engine.auto_recover = on.';
 COMMENT ON PROCEDURE conduit.clear_run(TEXT, DATE, BOOLEAN) IS
     'Remove a run (e sua telemetria) de um dia para permitir reprocessá-lo, junto com as runs '
@@ -1989,7 +2002,8 @@ COMMENT ON FUNCTION conduit.run_date() IS
     'Fora de uma run: ERROR.';
 COMMENT ON FUNCTION conduit.prev_run_date(DATE) IS
     'Data agendada anterior a d (padrão: conduit.run_date()), pelo schedule da versão da run ou, '
-    'num DAG filho sem schedule, do orquestrador que o disparou. Sem schedule ou fora de uma run: d - 1.';
+    'num DAG filho sem schedule, do orquestrador que o disparou. Sem schedule ou fora de uma run: d - 1. '
+    'Dentro de uma task, lida do contexto da run: funciona também num executor remoto.';
 COMMENT ON FUNCTION conduit.in_chunk(anyelement) IS
     'Chamada de dentro de uma task com chunk_config method "hash": true se value pertence ao chunk '
     'corrente ((hashtext(value::text) & 2147483647) % buckets = index; NULL cai no chunk 0). Fora de um chunk hash: true.';
@@ -2189,7 +2203,7 @@ COMMENT ON FUNCTION conduit.unset_executor(TEXT) IS
     'Remove um executor remoto; recusa se a versão ativa de algum DAG o usa. FALSE se ele não existia.';
 COMMENT ON FUNCTION conduit.install_executor(TEXT) IS
     'Instala no executor conduit_executor.run_task e, se ele não é um nó pg_conduit, as funções de contexto '
-    '(conduit.run_date, conduit.in_chunk, conduit.report_rows...). Idempotente.';
+    '(conduit.run_date, conduit.prev_run_date, conduit.in_chunk, conduit.report_rows...). Idempotente.';
 COMMENT ON FUNCTION conduit.set_control_node() IS
     'Multi-primário (#102): faz deste nó (system_identifier) o nó de controle, o único onde deploy, reset_dag, '
     'set_layer/unset_layer, set_executor/unset_executor, set_remote/unset_remote e check_alerts rodam e onde os '
