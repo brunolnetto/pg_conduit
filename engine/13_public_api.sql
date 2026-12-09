@@ -34,6 +34,108 @@ BEGIN
 END;
 $$;
 
+-- Nó de controle (#102, multi-primário #76): num cluster em que todo nó aceita escrita,
+-- o deploy (números de versão), a configuração global (camadas, executores, remotos) e
+-- os jobs do pg_cron (runs agendadas, dag_alert_check, dag_recover_runs) ficam num nó
+-- só, identificado pelo system_identifier (fn_node_identity, #75). A designação mora
+-- numa tabela de uma linha, replicada com o resto do estado. Sem linha, todo nó é o de
+-- controle: o comportamento de nó único.
+CREATE TABLE IF NOT EXISTS dag_engine.control_node (
+    singleton         BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    system_identifier BIGINT NOT NULL,
+    set_at            TIMESTAMP NOT NULL DEFAULT clock_timestamp()
+);
+
+-- fn_is_control_node: este nó é o de controle (ou não há nó de controle definido)
+CREATE OR REPLACE FUNCTION dag_engine.fn_is_control_node()
+RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_ctrl BIGINT;
+BEGIN
+    SELECT c.system_identifier INTO v_ctrl FROM dag_engine.control_node c;
+    RETURN v_ctrl IS NULL
+        OR v_ctrl IS NOT DISTINCT FROM (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n);
+END;
+$$;
+
+-- Guarda das rotinas globais, no molde de fn_assert_primary (que vem antes dela)
+CREATE OR REPLACE FUNCTION dag_engine.fn_assert_control_node(p_routine TEXT)
+RETURNS VOID LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF NOT dag_engine.fn_is_control_node() THEN
+        RAISE EXCEPTION 'pg_conduit: este nó não é o nó de controle (system_identifier %); execute % no nó de controle (system_identifier %)',
+                        COALESCE((SELECT n.system_identifier FROM dag_engine.fn_node_identity() n)::TEXT, '?'),
+                        p_routine, (SELECT c.system_identifier FROM dag_engine.control_node c)
+            USING ERRCODE = 'object_not_in_prerequisite_state',
+                  HINT = 'Veja conduit.control_node; conduit.set_control_node(), rodado num nó, faz dele o nó de controle.';
+    END IF;
+END;
+$$;
+
+-- Designa este nó como o de controle (rodar no nó escolhido); devolve o system_identifier.
+-- Não exige ser o nó de controle: é assim que outro nó assume quando o atual cai.
+CREATE OR REPLACE FUNCTION conduit.set_control_node()
+RETURNS BIGINT LANGUAGE plpgsql AS $$
+DECLARE
+    v_me BIGINT := (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n);
+BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.set_control_node');
+    IF v_me IS NULL THEN
+        RAISE EXCEPTION 'pg_conduit: system_identifier deste nó indisponível (pg_control_system)'
+            USING HINT = 'Rode conduit.set_control_node() com um papel que leia pg_control_system() (superusuário ou pg_monitor).';
+    END IF;
+    INSERT INTO dag_engine.control_node AS c (singleton, system_identifier) VALUES (TRUE, v_me)
+    ON CONFLICT (singleton) DO UPDATE SET system_identifier = EXCLUDED.system_identifier, set_at = clock_timestamp()
+    WHERE c.system_identifier IS DISTINCT FROM EXCLUDED.system_identifier;
+    RETURN v_me;
+END;
+$$;
+
+-- Remove a designação: volta o comportamento de nó único. FALSE se não havia.
+CREATE OR REPLACE FUNCTION conduit.unset_control_node()
+RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.unset_control_node');
+    DELETE FROM dag_engine.control_node;
+    RETURN FOUND;
+END;
+$$;
+
+CREATE OR REPLACE VIEW conduit.control_node AS
+SELECT c.system_identifier,
+       c.set_at,
+       c.system_identifier IS NOT DISTINCT FROM (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n) AS is_this_node
+FROM dag_engine.control_node c;
+
+-- Job dag_run_<dag> do pg_cron (proc_register_cron_job): o job fica registrado em todos
+-- os nós, mas só age no primário e no nó de controle; nos outros, retorna sem criar run.
+CREATE OR REPLACE PROCEDURE dag_engine.proc_scheduled_run(p_dag_name TEXT, p_run_date DATE)
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF pg_is_in_recovery() OR NOT dag_engine.fn_is_control_node() THEN
+        RAISE NOTICE 'pg_conduit: run agendada de "%" em % ignorada: este nó não é o nó de controle (ou é uma réplica).',
+                     p_dag_name, p_run_date;
+        RETURN;
+    END IF;
+    CALL dag_engine.proc_run_dag(p_dag_name, p_run_date);
+END;
+$$;
+
+-- Jobs de DAG registrados antes do #102 chamavam proc_run_dag direto: recria-os
+DO $$
+DECLARE
+    v_dag TEXT;
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron') THEN
+        FOR v_dag IN
+            EXECUTE $q$SELECT substr(j.jobname, 9) FROM cron.job j
+                      WHERE j.jobname LIKE 'dag\_run\_%' AND j.command LIKE 'CALL dag_engine.proc_run_dag(%'$q$
+        LOOP
+            CALL dag_engine.proc_register_cron_job(v_dag);
+        END LOOP;
+    END IF;
+END $$;
+
 -- ------------------------------------------------------------------------------
 -- Ações
 -- ------------------------------------------------------------------------------
@@ -41,6 +143,7 @@ CREATE OR REPLACE PROCEDURE conduit.deploy(spec JSONB, summary TEXT DEFAULT NULL
 LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.deploy');
+    PERFORM dag_engine.fn_assert_control_node('conduit.deploy');
     CALL dag_engine.proc_deploy_dag(spec, summary);
 END;
 $$;
@@ -84,6 +187,7 @@ CREATE OR REPLACE PROCEDURE conduit.reset_dag(dag_name TEXT, show_progress BOOLE
 LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.reset_dag');
+    PERFORM dag_engine.fn_assert_control_node('conduit.reset_dag');
     CALL dag_engine.proc_reset_dag(dag_name, show_progress);
 END;
 $$;
@@ -126,14 +230,14 @@ BEGIN
 END;
 $$;
 
--- Job dag_recover_runs do pg_cron (opt-in): só age com dag_engine.auto_recover = on e
--- no primário (o job roda em todos os nós que têm o pg_cron ativo).
+-- Job dag_recover_runs do pg_cron (opt-in): só age com dag_engine.auto_recover = on,
+-- no primário e no nó de controle (#102) (o job roda em todos os nós que têm o pg_cron ativo).
 --   ALTER DATABASE conduit SET dag_engine.auto_recover = on;
 CREATE OR REPLACE PROCEDURE dag_engine.proc_auto_recover()
 LANGUAGE plpgsql AS $$
 BEGIN
     IF COALESCE(NULLIF(current_setting('dag_engine.auto_recover', true), ''), 'off') NOT IN ('on', 'true', '1')
-       OR pg_is_in_recovery() THEN
+       OR pg_is_in_recovery() OR NOT dag_engine.fn_is_control_node() THEN
         RETURN;
     END IF;
     CALL conduit.recover_runs('requeue');
@@ -579,6 +683,7 @@ RETURNS VOID LANGUAGE plpgsql AS $$
 #variable_conflict use_variable
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.set_executor');
+    PERFORM dag_engine.fn_assert_control_node('conduit.set_executor');
     IF name IS NULL OR name !~ '^[a-z_][a-z0-9_]*$' THEN
         RAISE EXCEPTION 'nome de executor inválido: "%"', name
             USING HINT = 'Use letras minúsculas, dígitos e _, começando por letra ou _.';
@@ -600,6 +705,7 @@ DECLARE
     v_dags TEXT;
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.unset_executor');
+    PERFORM dag_engine.fn_assert_control_node('conduit.unset_executor');
     SELECT string_agg(DISTINCT v.dag_name, ', ') INTO v_dags
     FROM dag_engine.dag_versions v,
          jsonb_array_elements(COALESCE(v.spec->'tasks', v.spec)) t
@@ -749,6 +855,7 @@ DECLARE
     v_local  TEXT := (SELECT e.extversion FROM pg_extension e WHERE e.extname = 'pg_conduit');
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.set_remote');
+    PERFORM dag_engine.fn_assert_control_node('conduit.set_remote');
     IF name IS NULL OR name !~ '^[a-z_][a-z0-9_]*$' THEN
         RAISE EXCEPTION 'nome de remoto inválido: "%"', name
             USING HINT = 'Use letras minúsculas, dígitos e _, começando por letra ou _.';
@@ -786,6 +893,7 @@ DECLARE
     v_dags TEXT;
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.unset_remote');
+    PERFORM dag_engine.fn_assert_control_node('conduit.unset_remote');
     SELECT string_agg(DISTINCT v.dag_name, ', ') INTO v_dags
     FROM dag_engine.dag_versions v,
          jsonb_array_elements(COALESCE(v.spec->'tasks', v.spec)) t
@@ -1386,6 +1494,7 @@ $$;
 CREATE OR REPLACE FUNCTION conduit.check_alerts()
 RETURNS INT LANGUAGE sql AS $$
     SELECT dag_engine.fn_assert_primary('conduit.check_alerts');
+    SELECT dag_engine.fn_assert_control_node('conduit.check_alerts');
     SELECT dag_engine.fn_check_alerts();
 $$;
 
@@ -1556,7 +1665,11 @@ BEGIN
                                    'is_replica',     pg_is_in_recovery(),
                                    'last_replay_at', CASE WHEN pg_is_in_recovery() THEN pg_last_xact_replay_timestamp() END,
                                    'replay_lag_s',   CASE WHEN pg_is_in_recovery() THEN
-                                       round(extract(epoch FROM now() - pg_last_xact_replay_timestamp())::NUMERIC, 1) END)
+                                       round(extract(epoch FROM now() - pg_last_xact_replay_timestamp())::NUMERIC, 1) END,
+                                   -- Multi-primário (#102): o nó de controle (NULL = não definido)
+                                   'system_identifier', (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n),
+                                   'is_control_node',   dag_engine.fn_is_control_node(),
+                                   'control_node',      (SELECT c.system_identifier FROM dag_engine.control_node c))
                                -- Multi-primário (#101): índice e quantidade de nós (0 de 1 sem
                                -- configuração) e se as sequências do motor estão intercaladas
                                || (SELECT to_jsonb(n) FROM dag_engine.fn_node_ids_status() n),
@@ -1630,6 +1743,10 @@ BEGIN
     IF (v_doc#>>'{node,is_replica}')::BOOLEAN THEN
         v_out := v_out || format(E'\nGerado numa réplica: dados com %s s de defasagem de replicação.\n',
                                  COALESCE(v_doc#>>'{node,replay_lag_s}', '?'));
+    END IF;
+    IF NOT (v_doc#>>'{node,is_control_node}')::BOOLEAN THEN
+        v_out := v_out || format(E'\nGerado fora do nó de controle (system_identifier %s): deploy, agendamento e '
+                                 'jobs globais agem só nele.\n', v_doc#>>'{node,control_node}');
     END IF;
     IF (v_doc#>>'{node,node_count}')::INT > 1 OR NOT (v_doc#>>'{node,ids_interleaved}')::BOOLEAN THEN
         v_out := v_out || format(E'\nGerado no nó %s de %s (multi-primário).%s\n',
@@ -1822,6 +1939,7 @@ DECLARE
     v_dags  TEXT;
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.set_layer');
+    PERFORM dag_engine.fn_assert_control_node('conduit.set_layer');
     IF v_layer IS NULL OR v_layer NOT IN ('Bronze', 'Silver', 'Gold', 'Semantic') THEN
         RAISE EXCEPTION 'camada "%" inválida: use Bronze, Silver, Gold ou Semantic', set_layer.layer;
     END IF;
@@ -1863,6 +1981,7 @@ DECLARE
     v_n INT;
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.unset_layer');
+    PERFORM dag_engine.fn_assert_control_node('conduit.unset_layer');
     DELETE FROM dag_engine.table_layer_registry r
     USING pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE c.oid = ANY(tables) AND r.table_schema = n.nspname AND r.table_name = c.relname;
@@ -1934,6 +2053,16 @@ COMMENT ON FUNCTION conduit.unset_executor(TEXT) IS
 COMMENT ON FUNCTION conduit.install_executor(TEXT) IS
     'Instala no executor conduit_executor.run_task e, se ele não é um nó pg_conduit, as funções de contexto '
     '(conduit.run_date, conduit.in_chunk, conduit.report_rows...). Idempotente.';
+COMMENT ON FUNCTION conduit.set_control_node() IS
+    'Multi-primário (#102): faz deste nó (system_identifier) o nó de controle, o único onde deploy, reset_dag, '
+    'set_layer/unset_layer, set_executor/unset_executor, set_remote/unset_remote e check_alerts rodam e onde os '
+    'jobs do pg_cron (runs agendadas, dag_alert_check, dag_recover_runs) agem. Devolve o system_identifier.';
+COMMENT ON FUNCTION conduit.unset_control_node() IS
+    'Remove a designação do nó de controle: todo nó volta a agir como nó único. FALSE se não havia.';
+COMMENT ON VIEW conduit.control_node IS
+    'Nó de controle designado (#102): system_identifier, quando foi definido e se é este nó. Vazia = nó único.';
+COMMENT ON TABLE dag_engine.control_node IS
+    'Interno: o nó de controle (uma linha, replicada). Use conduit.set_control_node e conduit.control_node.';
 COMMENT ON VIEW conduit.coordinators IS
     'Lease de coordenador por run em andamento (#75): nó (system_identifier), timeline e pid de quem '
     'coordena, prazo e tempo restante. expired = coordenador morto ou travado; o lease pode ser assumido.';

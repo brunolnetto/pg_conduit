@@ -203,6 +203,12 @@ BEGIN
     -- outra gravar. Em READ COMMITTED, cada consulta depois do lock vê o que a anterior gravou.
     PERFORM pg_advisory_xact_lock(hashtext('dag_engine.fn_check_alerts'));
 
+    -- Multi-primário (#102): o job dag_alert_check roda em todos os nós, mas só avalia
+    -- no nó de controle (sem nó de controle definido, em qualquer um)
+    IF NOT dag_engine.fn_is_control_node() THEN
+        RETURN 0;
+    END IF;
+
     -- --------------------------------------------------------
     -- CONDIÇÃO 1: Health Score abaixo do threshold
     -- --------------------------------------------------------
