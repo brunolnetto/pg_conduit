@@ -2047,14 +2047,17 @@ COMMENT ON FUNCTION conduit.diff_versions(INT, INT) IS
     'Diferenças entre duas versões de um DAG: tasks adicionadas, removidas e alteradas.';
 COMMENT ON FUNCTION conduit.run_profile(TEXT, DATE) IS
     'Perfil de uma run (padrão: a última) e das runs filhas que ela disparou: por task, início relativo '
-    'ao começo da run, espera na fila, duração, volume, status, SLA e anomalia.';
+    'ao começo da run, espera na fila, duração, volume, status, SLA e anomalia. Lê task_instances: indisponível numa '
+    'réplica com o estado transitório UNLOGGED (#138).';
 COMMENT ON FUNCTION conduit.version_performance(TEXT) IS
     'Por versão do DAG: runs, taxa de sucesso e wall time médio e mediano.';
 COMMENT ON FUNCTION conduit.concurrency(TEXT, DATE) IS
-    'Linha do tempo da run (padrão: a última) e das filhas: tasks rodando, na fila e bloqueadas por dependência a cada transição.';
+    'Linha do tempo da run (padrão: a última) e das filhas: tasks rodando, na fila e bloqueadas por dependência a cada transição. '
+    'Lê as transições vivas: indisponível numa réplica com o estado transitório UNLOGGED (#138).';
 COMMENT ON FUNCTION conduit.audit_trail(TEXT, DATE) IS
     'Cada mudança de estado das tasks da run (padrão: a última) e das filhas, na ordem: tentativa e, quando a '
-    'tentativa falha (retry ou falha final), o erro dela.';
+    'tentativa falha (retry ou falha final), o erro dela. Lê as transições vivas: indisponível numa réplica com o '
+    'estado transitório UNLOGGED (#138).';
 COMMENT ON FUNCTION conduit.executions(TEXT) IS
     'Cubo de execução do DAG e dos DAGs que ele dispara: uma linha por run × task × tentativa, com DAG, versão, '
     'data, camada, chunk, resultado, duração, fila, volume, SLA e as métricas acumuladas até aquela run em duas '
@@ -2075,7 +2078,8 @@ COMMENT ON FUNCTION conduit.schedules() IS
 COMMENT ON FUNCTION conduit.health_history(TEXT) IS
     'Sequências de dias saudáveis/degradados por task e versão; na sequência corrente, o bitmap dos últimos 32 dias.';
 COMMENT ON FUNCTION conduit.anomalies(TEXT) IS
-    'Duração fora do normal (z-score), volume fora do normal e incidentes classificados pela topologia.';
+    'Duração fora do normal (z-score), volume fora do normal e incidentes classificados pela topologia. O z-score lê '
+    'task_instances (v_task_health): indisponível numa réplica com o estado transitório UNLOGGED (#138).';
 COMMENT ON FUNCTION conduit.diagnose(TEXT) IS
     'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, version_impact, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, remote_dags, mermaid, quality, run_facts, dora.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT, TEXT) IS
@@ -2084,7 +2088,8 @@ COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
     'Diferenças entre as duas últimas versões do DAG (vazio se há só uma).';
 COMMENT ON FUNCTION conduit.report(TEXT) IS
     'Resumo de plantão da última run do DAG e dos DAGs que ele dispara: status, falhas, retries, '
-    'breaches de SLA e anomalias (dag_semantic.rpt_oncall_handoff).';
+    'breaches de SLA e anomalias (dag_semantic.rpt_oncall_handoff). As anomalias leem task_instances (v_task_health): '
+    'indisponível numa réplica com o estado transitório UNLOGGED (#138).';
 COMMENT ON FUNCTION conduit.occupancy(TEXT, TIMESTAMP, TIMESTAMP, INTERVAL) IS
     'Cubo de ocupação do DAG e dos DAGs que ele dispara, por intervalo do grain (padrão 1 minuto, múltiplo de '
     '1 minuto): tasks rodando e na fila (média e pico), ocupação dos worker_slots, tempo com fila e tempo com fila '
@@ -2211,7 +2216,8 @@ COMMENT ON VIEW conduit.dags IS
     'Um registro por DAG deployado: versão ativa, schedule, número de tasks e última run.';
 COMMENT ON VIEW conduit.runs IS
     'Um registro por run: status, versão, duração, contagem de tasks por estado, primeiro erro e, '
-    'para runs disparadas por conduit.trigger_dag, a run do orquestrador (parent_run_id).';
+    'para runs disparadas por conduit.trigger_dag, a run do orquestrador (parent_run_id). Lê task_instances: '
+    'indisponível numa réplica com o estado transitório UNLOGGED; lá, conduit.run_facts traz as runs carregadas (#138).';
 COMMENT ON VIEW conduit.executors IS
     'Executores remotos registrados (#77): nome e DSN (senha mascarada). Tasks com "executor" rodam neles.';
 COMMENT ON FUNCTION conduit.set_executor(TEXT, TEXT) IS
