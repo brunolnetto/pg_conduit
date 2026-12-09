@@ -260,7 +260,7 @@ same "nome local tem precedência: tier de clientes, a partir de clientes" \
     "SELECT tier, count(*)::NUMERIC FROM sp.customers GROUP BY 1" \
     "SELECT * FROM conduit.metrics_rows(ARRAY['sp_customers_n'], ARRAY['tier']) AS r(t TEXT, n NUMERIC)"
 expect_match "explain_metrics mostra os joins, com as colunas de cada modelo" \
-    'LEFT JOIN \(SELECT .*FROM sp\.customers\) _j1 ON .*LEFT JOIN \(SELECT .*FROM sp\.regions\) _j2 ON' \
+    'LEFT JOIN \(SELECT .*FROM sp\.customers\) _j1 ON .*LEFT JOIN \(SELECT .*FROM sp\.regions\) _j[0-9]+ ON' \
     "SELECT regexp_replace(conduit.explain_metrics(ARRAY['sp_revenue'], ARRAY['region_name']), '\s+', ' ', 'g')"
 expect_value "sem dimensão de outro modelo, o SQL não faz join" "f" \
     "SELECT conduit.explain_metrics(ARRAY['sp_revenue'], ARRAY['channel']) LIKE '%JOIN%'"

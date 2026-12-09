@@ -1,15 +1,20 @@
 -- ==============================================================================
 -- pg_conduit engine — 16_semantic_layer
 -- ==============================================================================
--- Camada semântica declarativa, fase 1 (#95, parte da #71), nos moldes do MetricFlow:
+-- Camada semântica declarativa (#95 e #96, partes da #71), nos moldes do MetricFlow:
 --   modelo semântico  liga uma tabela/view a entidades (primary/foreign/unique),
 --                     dimensões (categorical/time, com grão mínimo) e medidas
 --                     (sum, count, count_distinct, avg, min, max, percentile, sum_boolean),
 --                     cada medida com a sua dimensão de tempo de agregação;
---   métrica           simple (uma medida, filtro opcional) ou ratio (numerador ÷ denominador);
+--   métrica           simple (uma medida, filtro opcional), ratio (numerador ÷ denominador,
+--                     de um modelo ou de dois), derived (expressão sobre outras métricas,
+--                     com offset_window) ou cumulative (window, grain_to_date ou desde o início);
 --   time spine        dag_semantic.time_spine, um dia por linha, com semana e mês;
+--   joins             pelas entidades: o modelo da medida junta (LEFT JOIN) os modelos em que a
+--                     entidade é primary/unique, até 2 saltos; caminho ambíguo é recusado no
+--                     deploy e um join que multiplicaria as linhas da medida (fanout) dá erro;
 --   consulta          conduit.metrics (JSONB), conduit.metrics_rows (linhas) e
---                     conduit.explain_metrics (o SQL gerado), sobre um único modelo.
+--                     conduit.explain_metrics (o SQL gerado).
 --
 -- Deploy próprio, independente do deploy de DAG (uma tabela serve a vários DAGs):
 -- conduit.deploy_semantic versiona cada modelo e cada métrica em
@@ -25,13 +30,14 @@
 --     num DAG): uma palavra só é coluna (citada com %I); o resto é uma expressão SQL
 --     escalar por linha, entre parênteses, sem ; comentários, $ ou \, com parênteses e
 --     aspas balanceados, compilada contra a tabela no deploy (agregações recusadas);
+--   - "expr" de métrica derived não é SQL: nomes das entradas, números, + - * /, parênteses
+--     e uma lista curta de funções, reescrita token a token (fn_derived_expr);
 --   - "where" da consulta e "filter" da métrica vêm de quem consulta e NÃO são SQL: um
 --     formato restrito (fn_where_sql) só com nomes do modelo, operadores de uma lista e
 --     literais, regerado com %L. Nada do texto do usuário chega ao SQL sem passar por ele.
 --
--- Fases seguintes (#96–#98): derived/cumulative, joins por entidades (as entidades
--- primary já são únicas no motor e nos dados), consultas salvas materializadas (nova
--- kind em semantic_versions) e a telemetria do motor declarada aqui.
+-- Fases seguintes (#97–#98): consultas salvas materializadas (nova kind em
+-- semantic_versions) e a telemetria do motor declarada aqui.
 -- ==============================================================================
 
 CREATE TABLE IF NOT EXISTS dag_semantic.semantic_versions (
@@ -312,33 +318,185 @@ BEGIN
 END;
 $$;
 
+-- Janela de tempo de cumulative (window) e de derived (offset_window): "<n> day|week|month",
+-- plural aceito, na forma canônica ("1 week", "7 days")
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_window(p_text TEXT, p_label TEXT, p_key TEXT)
+RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    m TEXT[] := regexp_match(lower(COALESCE(p_text, '')), '^\s*([0-9]{1,4})\s*(day|week|month)s?\s*$');
+BEGIN
+    IF m IS NULL OR m[1]::INT = 0 THEN
+        RAISE EXCEPTION '%: % "%" inválido', p_label, p_key, COALESCE(p_text, 'null')
+            USING HINT = 'Use <n> day(s), week(s) ou month(s), ex.: ''7 days'', ''1 month''.';
+    END IF;
+    RETURN m[1]::INT || ' ' || m[2] || CASE WHEN m[1]::INT > 1 THEN 's' ELSE '' END;
+END;
+$$;
+
+-- Expressão de uma métrica derived. Não é SQL livre: só nomes das métricas de entrada (o
+-- alias ou o nome), números, + - * /, parênteses, vírgulas e as funções abs, ceil, coalesce,
+-- floor, greatest, least, nullif e round, reescrita token a token (operadores sempre
+-- separados por espaço: nada de -- ou /*). p_refs: entrada → SQL; com valor null, o próprio
+-- nome (a forma canônica, que se versiona).
+CREATE OR REPLACE FUNCTION dag_semantic.fn_derived_expr(p_expr TEXT, p_refs JSONB, p_label TEXT)
+RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_rest  TEXT   := COALESCE(p_expr, '');
+    v_toks  TEXT[] := '{}';
+    m       TEXT[];
+    v_out   TEXT   := '';
+    v_tok   TEXT;
+    v_piece TEXT;
+    v_prev  TEXT;
+    v_fn    BOOLEAN := FALSE;
+    v_depth INT := 0;
+    i       INT;
+BEGIN
+    LOOP
+        v_rest := regexp_replace(v_rest, '^\s+', '');
+        EXIT WHEN v_rest = '';
+        m := regexp_match(v_rest, '^([A-Za-z_][A-Za-z0-9_]*|[0-9]+(?:\.[0-9]+)?|[-+*/(),])');
+        IF m IS NULL THEN
+            RAISE EXCEPTION '%: caractere inesperado "%" em: %', p_label, left(v_rest, 1), p_expr
+                USING HINT = 'Use os nomes das métricas de entrada (ou os alias), números, + - * /, parênteses e '
+                             'abs, ceil, coalesce, floor, greatest, least, nullif, round.';
+        END IF;
+        v_toks := v_toks || lower(m[1]);
+        v_rest := substr(v_rest, length(m[1]) + 1);
+    END LOOP;
+    IF cardinality(v_toks) = 0 THEN
+        RAISE EXCEPTION '%: vazia', p_label;
+    END IF;
+    FOR i IN 1 .. cardinality(v_toks) LOOP
+        v_tok := v_toks[i];
+        v_piece := v_tok;
+        IF v_tok ~ '^[a-z_]' THEN
+            IF v_toks[i + 1] IS NOT DISTINCT FROM '(' THEN
+                IF v_tok NOT IN ('abs', 'ceil', 'coalesce', 'floor', 'greatest', 'least', 'nullif', 'round') THEN
+                    RAISE EXCEPTION '%: função "%" não permitida', p_label, v_tok
+                        USING HINT = 'Funções aceitas: abs, ceil, coalesce, floor, greatest, least, nullif, round.';
+                END IF;
+            ELSIF NOT p_refs ? v_tok THEN
+                RAISE EXCEPTION '%: "%" não é uma das métricas de entrada (%)', p_label, v_tok,
+                    (SELECT string_agg(k, ', ' ORDER BY k) FROM jsonb_object_keys(p_refs) k)
+                    USING HINT = 'A expressão usa o alias de cada entrada, ou o nome da métrica quando ela não tem alias.';
+            ELSE
+                v_piece := COALESCE(p_refs->>v_tok, v_tok);
+            END IF;
+        ELSIF v_tok = '(' THEN
+            v_depth := v_depth + 1;
+        ELSIF v_tok = ')' THEN
+            v_depth := v_depth - 1;
+            IF v_depth < 0 THEN
+                RAISE EXCEPTION '%: parênteses desbalanceados em: %', p_label, p_expr;
+            END IF;
+        END IF;
+        v_out := v_out || CASE WHEN v_prev IS NULL OR v_prev = '(' OR v_tok IN (')', ',') OR (v_tok = '(' AND v_fn)
+                               THEN '' ELSE ' ' END || v_piece;
+        v_fn := v_tok ~ '^[a-z_]' AND v_toks[i + 1] IS NOT DISTINCT FROM '(';
+        v_prev := v_tok;
+    END LOOP;
+    IF v_depth <> 0 THEN
+        RAISE EXCEPTION '%: parênteses desbalanceados em: %', p_label, p_expr;
+    END IF;
+    RETURN v_out;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION dag_semantic.fn_normalize_metric(p_spec JSONB, p_label TEXT)
 RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE
-    v_bad  TEXT;
-    v_type TEXT := COALESCE(p_spec->>'type', 'simple');
+    v_bad    TEXT;
+    v_type   TEXT := COALESCE(p_spec->>'type', 'simple');
+    v_keys   TEXT[];
+    v_inputs JSONB := '[]';
+    v_in     JSONB;
+    v_refs   JSONB := '{}';
+    v_ref    TEXT;
+    v_gtd    TEXT;
+    v_win    TEXT;
+    v_expr   TEXT;
 BEGIN
     SELECT string_agg(k, ', ') INTO v_bad FROM jsonb_object_keys(p_spec) k
-    WHERE k NOT IN ('kind', 'name', 'type', 'measure', 'numerator', 'denominator', 'filter', 'description', 'label');
+    WHERE k NOT IN ('kind', 'name', 'type', 'measure', 'numerator', 'denominator', 'filter', 'description', 'label',
+                    'expr', 'metrics', 'window', 'grain_to_date');
     IF v_bad IS NOT NULL THEN
         RAISE EXCEPTION '%: chave(s) desconhecida(s): %', p_label, v_bad;
     END IF;
-    IF v_type IN ('derived', 'cumulative', 'conversion') THEN
+    IF v_type = 'conversion' THEN
         RAISE EXCEPTION '%: type "%" ainda não suportado', p_label, v_type
-            USING HINT = 'Nesta fase: simple e ratio (derived e cumulative vêm na #96).';
-    ELSIF v_type NOT IN ('simple', 'ratio') THEN
-        RAISE EXCEPTION '%: type "%" inválido', p_label, v_type USING HINT = 'Use simple ou ratio.';
+            USING HINT = 'Use simple, ratio, derived ou cumulative.';
+    ELSIF v_type NOT IN ('simple', 'ratio', 'derived', 'cumulative') THEN
+        RAISE EXCEPTION '%: type "%" inválido', p_label, v_type USING HINT = 'Use simple, ratio, derived ou cumulative.';
     END IF;
-    IF v_type = 'simple' AND (p_spec->>'measure' IS NULL OR p_spec ? 'numerator' OR p_spec ? 'denominator') THEN
+    IF v_type = 'simple' AND p_spec->>'measure' IS NULL THEN
         RAISE EXCEPTION '%: simple exige measure (numerator e denominator são de ratio)', p_label;
-    END IF;
-    IF v_type = 'ratio' AND (p_spec->>'numerator' IS NULL OR p_spec->>'denominator' IS NULL OR p_spec ? 'measure') THEN
+    ELSIF v_type = 'ratio' AND (p_spec->>'numerator' IS NULL OR p_spec->>'denominator' IS NULL) THEN
         RAISE EXCEPTION '%: ratio exige numerator e denominator (e não measure)', p_label;
+    ELSIF v_type = 'cumulative' AND p_spec->>'measure' IS NULL THEN
+        RAISE EXCEPTION '%: cumulative exige measure', p_label;
+    ELSIF v_type = 'derived' AND (NULLIF(btrim(p_spec->>'expr'), '') IS NULL
+                                 OR jsonb_typeof(p_spec->'metrics') IS DISTINCT FROM 'array'
+                                 OR jsonb_array_length(p_spec->'metrics') = 0) THEN
+        RAISE EXCEPTION '%: derived exige expr e metrics (as métricas de entrada)', p_label
+            USING HINT = 'Ex.: expr => ''revenue - prev'', metrics => ''["revenue", {"name": "revenue", "alias": "prev", "offset_window": "1 week"}]''';
+    END IF;
+    -- Chaves que só valem para outros tipos
+    v_keys := CASE v_type WHEN 'simple'     THEN ARRAY['measure', 'filter']
+                          WHEN 'ratio'      THEN ARRAY['numerator', 'denominator', 'filter']
+                          WHEN 'cumulative' THEN ARRAY['measure', 'filter', 'window', 'grain_to_date']
+                          ELSE ARRAY['expr', 'metrics'] END;
+    SELECT string_agg(k, ', ' ORDER BY k) INTO v_bad FROM jsonb_object_keys(p_spec) k
+    WHERE k IN ('measure', 'numerator', 'denominator', 'filter', 'expr', 'metrics', 'window', 'grain_to_date')
+      AND NOT k = ANY (v_keys) AND jsonb_typeof(p_spec->k) <> 'null';
+    IF v_bad IS NOT NULL THEN
+        RAISE EXCEPTION '%: % não vale para métricas %', p_label, v_bad, v_type;
+    END IF;
+
+    IF v_type = 'derived' THEN
+        FOR v_in IN SELECT e FROM jsonb_array_elements(p_spec->'metrics') e LOOP
+            IF jsonb_typeof(v_in) = 'string' THEN v_in := jsonb_build_object('name', v_in #>> '{}'); END IF;
+            IF jsonb_typeof(v_in) <> 'object' THEN
+                RAISE EXCEPTION '%: cada entrada de metrics é um nome ou {"name", "alias", "offset_window"}', p_label;
+            END IF;
+            SELECT string_agg(k, ', ') INTO v_bad FROM jsonb_object_keys(v_in) k WHERE k NOT IN ('name', 'alias', 'offset_window');
+            IF v_bad IS NOT NULL THEN
+                RAISE EXCEPTION '%: entrada de metrics com chave(s) desconhecida(s): %', p_label, v_bad;
+            END IF;
+            PERFORM dag_semantic.fn_sem_check_name(p_label, v_in->>'name');
+            IF v_in ? 'alias' THEN PERFORM dag_semantic.fn_sem_check_name(p_label, v_in->>'alias'); END IF;
+            v_ref := COALESCE(v_in->>'alias', v_in->>'name');
+            IF v_refs ? v_ref THEN
+                RAISE EXCEPTION '%: entrada "%" repetida', p_label, v_ref
+                    USING HINT = 'Dê um alias a cada uso da mesma métrica (ex.: a do período anterior).';
+            END IF;
+            v_refs := v_refs || jsonb_build_object(v_ref, NULL);
+            v_inputs := v_inputs || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+                'name', v_in->>'name', 'alias', v_in->>'alias',
+                'offset_window', CASE WHEN v_in ? 'offset_window'
+                                      THEN dag_semantic.fn_sem_window(v_in->>'offset_window', p_label, 'offset_window') END)));
+        END LOOP;
+        v_expr := dag_semantic.fn_derived_expr(p_spec->>'expr', v_refs, p_label || ': expr');
+    END IF;
+    IF v_type = 'cumulative' THEN
+        IF p_spec->>'window' IS NOT NULL AND p_spec->>'grain_to_date' IS NOT NULL THEN
+            RAISE EXCEPTION '%: cumulative aceita window ou grain_to_date, não os dois', p_label
+                USING HINT = 'window: janela móvel (ex.: 7 days); grain_to_date: acumulado no período (week, month); nenhum: desde o início.';
+        END IF;
+        IF p_spec->>'window' IS NOT NULL THEN
+            v_win := dag_semantic.fn_sem_window(p_spec->>'window', p_label, 'window');
+        END IF;
+        v_gtd := lower(p_spec->>'grain_to_date');
+        IF v_gtd IS NOT NULL AND v_gtd NOT IN ('day', 'week', 'month') THEN
+            RAISE EXCEPTION '%: grain_to_date "%" inválido', p_label, p_spec->>'grain_to_date' USING HINT = 'Use day, week ou month.';
+        END IF;
     END IF;
     RETURN jsonb_strip_nulls(jsonb_build_object(
         'kind', 'metric', 'name', p_spec->>'name', 'type', v_type,
         'measure', p_spec->>'measure', 'numerator', p_spec->>'numerator', 'denominator', p_spec->>'denominator',
         'filter', NULLIF(btrim(p_spec->>'filter'), ''),
+        'expr', v_expr, 'metrics', CASE WHEN v_type = 'derived' THEN v_inputs END,
+        'window', v_win, 'grain_to_date', v_gtd,
         'description', p_spec->>'description', 'label', p_spec->>'label'));
 END;
 $$;
@@ -555,7 +713,7 @@ BEGIN
 END;
 $$;
 
--- where/filter → SQL. p_names: nome → expressão SQL (fn_sem_names). NULL se vazio.
+-- where/filter → SQL. p_names: nome → expressão SQL (do scope do ramo). NULL se vazio.
 CREATE OR REPLACE FUNCTION dag_semantic.fn_where_sql(p_text TEXT, p_names JSONB, p_label TEXT, p_model TEXT)
 RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE
@@ -574,22 +732,6 @@ BEGIN
 END;
 $$;
 
--- Nomes do modelo aceitos em where/filter: entidades, dimensões e, com uma dimensão de
--- tempo de agregação, metric_time (o valor da dimensão, sem truncar)
-CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_names(p_model JSONB, p_time_dim TEXT)
-RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
-DECLARE
-    v JSONB;
-BEGIN
-    SELECT COALESCE(jsonb_object_agg(e.key, dag_semantic.fn_sem_sql(e.value->>'expr')), '{}') INTO v
-    FROM (SELECT * FROM jsonb_each(p_model->'entities') UNION ALL SELECT * FROM jsonb_each(p_model->'dimensions')) e;
-    IF p_time_dim IS NOT NULL THEN
-        v := v || jsonb_build_object('metric_time', dag_semantic.fn_sem_sql(p_model#>>ARRAY['dimensions', p_time_dim, 'expr']));
-    END IF;
-    RETURN v;
-END;
-$$;
-
 -- ------------------------------------------------------------------------------
 -- Validação contra o catálogo, os dados e as demais definições ativas
 -- ------------------------------------------------------------------------------
@@ -603,63 +745,348 @@ BEGIN
 END;
 $$;
 
--- Métrica: as medidas existem, num modelo só, com o mesmo tempo de agregação (ratio),
--- e o filter usa nomes do modelo. p_model: o modelo a usar (redeploy dele); NULL = o
--- ativo que tem a medida. Devolve o nome do modelo.
-CREATE OR REPLACE FUNCTION dag_semantic.fn_validate_metric(p_metric JSONB, p_model JSONB DEFAULT NULL)
+-- Catálogo: modelos e métricas ativos ({"models": {nome: spec}, "metrics": {nome: spec}}),
+-- com p_override (uma definição normalizada em deploy) no lugar da ativa de mesmo nome.
+-- Validação e consulta trabalham sobre ele: o deploy enxerga o estado que vai criar.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_catalog(p_override JSONB DEFAULT NULL)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v JSONB;
+BEGIN
+    WITH d AS (
+        SELECT sv.kind, sv.name, sv.spec FROM dag_semantic.semantic_versions sv
+        WHERE sv.is_active AND sv.kind IN ('semantic_model', 'metric')
+          AND (sv.kind, sv.name) IS DISTINCT FROM (p_override->>'kind', p_override->>'name')
+        UNION ALL
+        SELECT p_override->>'kind', p_override->>'name', p_override WHERE p_override IS NOT NULL
+    )
+    SELECT jsonb_build_object(
+        'models',  COALESCE(jsonb_object_agg(d.name, d.spec) FILTER (WHERE d.kind = 'semantic_model'), '{}'),
+        'metrics', COALESCE(jsonb_object_agg(d.name, d.spec) FILTER (WHERE d.kind = 'metric'), '{}'))
+    INTO v FROM d;
+    RETURN v;
+END;
+$$;
+
+-- Modelo do catálogo que tem a medida
+CREATE OR REPLACE FUNCTION dag_semantic.fn_cat_measure_model(p_cat JSONB, p_measure TEXT)
+RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    RETURN (SELECT m.key FROM jsonb_each(p_cat->'models') m WHERE m.value->'measures' ? p_measure ORDER BY m.key LIMIT 1);
+END;
+$$;
+
+-- ------------------------------------------------------------------------------
+-- Joins por entidades
+-- ------------------------------------------------------------------------------
+-- Modelos alcançáveis a partir de p_model, até 2 joins (busca em largura). Um modelo A
+-- chega a B pela entidade e quando os dois têm e; o join é seguro quando e é primary ou
+-- unique em B (no máximo uma linha de B por linha de A); senão ele multiplica as linhas
+-- de A (fanout) e o nó só serve para explicar o erro. De um nó não se segue pela mesma
+-- entidade por que se chegou a ele (seria o mesmo join, já feito pelo pai).
+-- Nó: alias (_jN; o 0 é o próprio modelo), model, entity (a do join), parent (índice),
+-- safe (todo o caminho é seguro), path e fanout (o primeiro join que multiplica).
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_join_nodes(p_cat JSONB, p_model TEXT)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_nodes JSONB := jsonb_build_array(jsonb_build_object(
+        'model', p_model, 'safe', TRUE, 'path', p_model, 'chain', jsonb_build_array(p_model)));
+    v_n     JSONB;
+    v_from  INT := 0;
+    v_to    INT;
+    v_hop   INT;
+    v_safe  BOOLEAN;
+    i       INT;
+    r       RECORD;
+BEGIN
+    FOR v_hop IN 1 .. 2 LOOP
+        v_to := jsonb_array_length(v_nodes) - 1;
+        FOR i IN v_from .. v_to LOOP
+            v_n := v_nodes->i;
+            FOR r IN
+                SELECT e.key AS entity, m.key AS model, m.value->'entities'->e.key->>'type' AS other_type
+                FROM jsonb_each(p_cat->'models'->(v_n->>'model')->'entities') e
+                JOIN jsonb_each(p_cat->'models') m ON m.value->'entities' ? e.key
+                WHERE NOT (v_n->'chain') ? m.key AND e.key IS DISTINCT FROM v_n->>'entity'
+                ORDER BY e.key, m.key
+            LOOP
+                v_safe := r.other_type IN ('primary', 'unique');
+                v_nodes := v_nodes || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+                    'alias', '_j' || jsonb_array_length(v_nodes), 'model', r.model, 'entity', r.entity, 'parent', i,
+                    'safe', (v_n->>'safe')::BOOLEAN AND v_safe,
+                    'path', format('%s -[%s]-> %s', v_n->>'path', r.entity, r.model),
+                    'fanout', COALESCE(v_n->>'fanout', CASE WHEN NOT v_safe THEN
+                        format('%s tem várias linhas por "%s"', r.model, r.entity) END),
+                    'chain', (v_n->'chain') || to_jsonb(r.model))));
+            END LOOP;
+        END LOOP;
+        v_from := v_to + 1;
+    END LOOP;
+    RETURN v_nodes;
+END;
+$$;
+
+-- Nomes que uma consulta pode usar a partir de p_model: os do próprio modelo (entidades e
+-- dimensões; têm precedência) e os dos modelos alcançáveis. Cada nome: status (ok,
+-- ambiguous: vem de mais de um modelo por caminhos seguros; fanout: só por um join que
+-- multiplica), sql, type (entity, categorical, time), grain, node e, nos de outro modelo,
+-- col/expr (a coluna _jN_<nome> que a subconsulta do join projeta).
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_scope(p_cat JSONB, p_model TEXT)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_nodes JSONB := dag_semantic.fn_sem_join_nodes(p_cat, p_model);
+    v_names JSONB := '{}';
+    v_safe  JSONB;
+    c       JSONB;
+    r       RECORD;
+BEGIN
+    FOR r IN
+        SELECT it.name, jsonb_agg(jsonb_build_object('idx', n.idx, 'node', n.node, 'def', it.def, 'kind', it.kind)
+                                  ORDER BY n.idx) AS cands
+        FROM (SELECT (o - 1)::INT AS idx, x AS node FROM jsonb_array_elements(v_nodes) WITH ORDINALITY t(x, o)) n
+        CROSS JOIN LATERAL (
+            SELECT e.key AS name, e.value AS def, 'entity' AS kind
+            FROM jsonb_each(p_cat->'models'->(n.node->>'model')->'entities') e
+            WHERE e.key IS DISTINCT FROM n.node->>'entity'
+            UNION ALL
+            SELECT d.key, d.value, 'dimension' FROM jsonb_each(p_cat->'models'->(n.node->>'model')->'dimensions') d) it
+        GROUP BY it.name
+    LOOP
+        c := r.cands->0;
+        IF (c->>'idx')::INT = 0 THEN
+            v_names := v_names || jsonb_build_object(r.name, jsonb_strip_nulls(jsonb_build_object(
+                'status', 'ok', 'node', 0, 'model', p_model, 'sql', dag_semantic.fn_sem_sql(c->'def'->>'expr'),
+                'type', CASE WHEN c->>'kind' = 'entity' THEN 'entity' ELSE c->'def'->>'type' END,
+                'grain', c->'def'->>'grain')));
+            CONTINUE;
+        END IF;
+        SELECT COALESCE(jsonb_agg(x ORDER BY (x->>'idx')::INT), '[]') INTO v_safe
+        FROM jsonb_array_elements(r.cands) x WHERE (x->'node'->>'safe')::BOOLEAN;
+        IF jsonb_array_length(v_safe) = 1 THEN
+            c := v_safe->0;
+            v_names := v_names || jsonb_build_object(r.name, jsonb_strip_nulls(jsonb_build_object(
+                'status', 'ok', 'node', (c->>'idx')::INT, 'model', c->'node'->>'model',
+                'col', (c->'node'->>'alias') || '_' || r.name,
+                'sql', format('%I.%I', c->'node'->>'alias', (c->'node'->>'alias') || '_' || r.name),
+                'expr', dag_semantic.fn_sem_sql(c->'def'->>'expr'),
+                'type', CASE WHEN c->>'kind' = 'entity' THEN 'entity' ELSE c->'def'->>'type' END,
+                'grain', c->'def'->>'grain')));
+        ELSIF jsonb_array_length(v_safe) > 1 THEN
+            v_names := v_names || jsonb_build_object(r.name, jsonb_build_object('status', 'ambiguous',
+                'detail', (SELECT string_agg(DISTINCT x->'node'->>'model', ', ' ORDER BY x->'node'->>'model')
+                           FROM jsonb_array_elements(v_safe) x)));
+        ELSE
+            v_names := v_names || jsonb_build_object(r.name, jsonb_build_object('status', 'fanout',
+                'model', c->'node'->>'model', 'detail', c->'node'->>'fanout'));
+        END IF;
+    END LOOP;
+    RETURN jsonb_build_object('names', v_names, 'nodes', v_nodes);
+END;
+$$;
+
+-- Um nome do scope pronto para uso; erro claro se não existe, é ambíguo ou só chega por
+-- um join que multiplica as linhas da medida
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_name(p_scope JSONB, p_name TEXT, p_label TEXT, p_model TEXT)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v JSONB := p_scope->'names'->p_name;
+BEGIN
+    IF v IS NULL THEN
+        RAISE EXCEPTION '%: "%" não é dimensão nem entidade do modelo "%" nem dos modelos ligados a ele', p_label, p_name, p_model
+            USING HINT = format('Nomes aceitos: metric_time, %s.',
+                                (SELECT string_agg(n.key, ', ' ORDER BY n.key) FROM jsonb_each(p_scope->'names') n
+                                 WHERE n.value->>'status' = 'ok'));
+    ELSIF v->>'status' = 'ambiguous' THEN
+        RAISE EXCEPTION '%: "%" é ambíguo: %', p_label, p_name, v->>'detail'
+            USING HINT = format('O nome existe em mais de um modelo ligado a "%s"; dê nomes distintos às dimensões.', p_model);
+    ELSIF v->>'status' = 'fanout' THEN
+        RAISE EXCEPTION '%: fanout: "%" (modelo "%") só é alcançável a partir de "%" por um join que multiplica as linhas (%)',
+            p_label, p_name, v->>'model', p_model, v->>'detail'
+            USING HINT = 'Uma medida não é agregada através de um join para uma entidade foreign (várias linhas por valor): '
+                         'use uma medida do modelo mais detalhado ou dimensões alcançáveis por entidades primary/unique.';
+    END IF;
+    RETURN v;
+END;
+$$;
+
+-- Nomes do scope que um where/filter usa (checados por fn_sem_name). Os desconhecidos
+-- ficam para fn_where_sql, que dá o erro do formato.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_where_names(p_scope JSONB, p_text TEXT, p_label TEXT, p_model TEXT)
+RETURNS TEXT[] LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_out TEXT[] := '{}';
+    t     JSONB;
+BEGIN
+    FOR t IN SELECT x FROM jsonb_array_elements(dag_semantic.fn_where_tokens(p_text, p_label)) x WHERE x->>0 = 'id' LOOP
+        CONTINUE WHEN NOT p_scope->'names' ? (t->>1);
+        PERFORM dag_semantic.fn_sem_name(p_scope, t->>1, p_label, p_model);
+        v_out := v_out || (t->>1);
+    END LOOP;
+    RETURN v_out;
+END;
+$$;
+
+-- LEFT JOINs que os nomes usados pedem (e os nós no caminho até eles). Cada modelo entra
+-- como subconsulta que projeta só as expressões usadas, com nomes _jN_<nome>: as
+-- expressões do modelo da medida, sem qualificar, não colidem com elas.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_joins(p_cat JSONB, p_model TEXT, p_scope JSONB, p_used TEXT[])
 RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    v_lbl    TEXT := format('métrica "%s"', p_metric->>'name');
+    v_nodes JSONB := p_scope->'nodes';
+    v_cols  JSONB := '{}';    -- índice do nó → {coluna: expressão}
+    v_name  TEXT;
+    v_def   JSONB;
+    v_n     JSONB;
+    v_pn    JSONB;
+    v_p     INT;
+    v_key   TEXT;
+    v_on    TEXT;
+    v_out   TEXT := '';
+    i       INT;
+BEGIN
+    FOREACH v_name IN ARRAY COALESCE(p_used, '{}') LOOP
+        v_def := p_scope->'names'->v_name;
+        CONTINUE WHEN v_def IS NULL OR (v_def->>'node')::INT = 0;
+        v_cols := v_cols || jsonb_build_object(v_def->>'node',
+            COALESCE(v_cols->(v_def->>'node'), '{}') || jsonb_build_object(v_def->>'col', v_def->>'expr'));
+    END LOOP;
+    -- Dos filhos para os pais (o filho tem índice maior): o pai projeta a entidade do join
+    FOR i IN REVERSE jsonb_array_length(v_nodes) - 1 .. 1 LOOP
+        CONTINUE WHEN NOT v_cols ? i::TEXT;
+        v_n := v_nodes->i;
+        v_p := (v_n->>'parent')::INT;
+        CONTINUE WHEN v_p = 0;
+        v_pn := v_nodes->v_p;
+        v_cols := v_cols || jsonb_build_object(v_p::TEXT, COALESCE(v_cols->v_p::TEXT, '{}') || jsonb_build_object(
+            (v_pn->>'alias') || '_' || (v_n->>'entity'),
+            dag_semantic.fn_sem_sql(p_cat#>>ARRAY['models', v_pn->>'model', 'entities', v_n->>'entity', 'expr'])));
+    END LOOP;
+    FOR i IN 1 .. jsonb_array_length(v_nodes) - 1 LOOP
+        CONTINUE WHEN NOT v_cols ? i::TEXT;
+        v_n := v_nodes->i;
+        v_p := (v_n->>'parent')::INT;
+        v_key := (v_n->>'alias') || '_' || (v_n->>'entity');
+        IF v_p = 0 THEN
+            v_on := dag_semantic.fn_sem_sql(p_cat#>>ARRAY['models', p_model, 'entities', v_n->>'entity', 'expr']);
+        ELSE
+            v_pn := v_nodes->v_p;
+            v_on := format('%I.%I', v_pn->>'alias', (v_pn->>'alias') || '_' || (v_n->>'entity'));
+        END IF;
+        v_out := v_out || format(E'\nLEFT JOIN (SELECT %s AS %I%s FROM %s) %I ON %I.%I = %s',
+            dag_semantic.fn_sem_sql(p_cat#>>ARRAY['models', v_n->>'model', 'entities', v_n->>'entity', 'expr']), v_key,
+            (SELECT string_agg(format(', %s AS %I', c.value #>> '{}', c.key), '' ORDER BY c.key)
+             FROM jsonb_each(v_cols->i::TEXT) c WHERE c.key <> v_key),
+            dag_semantic.fn_sem_relation(p_cat->'models'->(v_n->>'model')),
+            v_n->>'alias', v_n->>'alias', v_key, v_on);
+    END LOOP;
+    RETURN v_out;
+END;
+$$;
+
+-- Caminho de join ambíguo: um modelo que alcança outro por dois caminhos seguros (ex.:
+-- pedidos → clientes → regiões e pedidos → lojas → regiões). O deploy o recusa: a
+-- consulta não teria como escolher.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_check_paths(p_cat JSONB, p_label TEXT)
+RETURNS VOID LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN
+        SELECT m.key AS base, n->>'model' AS target, string_agg(n->>'path', '; ' ORDER BY n->>'path') AS paths
+        FROM jsonb_each(p_cat->'models') m
+        CROSS JOIN LATERAL jsonb_array_elements(dag_semantic.fn_sem_join_nodes(p_cat, m.key)) n
+        WHERE n ? 'parent' AND (n->>'safe')::BOOLEAN
+        GROUP BY 1, 2 HAVING count(*) > 1
+        ORDER BY 1, 2 LIMIT 1
+    LOOP
+        RAISE EXCEPTION '%: caminho de join ambíguo de "%" até "%": %', p_label, r.base, r.target, r.paths
+            USING HINT = 'Cada modelo deve alcançar outro por um só caminho de entidades primary/unique (até 2 joins); '
+                         'separe os caminhos com entidades de nomes diferentes.';
+    END LOOP;
+END;
+$$;
+
+-- Métrica válida sobre o catálogo p_cat: medidas existentes (ratio do mesmo modelo com o
+-- mesmo tempo de agregação), cumulative com tempo de agregação, derived sem ciclo e com
+-- expr que compila; por fim o SQL de uma consulta só com ela é gerado e passa por
+-- EXPLAIN (filter com nomes de modelos ligados, fanout, grãos). p_redeploy: o modelo em
+-- redeploy, quando a validação vem dele. Devolve o modelo da (primeira) medida.
+DROP FUNCTION IF EXISTS dag_semantic.fn_validate_metric(JSONB, JSONB);
+CREATE OR REPLACE FUNCTION dag_semantic.fn_validate_metric(p_metric JSONB, p_cat JSONB, p_redeploy TEXT DEFAULT NULL)
+RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE
+    v_lbl    TEXT  := format('métrica "%s"', p_metric->>'name');
+    v_cat    JSONB := jsonb_set(p_cat, ARRAY['metrics', p_metric->>'name'], p_metric);
     v_m      TEXT;
     v_model  TEXT;
     v_first  TEXT;
-    v_spec   JSONB := p_model;
-    v_times  TEXT[];
+    v_models TEXT[] := '{}';
+    v_times  TEXT[] := '{}';
+    v_leaves JSONB;
+    v_sql    TEXT;
+    v_cols   TEXT;
+    v_time   BOOLEAN;
+    v_grains TEXT[];
+    v_grain  TEXT;
 BEGIN
     FOREACH v_m IN ARRAY ARRAY(SELECT x FROM unnest(ARRAY[p_metric->>'measure', p_metric->>'numerator', p_metric->>'denominator']) x
                                WHERE x IS NOT NULL) LOOP
-        IF p_model IS NOT NULL THEN
-            IF NOT p_model->'measures' ? v_m THEN
-                RAISE EXCEPTION 'modelo "%": medida "%" é usada pela métrica "%"', p_model->>'name', v_m, p_metric->>'name'
-                    USING HINT = 'Altere a métrica antes de remover a medida.';
-            END IF;
-            v_model := p_model->>'name';
-        ELSE
-            v_model := dag_semantic.fn_measure_model(v_m);
-            IF v_model IS NULL THEN
-                RAISE EXCEPTION '%: medida "%" não existe', v_lbl, v_m
-                    USING HINT = 'Publique antes o modelo semântico com a medida (conduit.deploy_semantic).';
-            END IF;
+        v_model := dag_semantic.fn_cat_measure_model(v_cat, v_m);
+        IF v_model IS NULL AND p_redeploy IS NOT NULL THEN
+            RAISE EXCEPTION 'modelo "%": medida "%" é usada pela métrica "%"', p_redeploy, v_m, p_metric->>'name'
+                USING HINT = 'Altere a métrica antes de remover a medida.';
+        ELSIF v_model IS NULL THEN
+            RAISE EXCEPTION '%: medida "%" não existe', v_lbl, v_m
+                USING HINT = 'Publique antes o modelo semântico com a medida (conduit.deploy_semantic).';
         END IF;
-        IF v_first IS NULL THEN
-            v_first := v_model;
-        ELSIF v_model <> v_first THEN
-            RAISE EXCEPTION '%: numerator e denominator devem ser do mesmo modelo (% e %)', v_lbl, v_first, v_model
-                USING HINT = 'Nesta fase cada métrica usa um modelo; joins entre modelos vêm na #96.';
-        END IF;
+        v_first  := COALESCE(v_first, v_model);
+        v_models := v_models || v_model;
+        v_times  := v_times || COALESCE(v_cat#>>ARRAY['models', v_model, 'measures', v_m, 'agg_time_dimension'], '-');
     END LOOP;
-    IF v_spec IS NULL THEN
-        SELECT v.spec INTO v_spec FROM dag_semantic.semantic_versions v
-        WHERE v.kind = 'semantic_model' AND v.name = v_first AND v.is_active;
+    IF p_metric->>'type' = 'ratio' AND v_models[1] = v_models[2] AND v_times[1] <> v_times[2] THEN
+        RAISE EXCEPTION '%: numerator e denominator com tempos de agregação diferentes (%, %)', v_lbl, v_times[1], v_times[2];
     END IF;
-    v_times := ARRAY(SELECT DISTINCT COALESCE(v_spec#>>ARRAY['measures', x, 'agg_time_dimension'], '-')
-                     FROM unnest(ARRAY[p_metric->>'numerator', p_metric->>'denominator']) x WHERE x IS NOT NULL);
-    IF cardinality(v_times) > 1 THEN
-        RAISE EXCEPTION '%: numerator e denominator com tempos de agregação diferentes (%)', v_lbl, array_to_string(v_times, ', ');
+    IF p_metric->>'type' = 'cumulative' AND v_times[1] = '-' THEN
+        RAISE EXCEPTION '%: medida "%" não tem dimensão de tempo de agregação (cumulative acumula sobre metric_time)',
+            v_lbl, p_metric->>'measure';
     END IF;
-    IF p_metric->>'filter' IS NOT NULL THEN
-        PERFORM dag_semantic.fn_where_sql(
-            p_metric->>'filter',
-            dag_semantic.fn_sem_names(v_spec, v_spec#>>ARRAY['measures', COALESCE(p_metric->>'measure', p_metric->>'numerator'), 'agg_time_dimension']),
-            v_lbl || ': filter', v_first);
+
+    -- Entradas (existem, sem ciclo) e a expressão das derived compilada sobre as folhas
+    SELECT x.p_leaves, x.p_sql INTO v_leaves, v_sql
+    FROM dag_semantic.fn_metric_expand(v_cat, p_metric->>'name', NULL, '{}', '[]') x;
+    IF p_metric->>'type' = 'derived' THEN
+        SELECT string_agg(format('NULL::%s AS %I', dag_semantic.fn_sem_leaf_type(v_cat, l), l->>'col'), ', ') INTO v_cols
+        FROM jsonb_array_elements(v_leaves) l;
+        BEGIN
+            EXECUTE format('SELECT %s FROM (SELECT %s) l', v_sql, v_cols);
+        EXCEPTION WHEN OTHERS THEN
+            RAISE EXCEPTION '%: expr inválida (%): %', v_lbl, p_metric->>'expr', SQLERRM;
+        END;
     END IF;
+
+    -- Uma consulta só com a métrica (com metric_time se ela o exige: o grão mais fino que
+    -- os tempos de agregação e grain_to_date aceitam)
+    SELECT bool_or(l ? 'offset' OR l ? 'cum') INTO v_time FROM jsonb_array_elements(v_leaves) l;
+    v_grains := CASE WHEN v_time THEN ARRAY['day', 'week', 'month'] ELSE ARRAY['day'] END;
+    FOREACH v_grain IN ARRAY v_grains LOOP
+        BEGIN
+            v_sql := dag_semantic.fn_metrics_sql_cat(v_cat, ARRAY[p_metric->>'name'],
+                                                     CASE WHEN v_time THEN ARRAY['metric_time'] END, NULL, v_grain, FALSE);
+            EXECUTE 'EXPLAIN ' || v_sql;
+            RETURN v_first;
+        EXCEPTION WHEN OTHERS THEN
+            IF v_grain = v_grains[cardinality(v_grains)] THEN
+                RAISE;
+            END IF;
+        END;
+    END LOOP;
     RETURN v_first;
 END;
 $$;
 
 -- Modelo: tabela, expressões e tipos; entidades primary/unique unívocas nos dados e
--- primary em um modelo só; medidas com nome único entre modelos; métricas ativas que
--- usam o modelo continuam válidas com a definição nova.
+-- primary em um modelo só; medidas com nome único entre modelos; nenhum caminho de join
+-- ambíguo; as métricas ativas continuam válidas com a definição nova.
 CREATE OR REPLACE FUNCTION dag_semantic.fn_validate_semantic_model(p_spec JSONB)
 RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
@@ -671,7 +1098,7 @@ DECLARE
     v_cat    TEXT;
     v_dup    BOOLEAN;
     v_other  TEXT;
-    v_old    JSONB;
+    v_catalog JSONB;
 BEGIN
     FOR r IN
         SELECT 'entidade' AS what, e.key, e.value FROM jsonb_each(p_spec->'entities') e
@@ -729,17 +1156,14 @@ BEGIN
         END IF;
     END LOOP;
 
-    -- Métricas ativas sobre a versão ativa deste modelo
-    SELECT v.spec INTO v_old FROM dag_semantic.semantic_versions v
-    WHERE v.kind = 'semantic_model' AND v.name = p_spec->>'name' AND v.is_active;
-    FOR r IN
-        SELECT v.spec FROM dag_semantic.semantic_versions v
-        WHERE v.kind = 'metric' AND v.is_active
-          AND EXISTS (SELECT 1 FROM unnest(ARRAY[v.spec->>'measure', v.spec->>'numerator', v.spec->>'denominator']) x
-                      WHERE v_old->'measures' ? x)
-        ORDER BY v.name
+    -- O grafo de joins com a definição nova (sem caminho ambíguo) e todas as métricas
+    -- ativas sobre ele: um filter pode usar dimensões de modelos ligados
+    v_catalog := dag_semantic.fn_sem_catalog(p_spec);
+    PERFORM dag_semantic.fn_sem_check_paths(v_catalog, v_lbl);
+    FOR r IN SELECT m.value AS spec FROM jsonb_each(v_catalog->'metrics') m
+             ORDER BY (m.value->>'type' = 'derived'), m.key
     LOOP
-        PERFORM dag_semantic.fn_validate_metric(r.spec, p_spec);
+        PERFORM dag_semantic.fn_validate_metric(r.spec, v_catalog, p_spec->>'name');
     END LOOP;
 END;
 $$;
@@ -747,9 +1171,14 @@ $$;
 -- ------------------------------------------------------------------------------
 -- Versionamento: diff entre definições normalizadas e o bump que ele pede
 -- ------------------------------------------------------------------------------
---   MAJOR  item removido; type de entidade/dimensão/métrica; source; grão mais grosso
---   MINOR  item novo; expr, agg, p, agg_time_dimension, grão mais fino; medida/filtro da métrica
+--   MAJOR  item removido; type de entidade/dimensão/métrica; source; grão mais grosso;
+--          grain_to_date mais fino (ou novo, exceto month: restringe os grãos consultáveis);
+--          entrada de derived com offset_window onde não havia (passa a exigir metric_time)
+--   MINOR  item novo; expr, agg, p, agg_time_dimension, grão mais fino; medida/filtro da
+--          métrica; expr e entradas da derived; window; grain_to_date mais grosso
 --   PATCH  description, label
+-- Em resumo: MAJOR quando uma consulta que funcionava pode deixar de funcionar; MINOR
+-- quando os valores mudam; PATCH quando só a documentação muda.
 CREATE OR REPLACE FUNCTION dag_semantic.fn_semantic_changes(p_old JSONB, p_new JSONB)
 RETURNS TABLE (bump TEXT, change TEXT, item TEXT, detail TEXT)
 LANGUAGE plpgsql IMMUTABLE AS $$
@@ -768,7 +1197,13 @@ BEGIN
     top AS (SELECT k FROM jsonb_object_keys(p_old) k UNION SELECT k FROM jsonb_object_keys(p_new) k),
     all_changes AS (
         SELECT CASE WHEN t.k IN ('description', 'label') THEN 'PATCH'
-                    WHEN t.k IN ('type', 'source') THEN 'MAJOR' ELSE 'MINOR' END AS b,
+                    WHEN t.k IN ('type', 'source') THEN 'MAJOR'
+                    WHEN t.k = 'grain_to_date' AND p_new ? 'grain_to_date'
+                         AND array_position(ARRAY['day', 'week', 'month'], p_new->>'grain_to_date')
+                           < COALESCE(array_position(ARRAY['day', 'week', 'month'], p_old->>'grain_to_date'), 3) THEN 'MAJOR'
+                    WHEN t.k = 'metrics' AND jsonb_path_exists(p_new->'metrics', '$[*].offset_window')
+                         AND NOT COALESCE(jsonb_path_exists(p_old->'metrics', '$[*].offset_window'), FALSE) THEN 'MAJOR'
+                    ELSE 'MINOR' END AS b,
                'CHANGED' AS c, t.k AS i,
                format('%s → %s', COALESCE(p_old->>t.k, 'null'), COALESCE(p_new->>t.k, 'null')) AS d
         FROM top t
@@ -794,7 +1229,52 @@ BEGIN
 END;
 $$;
 
--- Publica cada definição (uma ou um array; modelos antes das métricas). Devolve o que
+-- Ordem do deploy de um array: modelos (a métrica valida contra os modelos já ativos),
+-- métricas que não são derived e as derived, cada uma depois das derived do mesmo array
+-- de que depende (num ciclo, na ordem dada: a validação o recusa)
+CREATE OR REPLACE FUNCTION dag_semantic.fn_semantic_deploy_order(p_spec JSONB)
+RETURNS JSONB[] LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_out   JSONB[];
+    v_rest  JSONB[];
+    v_next  JSONB[];
+    v_pend  TEXT[];
+    v_moved BOOLEAN;
+    e       JSONB;
+BEGIN
+    IF jsonb_typeof(p_spec) IS DISTINCT FROM 'array' THEN
+        RETURN ARRAY[p_spec];
+    END IF;
+    v_out := ARRAY(SELECT x.e FROM jsonb_array_elements(p_spec) WITH ORDINALITY x(e, i)
+                   WHERE (x.e->>'kind', x.e->>'type') IS DISTINCT FROM ('metric', 'derived')
+                   ORDER BY (x.e->>'kind' = 'metric'), x.i);
+    v_rest := ARRAY(SELECT x.e FROM jsonb_array_elements(p_spec) WITH ORDINALITY x(e, i)
+                    WHERE x.e->>'kind' = 'metric' AND x.e->>'type' = 'derived' ORDER BY x.i);
+    WHILE cardinality(v_rest) > 0 LOOP
+        v_pend := ARRAY(SELECT x->>'name' FROM unnest(v_rest) x);
+        v_next := '{}';
+        v_moved := FALSE;
+        FOREACH e IN ARRAY v_rest LOOP
+            IF EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e->'metrics') = 'array' THEN e->'metrics' ELSE '[]' END) m
+                       WHERE COALESCE(m->>'name', m #>> '{}') = ANY (v_pend) AND COALESCE(m->>'name', m #>> '{}') <> e->>'name') THEN
+                v_next := v_next || e;
+            ELSE
+                v_out := v_out || e;
+                v_pend := array_remove(v_pend, e->>'name');
+                v_moved := TRUE;
+            END IF;
+        END LOOP;
+        IF NOT v_moved THEN
+            v_out := v_out || v_next;
+            EXIT;
+        END IF;
+        v_rest := v_next;
+    END LOOP;
+    RETURN v_out;
+END;
+$$;
+
+-- Publica cada definição (uma ou um array, na ordem de fn_semantic_deploy_order). Devolve o que
 -- fez com cada uma. Chamada por conduit.deploy_semantic e, desfeita, por validate_semantic.
 CREATE OR REPLACE FUNCTION dag_semantic.fn_deploy_semantic(p_spec JSONB, p_summary TEXT, p_notify BOOLEAN)
 RETURNS TABLE (kind TEXT, name TEXT, bump TEXT, current_version TEXT, suggested_version TEXT,
@@ -818,13 +1298,7 @@ DECLARE
     v_line     TEXT;
     r          RECORD;
 BEGIN
-    IF jsonb_typeof(p_spec) = 'array' THEN
-        -- Modelos antes das métricas: a métrica valida contra os modelos já ativos
-        v_items := ARRAY(SELECT e FROM jsonb_array_elements(p_spec) WITH ORDINALITY x(e, i)
-                         ORDER BY (e->>'kind' = 'metric'), i);
-    ELSE
-        v_items := ARRAY[p_spec];
-    END IF;
+    v_items := dag_semantic.fn_semantic_deploy_order(p_spec);
     IF p_spec IS NULL OR cardinality(v_items) = 0 THEN
         RAISE EXCEPTION 'Semantic Error: nada a publicar' USING HINT = 'Passe conduit.semantic_model(...), conduit.metric(...) ou um array deles.';
     END IF;
@@ -836,7 +1310,7 @@ BEGIN
         IF v_kind = 'semantic_model' THEN
             PERFORM dag_semantic.fn_validate_semantic_model(v_spec);
         ELSE
-            PERFORM dag_semantic.fn_validate_metric(v_spec);
+            PERFORM dag_semantic.fn_validate_metric(v_spec, dag_semantic.fn_sem_catalog(v_spec));
         END IF;
         v_hash := md5(v_spec::TEXT);
         v_cur_id := NULL; v_cur_tag := NULL; v_cur_spec := NULL; v_cur_hash := NULL;
@@ -923,83 +1397,250 @@ BEGIN
 END;
 $$;
 
--- Expressão de uma métrica (simple ou ratio)
-CREATE OR REPLACE FUNCTION dag_semantic.fn_metric_sql(p_metric JSONB, p_model JSONB, p_names JSONB)
-RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
-DECLARE
-    v_filter TEXT;
+-- Fase 1 → fase 2: a expressão de cada métrica e o group_by passam a ser montados por
+-- folhas (fn_metric_expand) e ramos (fn_sem_branch_sql), com joins
+DROP FUNCTION IF EXISTS dag_semantic.fn_metric_sql(JSONB, JSONB, JSONB);
+DROP FUNCTION IF EXISTS dag_semantic.fn_sem_group_sql(JSONB, TEXT, TEXT, TEXT);
+DROP FUNCTION IF EXISTS dag_semantic.fn_sem_names(JSONB, TEXT);
+
+-- Soma de deslocamentos (offset_window de derived dentro de derived); NULL = nenhum
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_add_offset(p_a TEXT, p_b TEXT)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
 BEGIN
-    IF p_metric->>'filter' IS NOT NULL THEN
-        v_filter := dag_semantic.fn_where_sql(p_metric->>'filter', p_names,
-                                              format('métrica "%s": filter', p_metric->>'name'), p_model->>'name');
+    IF p_a IS NULL AND p_b IS NULL THEN
+        RETURN NULL;
     END IF;
-    IF p_metric->>'type' = 'ratio' THEN
-        RETURN format('%s / NULLIF(%s, 0)',
-                      dag_semantic.fn_measure_sql(p_model, p_metric->>'numerator', v_filter, TRUE),
-                      dag_semantic.fn_measure_sql(p_model, p_metric->>'denominator', v_filter, TRUE));
-    END IF;
-    RETURN dag_semantic.fn_measure_sql(p_model, p_metric->>'measure', v_filter, FALSE);
+    RETURN (COALESCE(p_a::INTERVAL, INTERVAL '0') + COALESCE(p_b::INTERVAL, INTERVAL '0'))::TEXT;
 END;
 $$;
 
--- Expressão de um item do group_by: metric_time (a dimensão de tempo de agregação no
--- grão da consulta), dimensão de tempo (idem), dimensão categórica ou entidade
-CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_group_sql(p_model JSONB, p_name TEXT, p_time_dim TEXT, p_grain TEXT)
-RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
+-- Folha: uma medida agregada (com o filtro da métrica, numérica ou não, deslocada por
+-- offset_window, acumulada por cumulative), que vira uma coluna _<medida>[_n] da consulta
+-- interna. Folhas iguais de métricas diferentes são a mesma coluna.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_metric_leaf(
+    p_cat JSONB, INOUT p_leaves JSONB, p_spec JSONB, p_measure TEXT, p_numeric BOOLEAN, p_offset TEXT, p_top TEXT,
+    OUT p_col TEXT)
+LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE
-    v_def   JSONB;
-    v_ranks TEXT[] := ARRAY['day', 'week', 'month'];
+    v_model TEXT := dag_semantic.fn_cat_measure_model(p_cat, p_measure);
+    v_leaf  JSONB;
+    v_n     INT;
 BEGIN
-    IF p_name = 'metric_time' THEN
-        v_def := p_model->'dimensions'->p_time_dim;
-    ELSIF p_model->'entities' ? p_name THEN
-        RETURN dag_semantic.fn_sem_sql(p_model->'entities'->p_name->>'expr');
-    ELSIF p_model->'dimensions' ? p_name THEN
-        v_def := p_model->'dimensions'->p_name;
-        IF v_def->>'type' = 'categorical' THEN
-            RETURN dag_semantic.fn_sem_sql(v_def->>'expr');
+    IF v_model IS NULL THEN
+        RAISE EXCEPTION 'métrica "%": medida "%" não existe', p_spec->>'name', p_measure
+            USING HINT = 'Publique antes o modelo semântico com a medida (conduit.deploy_semantic).';
+    END IF;
+    v_leaf := jsonb_strip_nulls(jsonb_build_object(
+        'measure', p_measure, 'model', v_model, 'filter', p_spec->>'filter', 'numeric', p_numeric, 'offset', p_offset,
+        'cum', CASE WHEN p_spec->>'type' = 'cumulative' THEN jsonb_strip_nulls(jsonb_build_object(
+                   'window', p_spec->>'window', 'grain_to_date', p_spec->>'grain_to_date')) END));
+    SELECT l->>'col' INTO p_col FROM jsonb_array_elements(p_leaves) l WHERE (l - 'col' - 'metric' - 'top') = v_leaf LIMIT 1;
+    IF p_col IS NULL THEN
+        SELECT count(*) INTO v_n FROM jsonb_array_elements(p_leaves) l WHERE l->>'measure' = p_measure;
+        p_col := '_' || p_measure || CASE WHEN v_n > 0 THEN '_' || (v_n + 1) ELSE '' END;
+        p_leaves := p_leaves || jsonb_build_array(v_leaf || jsonb_build_object('col', p_col, 'metric', p_spec->>'name', 'top', p_top));
+    END IF;
+END;
+$$;
+
+-- Expressão SQL de uma métrica sobre as colunas das folhas, acumulando as folhas em
+-- p_leaves. simple/cumulative: uma folha; ratio: duas; derived: a expr com cada entrada
+-- expandida (offset_window somado ao deslocamento de quem a usa). p_stack: as derived em
+-- expansão, para recusar ciclo.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_metric_expand(
+    p_cat JSONB, p_metric TEXT, p_offset TEXT, p_stack TEXT[], INOUT p_leaves JSONB, OUT p_sql TEXT)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_spec JSONB := p_cat->'metrics'->p_metric;
+    v_top  TEXT  := COALESCE(p_stack[1], p_metric);
+    v_in   JSONB;
+    v_refs JSONB := '{}';
+    v_sub  TEXT;
+    v_num  TEXT;
+BEGIN
+    IF p_metric = ANY (p_stack) THEN
+        RAISE EXCEPTION 'ciclo entre métricas: %', array_to_string(p_stack || p_metric, ' → ')
+            USING HINT = 'Uma métrica derived não pode depender, direta ou indiretamente, de si mesma.';
+    END IF;
+    IF v_spec IS NULL THEN
+        IF cardinality(p_stack) = 0 THEN
+            RAISE EXCEPTION 'métrica "%" não existe', p_metric USING HINT = 'Veja conduit.semantic_metrics.';
         END IF;
+        RAISE EXCEPTION 'métrica "%": métrica de entrada "%" não existe', p_stack[cardinality(p_stack)], p_metric
+            USING HINT = 'Publique antes as métricas de entrada (antes, ou no mesmo array).';
+    END IF;
+    IF v_spec->>'type' = 'derived' THEN
+        FOR v_in IN SELECT e FROM jsonb_array_elements(v_spec->'metrics') e LOOP
+            SELECT x.p_leaves, x.p_sql INTO p_leaves, v_sub
+            FROM dag_semantic.fn_metric_expand(p_cat, v_in->>'name', dag_semantic.fn_sem_add_offset(p_offset, v_in->>'offset_window'),
+                                               p_stack || p_metric, p_leaves) x;
+            v_refs := v_refs || jsonb_build_object(COALESCE(v_in->>'alias', v_in->>'name'), '(' || v_sub || ')');
+        END LOOP;
+        p_sql := dag_semantic.fn_derived_expr(v_spec->>'expr', v_refs, format('métrica "%s": expr', p_metric));
+    ELSIF v_spec->>'type' = 'ratio' THEN
+        SELECT x.p_leaves, x.p_col INTO p_leaves, v_num
+        FROM dag_semantic.fn_metric_leaf(p_cat, p_leaves, v_spec, v_spec->>'numerator', TRUE, p_offset, v_top) x;
+        SELECT x.p_leaves, x.p_col INTO p_leaves, v_sub
+        FROM dag_semantic.fn_metric_leaf(p_cat, p_leaves, v_spec, v_spec->>'denominator', TRUE, p_offset, v_top) x;
+        p_sql := format('%I / NULLIF(%I, 0)', v_num, v_sub);
     ELSE
-        RAISE EXCEPTION 'group_by: "%" não é dimensão nem entidade do modelo "%"', p_name, p_model->>'name'
-            USING HINT = format('Nomes aceitos: metric_time, %s.',
-                                (SELECT string_agg(k, ', ' ORDER BY k)
-                                 FROM (SELECT jsonb_object_keys(p_model->'entities') k
-                                       UNION ALL SELECT jsonb_object_keys(p_model->'dimensions')) x));
+        SELECT x.p_leaves, x.p_col INTO p_leaves, v_sub
+        FROM dag_semantic.fn_metric_leaf(p_cat, p_leaves, v_spec, v_spec->>'measure', FALSE, p_offset, v_top) x;
+        p_sql := format('%I', v_sub);
     END IF;
-    IF array_position(v_ranks, v_def->>'grain') > array_position(v_ranks, p_grain) THEN
-        RAISE EXCEPTION 'dimensão "%" tem grão %; a consulta pede %',
-            CASE WHEN p_name = 'metric_time' THEN p_time_dim ELSE p_name END, v_def->>'grain', p_grain
-            USING HINT = format('Use grain => %L ou mais grosso.', v_def->>'grain');
-    END IF;
-    RETURN format('date_trunc(%L, %s)::DATE', p_grain, dag_semantic.fn_sem_sql(v_def->>'expr'));
 END;
 $$;
 
--- O SQL de uma consulta de métricas. Colunas: os itens do group_by, na ordem, e depois as
--- métricas. Medidas com tempos de agregação diferentes e metric_time em uso viram um
--- SELECT por tempo, unidos (UNION ALL) e reagrupados pelas chaves.
-CREATE OR REPLACE FUNCTION dag_semantic.fn_metrics_sql(
-    p_metrics TEXT[], p_group_by TEXT[], p_where TEXT, p_grain TEXT, p_fill_gaps BOOLEAN)
+-- Tipo da coluna de uma folha (para o NULL das folhas de outros ramos): numeric, ou o da
+-- expressão em min/max
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_leaf_type(p_cat JSONB, p_leaf JSONB)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_model JSONB := p_cat->'models'->(p_leaf->>'model');
+    v_def   JSONB := v_model->'measures'->(p_leaf->>'measure');
+BEGIN
+    IF (p_leaf->>'numeric')::BOOLEAN OR v_def->>'agg' NOT IN ('min', 'max') THEN
+        RETURN 'NUMERIC';
+    END IF;
+    RETURN format_type(dag_semantic.fn_sem_expr_type(dag_semantic.fn_sem_relation(v_model), dag_semantic.fn_sem_sql(v_def->>'expr'),
+                                                     format('medida "%s"', p_leaf->>'measure')), NULL);
+END;
+$$;
+
+-- Um ramo da consulta: as folhas de um modelo com o mesmo tempo de agregação, deslocamento
+-- e acumulado (p_branch), agrupadas pelo group_by. Colunas: o group_by e todas as folhas
+-- (as de outros ramos como NULL tipado, para o UNION ALL). Joins só os que os nomes usados
+-- pedem. metric_time: a dimensão de tempo de agregação, deslocada pela offset_window
+-- (o período t mostra o valor de t - offset); no cumulative, o período do time spine,
+-- e cada período junta as linhas da janela que termina no fim dele.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_branch_sql(
+    p_cat JSONB, p_branch JSONB, p_leaves JSONB, p_bkeys JSONB, p_group TEXT[], p_where TEXT, p_grain TEXT)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_model  TEXT     := p_branch->>'model';
+    v_mspec  JSONB    := p_cat->'models'->(p_branch->>'model');
+    v_rel    REGCLASS := dag_semantic.fn_sem_relation(p_cat->'models'->(p_branch->>'model'));
+    v_tdim   TEXT     := NULLIF(p_branch->>'time', '');
+    v_cum    JSONB    := p_branch->'cum';
+    v_scope  JSONB    := dag_semantic.fn_sem_scope(p_cat, p_branch->>'model');
+    v_ranks  TEXT[]   := ARRAY['day', 'week', 'month'];
+    v_names  JSONB;
+    v_used   TEXT[]   := '{}';
+    v_time   TEXT;
+    v_ftime  TEXT;
+    v_cols   TEXT[]   := '{}';
+    v_where  TEXT;
+    v_from   TEXT;
+    v_next   TEXT;
+    v_def    JSONB;
+    v_g      TEXT;
+    v_leaf   JSONB;
+    v_lbl    TEXT;
+    v_filter TEXT;
+    i        INT;
+BEGIN
+    IF v_tdim IS NOT NULL THEN
+        v_time := dag_semantic.fn_sem_sql(v_mspec#>>ARRAY['dimensions', v_tdim, 'expr']);
+        IF p_branch ? 'offset' THEN
+            v_time := format('(%s + INTERVAL %L)', v_time, p_branch->>'offset');
+        END IF;
+    END IF;
+    SELECT COALESCE(jsonb_object_agg(n.key, n.value->>'sql'), '{}') INTO v_names
+    FROM jsonb_each(v_scope->'names') n WHERE n.value->>'status' = 'ok';
+
+    FOREACH v_g IN ARRAY p_group LOOP
+        IF v_g = 'metric_time' THEN
+            v_def := v_mspec->'dimensions'->v_tdim;
+        ELSE
+            v_def := dag_semantic.fn_sem_name(v_scope, v_g, 'group_by', v_model);
+            v_used := v_used || v_g;
+        END IF;
+        IF v_def->>'type' = 'time' AND array_position(v_ranks, v_def->>'grain') > array_position(v_ranks, p_grain) THEN
+            RAISE EXCEPTION 'dimensão "%" tem grão %; a consulta pede %',
+                CASE WHEN v_g = 'metric_time' THEN v_tdim ELSE v_g END, v_def->>'grain', p_grain
+                USING HINT = format('Use grain => %L ou mais grosso.', v_def->>'grain');
+        END IF;
+        v_cols := v_cols || format('%s AS %I',
+            CASE WHEN v_g = 'metric_time' AND v_cum IS NOT NULL THEN '_p._period'
+                 WHEN v_g = 'metric_time' THEN format('date_trunc(%L, %s)::DATE', p_grain, v_time)
+                 WHEN v_def->>'type' = 'time' THEN format('date_trunc(%L, %s)::DATE', p_grain, v_def->>'sql')
+                 ELSE v_def->>'sql' END, v_g);
+    END LOOP;
+
+    IF NULLIF(btrim(p_where), '') IS NOT NULL THEN
+        v_used := v_used || dag_semantic.fn_sem_where_names(v_scope, p_where, 'where', v_model);
+        v_where := dag_semantic.fn_where_sql(p_where,
+            v_names || CASE WHEN v_tdim IS NOT NULL
+                            THEN jsonb_build_object('metric_time', CASE WHEN v_cum IS NOT NULL THEN '_p._period' ELSE v_time END)
+                            ELSE '{}' END,
+            'where', v_model);
+    END IF;
+
+    FOR i IN 0 .. jsonb_array_length(p_leaves) - 1 LOOP
+        v_leaf := p_leaves->i;
+        IF p_bkeys->i = p_branch THEN
+            v_filter := NULL;
+            IF v_leaf ? 'filter' THEN
+                v_lbl := format('métrica "%s": filter', v_leaf->>'metric');
+                -- metric_time num filter é o tempo da linha (da medida), deslocado se for o caso
+                v_ftime := COALESCE(v_time, dag_semantic.fn_sem_sql(v_mspec#>>ARRAY['dimensions',
+                               v_mspec#>>ARRAY['measures', v_leaf->>'measure', 'agg_time_dimension'], 'expr']));
+                v_used := v_used || dag_semantic.fn_sem_where_names(v_scope, v_leaf->>'filter', v_lbl, v_model);
+                v_filter := dag_semantic.fn_where_sql(v_leaf->>'filter',
+                    v_names || CASE WHEN v_ftime IS NOT NULL THEN jsonb_build_object('metric_time', v_ftime) ELSE '{}' END,
+                    v_lbl, v_model);
+            END IF;
+            v_cols := v_cols || format('%s AS %I',
+                dag_semantic.fn_measure_sql(v_mspec, v_leaf->>'measure', v_filter, (v_leaf->>'numeric')::BOOLEAN), v_leaf->>'col');
+        ELSE
+            v_cols := v_cols || format('NULL::%s AS %I', dag_semantic.fn_sem_leaf_type(p_cat, v_leaf), v_leaf->>'col');
+        END IF;
+    END LOOP;
+
+    IF v_cum IS NULL THEN
+        v_from := v_rel::TEXT;
+    ELSE
+        -- Períodos do time spine entre a primeira e a última linha; cada um junta as linhas
+        -- da janela que termina no início do período seguinte
+        v_next := format('_p._period + INTERVAL %L', '1 ' || p_grain);
+        v_from := format(E'(SELECT DISTINCT _s.%I AS _period FROM dag_semantic.time_spine _s\n'
+                         || E'      WHERE _s.date_day BETWEEN (SELECT min(%s)::DATE FROM %s) AND (SELECT max(%s)::DATE FROM %s)) _p\n'
+                         || 'JOIN %s ON %s < %s%s',
+            'date_' || p_grain, v_time, v_rel, v_time, v_rel, v_rel, v_time, v_next,
+            CASE WHEN v_cum ? 'window' THEN format(' AND %s >= %s - INTERVAL %L', v_time, v_next, v_cum->>'window')
+                 WHEN v_cum ? 'grain_to_date' THEN format(' AND %s >= date_trunc(%L, %s - INTERVAL ''1 day'')',
+                                                          v_time, v_cum->>'grain_to_date', v_next)
+                 ELSE '' END);
+    END IF;
+    v_from := v_from || dag_semantic.fn_sem_joins(p_cat, v_model, v_scope, v_used);
+
+    RETURN format(E'SELECT %s\nFROM %s%s%s', array_to_string(v_cols, E',\n       '), v_from,
+                  COALESCE(E'\nWHERE ' || v_where, ''),
+                  COALESCE(E'\nGROUP BY ' || (SELECT string_agg(g::TEXT, ', ') FROM generate_series(1, cardinality(p_group)) g), ''));
+END;
+$$;
+
+-- O SQL de uma consulta de métricas sobre o catálogo p_cat. Colunas: os itens do group_by,
+-- na ordem, e depois as métricas. Cada métrica vira uma expressão sobre folhas (medidas
+-- agregadas); as folhas se agrupam em ramos (modelo, tempo de agregação com metric_time em
+-- uso, deslocamento, acumulado); com mais de um ramo, eles são unidos (UNION ALL) e
+-- reagrupados pelas chaves.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_metrics_sql_cat(
+    p_cat JSONB, p_metrics TEXT[], p_group_by TEXT[], p_where TEXT, p_grain TEXT, p_fill_gaps BOOLEAN)
 RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
 DECLARE
     v_grain    TEXT   := lower(COALESCE(p_grain, 'day'));
     v_group    TEXT[] := COALESCE(p_group_by, '{}');
+    v_ranks    TEXT[] := ARRAY['day', 'week', 'month'];
     v_k        INT;
-    v_specs    JSONB[] := '{}';
-    v_models   TEXT[]  := '{}';
-    v_times    TEXT[]  := '{}';   -- tempo de agregação de cada métrica ('' = sem partição)
-    v_spec     JSONB;
-    v_mspec    JSONB;
-    v_model    TEXT;
-    v_rel      REGCLASS;
-    v_use_time BOOLEAN;
-    v_m        TEXT;
+    v_leaves   JSONB  := '[]';
+    v_leaf     JSONB;
+    v_msql     TEXT[] := '{}';
+    v_sub      TEXT;
     v_t        TEXT;
-    v_mt       TEXT[];
-    v_part     TEXT;
-    v_names    JSONB;
-    v_cols     TEXT[];
-    v_where    TEXT;
+    v_use_time BOOLEAN;
+    v_bkeys    JSONB  := '[]';
+    v_branch   JSONB;
     v_branches TEXT[] := '{}';
     v_groupby  TEXT;
     v_sql      TEXT;
@@ -1015,79 +1656,47 @@ BEGIN
        OR array_position(p_metrics || v_group, NULL) IS NOT NULL THEN
         RAISE EXCEPTION 'nomes nulos ou repetidos em metrics e group_by (cada um vira uma coluna)';
     END IF;
-    v_k := cardinality(v_group);
-
-    FOREACH v_m IN ARRAY p_metrics LOOP
-        v_spec := NULL;
-        SELECT v.spec INTO v_spec FROM dag_semantic.semantic_versions v
-        WHERE v.kind = 'metric' AND v.name = v_m AND v.is_active;
-        IF v_spec IS NULL THEN
-            RAISE EXCEPTION 'métrica "%" não existe', v_m USING HINT = 'Veja conduit.semantic_metrics.';
-        END IF;
-        v_model := dag_semantic.fn_measure_model(COALESCE(v_spec->>'measure', v_spec->>'numerator'));
-        IF v_model IS NULL THEN
-            RAISE EXCEPTION 'métrica "%": nenhum modelo ativo tem a medida %', v_m, COALESCE(v_spec->>'measure', v_spec->>'numerator');
-        END IF;
-        v_specs := v_specs || v_spec;
-        IF NOT v_model = ANY (v_models) THEN v_models := v_models || v_model; END IF;
-    END LOOP;
-    IF cardinality(v_models) > 1 THEN
-        RAISE EXCEPTION 'métricas de mais de um modelo (%): nesta fase cada consulta usa um único modelo',
-            array_to_string(v_models, ', ')
-            USING HINT = 'Consulte cada modelo separadamente; joins entre modelos vêm na #96.';
-    END IF;
-    v_model := v_models[1];
-    SELECT v.spec INTO v_mspec FROM dag_semantic.semantic_versions v
-    WHERE v.kind = 'semantic_model' AND v.name = v_model AND v.is_active;
-    v_rel := dag_semantic.fn_sem_relation(v_mspec);
-
     IF p_fill_gaps AND NOT 'metric_time' = ANY (v_group) THEN
         RAISE EXCEPTION 'fill_gaps exige metric_time em group_by';
     END IF;
+    v_k := cardinality(v_group);
     v_use_time := 'metric_time' = ANY (v_group) OR COALESCE(p_where ~* '\mmetric_time\M', FALSE);
 
-    -- Tempo de agregação de cada métrica (com metric_time em uso)
     FOR i IN 1 .. cardinality(p_metrics) LOOP
-        v_spec := v_specs[i];
-        v_mt := ARRAY(SELECT x FROM unnest(ARRAY[v_spec->>'measure', v_spec->>'numerator', v_spec->>'denominator']) x
-                      WHERE x IS NOT NULL);
+        SELECT x.p_leaves, x.p_sql INTO v_leaves, v_sub
+        FROM dag_semantic.fn_metric_expand(p_cat, p_metrics[i], NULL, '{}', v_leaves) x;
+        v_msql := v_msql || v_sub;
+    END LOOP;
+
+    -- O ramo de cada folha
+    FOR i IN 0 .. jsonb_array_length(v_leaves) - 1 LOOP
+        v_leaf := v_leaves->i;
+        IF (v_leaf ? 'offset' OR v_leaf ? 'cum') AND NOT 'metric_time' = ANY (v_group) THEN
+            RAISE EXCEPTION 'métrica "%": % exige metric_time em group_by', v_leaf->>'top',
+                CASE WHEN v_leaf ? 'cum' THEN 'cumulative' ELSE 'offset_window' END;
+        END IF;
+        IF v_leaf->'cum' ? 'grain_to_date'
+           AND array_position(v_ranks, v_leaf->'cum'->>'grain_to_date') < array_position(v_ranks, v_grain) THEN
+            RAISE EXCEPTION 'métrica "%": grain_to_date % é mais fino que o grão da consulta (%)',
+                v_leaf->>'top', v_leaf->'cum'->>'grain_to_date', v_grain;
+        END IF;
         v_t := '';
         IF v_use_time THEN
-            FOREACH v_m IN ARRAY v_mt LOOP
-                IF v_mspec#>>ARRAY['measures', v_m, 'agg_time_dimension'] IS NULL THEN
-                    RAISE EXCEPTION 'medida "%" não tem dimensão de tempo de agregação: metric_time indisponível para a métrica "%"',
-                        v_m, p_metrics[i];
-                END IF;
-            END LOOP;
-            v_t := v_mspec#>>ARRAY['measures', v_mt[1], 'agg_time_dimension'];
-            IF cardinality(v_mt) = 2 AND v_t IS DISTINCT FROM v_mspec#>>ARRAY['measures', v_mt[2], 'agg_time_dimension'] THEN
-                RAISE EXCEPTION 'métrica "%": numerator e denominator com tempos de agregação diferentes', p_metrics[i];
+            v_t := p_cat#>>ARRAY['models', v_leaf->>'model', 'measures', v_leaf->>'measure', 'agg_time_dimension'];
+            IF v_t IS NULL THEN
+                RAISE EXCEPTION 'medida "%" não tem dimensão de tempo de agregação: metric_time indisponível para a métrica "%"',
+                    v_leaf->>'measure', v_leaf->>'top';
             END IF;
         END IF;
-        v_times := v_times || v_t;
+        v_bkeys := v_bkeys || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+            'model', v_leaf->>'model', 'time', v_t, 'offset', v_leaf->'offset', 'cum', v_leaf->'cum')));
+    END LOOP;
+
+    FOR v_branch IN SELECT DISTINCT b FROM jsonb_array_elements(v_bkeys) b ORDER BY 1 LOOP
+        v_branches := v_branches || dag_semantic.fn_sem_branch_sql(p_cat, v_branch, v_leaves, v_bkeys, v_group, p_where, v_grain);
     END LOOP;
 
     v_groupby := (SELECT string_agg(g::TEXT, ', ') FROM generate_series(1, v_k) g);
-    FOR v_part IN SELECT DISTINCT t FROM unnest(v_times) t ORDER BY t LOOP
-        v_names := dag_semantic.fn_sem_names(v_mspec, NULLIF(v_part, ''));
-        v_cols := '{}';
-        FOR i IN 1 .. v_k LOOP
-            v_cols := v_cols || format('%s AS %I', dag_semantic.fn_sem_group_sql(v_mspec, v_group[i], NULLIF(v_part, ''), v_grain), v_group[i]);
-        END LOOP;
-        FOR i IN 1 .. cardinality(p_metrics) LOOP
-            v_cols := v_cols || format('%s AS %I',
-                CASE WHEN v_times[i] = v_part THEN dag_semantic.fn_metric_sql(v_specs[i], v_mspec, v_names) ELSE 'NULL' END,
-                p_metrics[i]);
-        END LOOP;
-        v_where := NULL;
-        IF NULLIF(btrim(p_where), '') IS NOT NULL THEN
-            v_where := dag_semantic.fn_where_sql(p_where, v_names, 'where', v_model);
-        END IF;
-        v_branches := v_branches || format(E'SELECT %s\nFROM %s%s%s',
-            array_to_string(v_cols, E',\n       '), v_rel,
-            COALESCE(E'\nWHERE ' || v_where, ''), COALESCE(E'\nGROUP BY ' || v_groupby, ''));
-    END LOOP;
-
     IF cardinality(v_branches) = 1 THEN
         v_sql := v_branches[1];
     ELSE
@@ -1095,9 +1704,15 @@ BEGIN
             (SELECT string_agg(c, ', ' ORDER BY o) FROM (
                  SELECT format('%I', g) AS c, n AS o FROM unnest(v_group) WITH ORDINALITY x(g, n)
                  UNION ALL
-                 SELECT format('max(%I) AS %I', m, m), v_k + n FROM unnest(p_metrics) WITH ORDINALITY y(m, n)) z),
+                 SELECT format('max(%1$I) AS %1$I', l->>'col'), v_k + n FROM jsonb_array_elements(v_leaves) WITH ORDINALITY y(l, n)) z),
             array_to_string(v_branches, E'\nUNION ALL\n'), COALESCE(E'\nGROUP BY ' || v_groupby, ''));
     END IF;
+    v_sql := format(E'SELECT %s\nFROM (\n%s\n) q',
+        (SELECT string_agg(c, ', ' ORDER BY o) FROM (
+             SELECT format('%I', g) AS c, n AS o FROM unnest(v_group) WITH ORDINALITY x(g, n)
+             UNION ALL
+             SELECT format('%s AS %I', s, p_metrics[n]), v_k + n FROM unnest(v_msql) WITH ORDINALITY y(s, n)) z),
+        v_sql);
 
     IF p_fill_gaps THEN
         -- Períodos do time spine entre o primeiro e o último com dados (mais os com dados
@@ -1120,6 +1735,15 @@ BEGIN
              FROM unnest(v_group) g));
     END IF;
     RETURN v_sql || COALESCE(E'\nORDER BY ' || v_groupby, '');
+END;
+$$;
+
+-- O SQL de uma consulta de métricas sobre os modelos e métricas ativos
+CREATE OR REPLACE FUNCTION dag_semantic.fn_metrics_sql(
+    p_metrics TEXT[], p_group_by TEXT[], p_where TEXT, p_grain TEXT, p_fill_gaps BOOLEAN)
+RETURNS TEXT LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN dag_semantic.fn_metrics_sql_cat(dag_semantic.fn_sem_catalog(), p_metrics, p_group_by, p_where, p_grain, p_fill_gaps);
 END;
 $$;
 
@@ -1146,15 +1770,21 @@ CREATE OR REPLACE FUNCTION conduit.semantic_model(
         jsonb_build_array('agg_time_dimension', semantic_model.agg_time_dimension)]);
 $$;
 
+-- expr, metrics, window e grain_to_date (#96) entraram no fim: a assinatura antiga sai
+DROP FUNCTION IF EXISTS conduit.metric(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT);
 CREATE OR REPLACE FUNCTION conduit.metric(
-    name        TEXT,
-    type        TEXT DEFAULT 'simple',
-    measure     TEXT DEFAULT NULL,
-    numerator   TEXT DEFAULT NULL,
-    denominator TEXT DEFAULT NULL,
-    filter      TEXT DEFAULT NULL,
-    description TEXT DEFAULT NULL,
-    label       TEXT DEFAULT NULL
+    name          TEXT,
+    type          TEXT  DEFAULT 'simple',
+    measure       TEXT  DEFAULT NULL,
+    numerator     TEXT  DEFAULT NULL,
+    denominator   TEXT  DEFAULT NULL,
+    filter        TEXT  DEFAULT NULL,
+    description   TEXT  DEFAULT NULL,
+    label         TEXT  DEFAULT NULL,
+    expr          TEXT  DEFAULT NULL,
+    metrics       JSONB DEFAULT NULL,
+    "window"      TEXT  DEFAULT NULL,
+    grain_to_date TEXT  DEFAULT NULL
 ) RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
     SELECT dag_engine.fn_manifest_object(ARRAY[
         jsonb_build_array('kind', 'metric'),
@@ -1165,7 +1795,11 @@ CREATE OR REPLACE FUNCTION conduit.metric(
         jsonb_build_array('denominator', metric.denominator),
         jsonb_build_array('filter', metric.filter),
         jsonb_build_array('description', metric.description),
-        jsonb_build_array('label', metric.label)]);
+        jsonb_build_array('label', metric.label),
+        jsonb_build_array('expr', metric.expr),
+        jsonb_build_array('metrics', metric.metrics),
+        jsonb_build_array('window', metric."window"),
+        jsonb_build_array('grain_to_date', metric.grain_to_date)]);
 $$;
 
 CREATE OR REPLACE PROCEDURE conduit.deploy_semantic(spec JSONB, summary TEXT DEFAULT NULL)
@@ -1269,14 +1903,15 @@ SELECT v.name, v.spec->>'type' AS type,
        dag_semantic.fn_measure_model(COALESCE(v.spec->>'measure', v.spec->>'numerator')) AS model,
        v.version_tag AS version, v.spec->>'measure' AS measure, v.spec->>'numerator' AS numerator,
        v.spec->>'denominator' AS denominator, v.spec->>'filter' AS filter,
-       v.spec->>'description' AS description, v.spec->>'label' AS label, v.deployed_at, v.version_id
+       v.spec->>'description' AS description, v.spec->>'label' AS label, v.deployed_at, v.version_id,
+       v.spec
 FROM dag_semantic.semantic_versions v
 WHERE v.kind = 'metric' AND v.is_active;
 
 COMMENT ON FUNCTION conduit.semantic_model(TEXT, TEXT, JSONB, JSONB, JSONB, TEXT, TEXT) IS
     'Camada semântica: monta a definição de um modelo semântico (tabela/view, entidades, dimensões, medidas) para conduit.deploy_semantic.';
-COMMENT ON FUNCTION conduit.metric(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) IS
-    'Camada semântica: monta a definição de uma métrica simple (measure, filter) ou ratio (numerator ÷ denominator) para conduit.deploy_semantic.';
+COMMENT ON FUNCTION conduit.metric(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT, TEXT) IS
+    'Camada semântica: monta a definição de uma métrica simple (measure, filter), ratio (numerator ÷ denominator), derived (expr sobre metrics, com offset_window) ou cumulative (measure com window, grain_to_date ou desde o início) para conduit.deploy_semantic.';
 COMMENT ON PROCEDURE conduit.deploy_semantic(JSONB, TEXT) IS
     'Camada semântica: valida e publica modelos e métricas (um ou um array), cada um com semver próprio inferido do diff; independente do deploy de DAG.';
 COMMENT ON FUNCTION conduit.validate_semantic(JSONB) IS
@@ -1286,7 +1921,7 @@ COMMENT ON FUNCTION conduit.diff_semantic(INT, INT) IS
 COMMENT ON FUNCTION conduit.explain_metrics(TEXT[], TEXT[], TEXT, TEXT, BOOLEAN) IS
     'Camada semântica: o SQL que conduit.metrics e conduit.metrics_rows executam para a consulta.';
 COMMENT ON FUNCTION conduit.metrics(TEXT[], TEXT[], TEXT, TEXT, BOOLEAN) IS
-    'Camada semântica: métricas × group_by (dimensões, entidades, metric_time) × where restrito × grão (day/week/month), como JSONB (array de objetos).';
+    'Camada semântica: métricas × group_by (dimensões e entidades do modelo ou de modelos ligados por entidades, metric_time) × where restrito × grão (day/week/month), como JSONB (array de objetos).';
 COMMENT ON FUNCTION conduit.metrics_rows(TEXT[], TEXT[], TEXT, TEXT, BOOLEAN) IS
     'Camada semântica: conduit.metrics em linhas (SETOF record: declare as colunas, group_by e depois métricas).';
 COMMENT ON VIEW conduit.semantic_versions IS
@@ -1294,4 +1929,4 @@ COMMENT ON VIEW conduit.semantic_versions IS
 COMMENT ON VIEW conduit.semantic_models IS
     'Camada semântica: modelos semânticos ativos.';
 COMMENT ON VIEW conduit.semantic_metrics IS
-    'Camada semântica: métricas ativas, com o modelo de cada uma.';
+    'Camada semântica: métricas ativas, com o modelo de cada uma (NULL nas derived) e a definição normalizada.';
