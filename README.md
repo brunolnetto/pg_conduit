@@ -626,10 +626,22 @@ SELECT conduit.explain_metrics(ARRAY['web_revenue'], ARRAY['channel']);      -- 
   or its inputs, a `window` and a coarser `grain_to_date` are MINOR; a finer (or new, except
   `month`) `grain_to_date` and an input with `offset_window` where there was none (the
   metric now needs `metric_time`) are MAJOR. Within an array, derived metrics are deployed
-  after the metrics they use. A model cannot drop a measure an active metric uses; a model
-  deploy revalidates every active metric (a filter may use another model's dimension).
+  after the metrics they use. A model cannot drop a measure an active metric uses.
   `conduit.validate_semantic(spec)` runs the deploy and rolls it back; `conduit.diff_semantic`
   compares two versions.
+- **What a deploy revalidates.** Only what depends on the items that changed, not the whole
+  catalog (the engine alone has ~48 metrics): the items themselves; the active metrics that
+  use a changed model (its measures, the derived metrics over them, in a chain, and the
+  metrics whose `filter` uses a name reached through it by a join) or a changed metric
+  (derived metrics, checked at the end of the deploy, so a derived metric and its input can
+  change together in one array); the saved queries over them; and the engine's per-DAG
+  queries over them (`dag_semantic.engine_queries`; the others keep their SQL). A model
+  affects a name reached by a join when it defines the name (before or after the change:
+  removed, retyped, or a new candidate that makes the name ambiguous) or shares an entity
+  with the measure's model (it may be the middle of a two-join path). Every identifier in a
+  `"where"` or `filter` counts as a name used, keywords included, and anything that cannot
+  be resolved is always revalidated. The engine's reload does the same for the user's
+  metrics and saved queries.
 - **Query** (`metrics`, `group_by`, `"where"`, `grain` = `day`, `fill_gaps` = false): metrics
   of any models. `group_by` takes dimensions, entities and `metric_time` (each measure's time
   dimension, truncated to `grain`); time

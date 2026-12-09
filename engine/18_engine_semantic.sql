@@ -353,7 +353,8 @@ $$;
 -- Itens do usuário que deixam de compilar com as definições do motor p_engine (o spec,
 -- antes de normalizar): métricas (simple, ratio, derived, cumulative) e consultas salvas
 -- validadas contra o catálogo que a carga vai criar (os modelos e métricas ativos do
--- usuário e as definições do motor de p_engine). Uma métrica que cai tira do catálogo as
+-- usuário e as definições do motor de p_engine); só as que dependem de uma definição do
+-- motor que muda ou sai (fn_sem_affected, #128). Uma métrica que cai tira do catálogo as
 -- que dependem dela. Cada item que cai é desativado (o histórico fica; a materialização
 -- da consulta salva é apagada), com WARNING e um alerta SEMANTIC_DEACTIVATED (alert_log
 -- e pg_notify em dag_alerts) com o motivo. Para voltar, o usuário publica uma versão
@@ -365,8 +366,22 @@ DECLARE
     v_out     JSONB := '[]';
     v_more    BOOLEAN := TRUE;
     v_payload JSONB;
+    v_changes JSONB;
     r         RECORD;
 BEGIN
+    -- O que muda no motor (#128): só os itens do usuário que dependem disso são revalidados
+    WITH n AS (SELECT dag_semantic.fn_normalize_semantic(e) AS spec FROM jsonb_array_elements(p_engine) e)
+    SELECT COALESCE(jsonb_agg(x), '[]') INTO v_changes FROM (
+        SELECT jsonb_build_object('kind', n.spec->>'kind', 'name', n.spec->>'name', 'old', sv.spec, 'new', n.spec) AS x
+        FROM n LEFT JOIN dag_semantic.semantic_versions sv
+               ON sv.is_active AND sv.kind = n.spec->>'kind' AND sv.name = n.spec->>'name'
+        WHERE sv.spec IS DISTINCT FROM n.spec
+        UNION ALL
+        SELECT jsonb_build_object('kind', sv.kind, 'name', sv.name, 'old', sv.spec, 'new', NULL)
+        FROM dag_semantic.semantic_versions sv
+        WHERE sv.is_active AND sv.kind IN ('semantic_model', 'metric') AND dag_semantic.fn_is_engine_name(sv.name)
+          AND NOT EXISTS (SELECT 1 FROM n WHERE n.spec->>'kind' = sv.kind AND n.spec->>'name' = sv.name)) c;
+
     SELECT jsonb_build_object(
         'models',  COALESCE(jsonb_object_agg(d.name, d.spec) FILTER (WHERE d.kind = 'semantic_model'), '{}'),
         'metrics', COALESCE(jsonb_object_agg(d.name, d.spec) FILTER (WHERE d.kind = 'metric'), '{}'))
@@ -382,6 +397,7 @@ BEGIN
         FOR r IN SELECT sv.name, sv.version_tag, sv.spec FROM dag_semantic.semantic_versions sv
                  WHERE sv.is_active AND sv.kind = 'metric' AND NOT dag_semantic.fn_is_engine_name(sv.name)
                    AND v_cat->'metrics' ? sv.name
+                   AND dag_semantic.fn_sem_affected(v_cat, dag_semantic.fn_sem_deps(v_cat, ARRAY[sv.name], NULL, NULL), v_changes)
                  ORDER BY (sv.spec->>'type' = 'derived'), sv.name LOOP
             BEGIN
                 PERFORM dag_semantic.fn_validate_metric(r.spec, v_cat);
@@ -394,6 +410,8 @@ BEGIN
     END LOOP;
     FOR r IN SELECT sv.name, sv.version_tag, sv.spec FROM dag_semantic.semantic_versions sv
              WHERE sv.is_active AND sv.kind = 'saved_query' ORDER BY sv.name LOOP
+        CONTINUE WHEN NOT dag_semantic.fn_sem_affected(v_cat, dag_semantic.fn_sem_deps(v_cat,
+            dag_semantic.fn_sq_names(r.spec->'metrics'), dag_semantic.fn_sq_names(r.spec->'group_by'), r.spec->>'where'), v_changes);
         BEGIN
             PERFORM dag_semantic.fn_metrics_sql_cat(v_cat,
                 dag_semantic.fn_sq_names(r.spec->'metrics'), dag_semantic.fn_sq_names(r.spec->'group_by'),
@@ -584,8 +602,9 @@ END;
 $$;
 
 -- Recompila as consultas geradas para outro conjunto de versões, verificando o tipo de
--- cada coluna. Chamada no fim de todo deploy semântico (fn_deploy_semantic, engine/16) e
--- na instalação: uma definição que mude um tipo declarado desfaz o deploy inteiro.
+-- cada coluna. Chamada no fim de todo deploy semântico (fn_engine_queries_after_deploy,
+-- que antes marca em dia as não afetadas) e na instalação: uma definição que mude um
+-- tipo declarado desfaz o deploy inteiro.
 CREATE OR REPLACE FUNCTION dag_semantic.fn_compile_engine_queries()
 RETURNS INT LANGUAGE plpgsql AS $$
 DECLARE
@@ -602,6 +621,25 @@ BEGIN
         v_n := v_n + 1;
     END LOOP;
     RETURN v_n;
+END;
+$$;
+
+-- Fim de todo deploy semântico (fn_deploy_semantic, engine/16; #128): só as consultas
+-- afetadas pelas mudanças p_changes (fn_sem_affected) são recompiladas. As demais, que
+-- estavam em dia com as versões ativas de antes do deploy (p_prev_state), geram o mesmo
+-- SQL: só passam a valer para as versões de agora. Uma consulta que já estava
+-- desatualizada (versões mudadas por fora do deploy) é recompilada. Devolve quantas.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_engine_queries_after_deploy(p_changes JSONB, p_prev_state TEXT)
+RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE
+    v_state TEXT  := dag_semantic.fn_semantic_state();
+    v_cat   JSONB := dag_semantic.fn_sem_catalog();
+BEGIN
+    UPDATE dag_semantic.engine_queries q SET catalog_state = v_state
+    WHERE q.catalog_state = p_prev_state AND q.sql IS NOT NULL
+      AND NOT dag_semantic.fn_sem_affected(v_cat, dag_semantic.fn_sem_deps(v_cat, q.metrics, q.group_by,
+              'dag_name IN (''{{dags}}'')' || COALESCE(' AND (' || q."where" || ')', '')), p_changes);
+    RETURN dag_semantic.fn_compile_engine_queries();
 END;
 $$;
 
@@ -849,6 +887,9 @@ COMMENT ON FUNCTION dag_semantic.fn_engine_query_compile(dag_semantic.engine_que
 COMMENT ON FUNCTION dag_semantic.fn_compile_engine_queries() IS
     'Recompila as consultas de engine_queries geradas para outras versões ativas, verificando os tipos declarados; '
     'chamada no fim de todo deploy semântico.';
+COMMENT ON FUNCTION dag_semantic.fn_engine_queries_after_deploy(JSONB, TEXT) IS
+    'Fim do deploy semântico: recompila só as consultas de engine_queries afetadas pelas mudanças; as demais, em dia antes '
+    'do deploy, passam a valer para as versões ativas de agora (#128).';
 COMMENT ON FUNCTION dag_semantic.fn_engine_metrics_sql(TEXT[], TEXT, JSONB) IS
     'SQL pronto de uma consulta de engine_queries para os DAGs dados, com os parâmetros como literais.';
 COMMENT ON FUNCTION dag_semantic.fn_engine_metrics(TEXT, BOOLEAN, TEXT, JSONB) IS

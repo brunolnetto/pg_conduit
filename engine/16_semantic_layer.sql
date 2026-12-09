@@ -1057,6 +1057,171 @@ BEGIN
 END;
 $$;
 
+-- ------------------------------------------------------------------------------
+-- Dependências: o que um deploy revalida (#128)
+-- ------------------------------------------------------------------------------
+-- Um deploy revalida (EXPLAIN, compilação) só o que depende dos itens que mudaram: os
+-- próprios itens, as métricas que os usam, as consultas salvas e as consultas do motor
+-- sobre eles (dag_semantic.engine_queries), e não todo o catálogo (são ~48 métricas
+-- engine_*). O grafo vem das definições: as métricas de uma consulta (com as entradas
+-- das derived, em cadeia), as medidas delas e o modelo de cada medida (as bases), e os
+-- nomes que a consulta usa (group_by, where e o filter de cada métrica da cadeia).
+--
+-- Do que uma consulta (p_metrics, p_names, p_where) depende no catálogo p_cat. Todo
+-- identificador do where e dos filter conta como nome usado, inclusive palavras como
+-- AND, IN ou TRUE: o texto é livre, e um modelo pode ter uma dimensão com esse nome
+-- (conservador). unknown: algo não se resolve (métrica ou medida inexistente, texto que
+-- não se lê); quem depende de algo assim é sempre revalidado.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_deps(p_cat JSONB, p_metrics TEXT[], p_names TEXT[], p_where TEXT)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_todo    TEXT[]  := COALESCE(p_metrics, '{}');
+    v_metrics TEXT[]  := '{}';
+    v_meas    TEXT[]  := '{}';
+    v_models  TEXT[]  := '{}';
+    v_names   TEXT[]  := COALESCE(p_names, '{}');
+    v_texts   TEXT[]  := ARRAY[p_where];
+    v_unknown BOOLEAN := FALSE;
+    v_spec    JSONB;
+    v_model   TEXT;
+    v_m       TEXT;
+    v_x       TEXT;
+BEGIN
+    WHILE cardinality(v_todo) > 0 LOOP
+        v_m := v_todo[1];
+        v_todo := v_todo[2:];
+        CONTINUE WHEN v_m = ANY (v_metrics);
+        v_metrics := v_metrics || v_m;
+        v_spec := p_cat->'metrics'->v_m;
+        IF v_spec IS NULL THEN
+            v_unknown := TRUE;
+            CONTINUE;
+        END IF;
+        IF v_spec->>'type' = 'derived' THEN
+            v_todo := v_todo || ARRAY(SELECT e->>'name' FROM jsonb_array_elements(v_spec->'metrics') e);
+        END IF;
+        v_texts := v_texts || (v_spec->>'filter');
+        FOREACH v_x IN ARRAY ARRAY(SELECT x FROM unnest(ARRAY[v_spec->>'measure', v_spec->>'numerator', v_spec->>'denominator']) x
+                                   WHERE x IS NOT NULL) LOOP
+            v_meas := v_meas || v_x;
+            v_model := dag_semantic.fn_cat_measure_model(p_cat, v_x);
+            IF v_model IS NULL THEN
+                v_unknown := TRUE;
+            ELSE
+                v_models := v_models || v_model;
+            END IF;
+        END LOOP;
+    END LOOP;
+    FOREACH v_x IN ARRAY v_texts LOOP
+        CONTINUE WHEN NULLIF(btrim(v_x), '') IS NULL;
+        BEGIN
+            v_names := v_names || ARRAY(SELECT t->>1 FROM jsonb_array_elements(dag_semantic.fn_where_tokens(v_x, 'dependências')) t
+                                        WHERE t->>0 = 'id');
+        EXCEPTION WHEN OTHERS THEN
+            v_unknown := TRUE;
+        END;
+    END LOOP;
+    RETURN jsonb_build_object(
+        'metrics',  to_jsonb(v_metrics),
+        'measures', to_jsonb(ARRAY(SELECT DISTINCT x FROM unnest(v_meas) x ORDER BY 1)),
+        'models',   to_jsonb(ARRAY(SELECT DISTINCT x FROM unnest(v_models) x ORDER BY 1)),
+        'names',    to_jsonb(ARRAY(SELECT DISTINCT x FROM unnest(v_names) x WHERE x IS NOT NULL ORDER BY 1)),
+        'unknown',  v_unknown);
+END;
+$$;
+
+-- Se uma consulta com as dependências p_deps (fn_sem_deps sobre p_cat, o catálogo depois
+-- das mudanças) é afetada por alguma das mudanças p_changes ([{kind, name, old, new}];
+-- old/new: a definição normalizada antes e depois, NULL quando não havia ou saiu):
+--   métrica       a mudada está na cadeia de métricas da consulta;
+--   modelo M      (1) M é a base de uma métrica da cadeia, ou tinha ou passa a ter uma
+--                 das medidas usadas (medida removida, movida ou com outra agregação);
+--                 (2) um nome usado que não é da própria base (chega por join) é
+--                 entidade ou dimensão de M, antes ou depois (removido, mudado, novo
+--                 candidato que o torna ambíguo, join que passa a multiplicar);
+--                 (3) um nome usado que chega por join de um modelo qualquer, e M tem,
+--                 antes ou depois, uma entidade da base: M pode ser o modelo do meio do
+--                 caminho (até 2 joins), ou passar a ser um caminho novo.
+--                 Os nomes da própria base têm precedência e não dependem de outros modelos.
+--   consulta salva não afeta outras definições.
+-- Na dúvida (p_deps.unknown), afetada.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_sem_affected(p_cat JSONB, p_deps JSONB, p_changes JSONB)
+RETURNS BOOLEAN LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    c       JSONB;
+    v_names TEXT[];
+    v_ents  TEXT[];
+    v_used  TEXT[] := ARRAY(SELECT jsonb_array_elements_text(p_deps->'names'));
+    v_join  TEXT[];
+    b       TEXT;
+BEGIN
+    IF COALESCE((p_deps->>'unknown')::BOOLEAN, TRUE) THEN
+        RETURN TRUE;
+    END IF;
+    FOR c IN SELECT x FROM jsonb_array_elements(COALESCE(p_changes, '[]')) x LOOP
+        IF c->>'kind' = 'metric' THEN
+            IF p_deps->'metrics' ? (c->>'name') THEN
+                RETURN TRUE;
+            END IF;
+        ELSIF c->>'kind' = 'semantic_model' THEN
+            IF p_deps->'models' ? (c->>'name')
+               OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(p_deps->'measures') m
+                          WHERE COALESCE(c->'old'->'measures' ? m, FALSE) OR COALESCE(c->'new'->'measures' ? m, FALSE)) THEN
+                RETURN TRUE;
+            END IF;
+            v_ents := ARRAY(SELECT jsonb_object_keys(COALESCE(c->'old'->'entities', '{}'))
+                            UNION SELECT jsonb_object_keys(COALESCE(c->'new'->'entities', '{}')));
+            v_names := v_ents || ARRAY(SELECT jsonb_object_keys(COALESCE(c->'old'->'dimensions', '{}'))
+                                       UNION SELECT jsonb_object_keys(COALESCE(c->'new'->'dimensions', '{}')));
+            FOR b IN SELECT jsonb_array_elements_text(p_deps->'models') LOOP
+                v_join := ARRAY(SELECT n FROM unnest(v_used) n
+                                WHERE NOT COALESCE(p_cat->'models'->b->'entities' ? n, FALSE)
+                                  AND NOT COALESCE(p_cat->'models'->b->'dimensions' ? n, FALSE));
+                CONTINUE WHEN cardinality(v_join) = 0;
+                IF v_join && v_names THEN
+                    RETURN TRUE;
+                END IF;
+                IF EXISTS (SELECT 1 FROM jsonb_object_keys(COALESCE(p_cat->'models'->b->'entities', '{}')) e WHERE e = ANY (v_ents))
+                   AND EXISTS (SELECT 1 FROM jsonb_each(p_cat->'models') m
+                               WHERE m.key <> b AND (COALESCE(m.value->'entities', '{}') ?| v_join
+                                                     OR COALESCE(m.value->'dimensions', '{}') ?| v_join)) THEN
+                    RETURN TRUE;
+                END IF;
+            END LOOP;
+        END IF;
+    END LOOP;
+    RETURN FALSE;
+END;
+$$;
+
+-- Métricas ativas que dependem das métricas redefinidas em p_changes (derived em cadeia,
+-- em qualquer modelo), revalidadas contra o catálogo de hoje, no fim do deploy: a derived
+-- mudada junto com a entrada, no mesmo array, já vale. As próprias mudadas foram
+-- validadas no deploy delas. (Mudança de modelo: fn_validate_semantic_model.)
+CREATE OR REPLACE FUNCTION dag_semantic.fn_validate_dependents(p_changes JSONB)
+RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE
+    v_metrics JSONB := (SELECT COALESCE(jsonb_agg(c), '[]') FROM jsonb_array_elements(p_changes) c WHERE c->>'kind' = 'metric');
+    v_cat     JSONB;
+    v_n       INT := 0;
+    r         RECORD;
+BEGIN
+    IF jsonb_array_length(v_metrics) = 0 THEN
+        RETURN 0;
+    END IF;
+    v_cat := dag_semantic.fn_sem_catalog();
+    FOR r IN SELECT m.key, m.value AS spec FROM jsonb_each(v_cat->'metrics') m
+             WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_metrics) c WHERE c->>'name' = m.key)
+               AND dag_semantic.fn_sem_affected(v_cat, dag_semantic.fn_sem_deps(v_cat, ARRAY[m.key], NULL, NULL), v_metrics)
+             ORDER BY (m.value->>'type' = 'derived'), m.key
+    LOOP
+        PERFORM dag_semantic.fn_validate_metric(r.spec, v_cat);
+        v_n := v_n + 1;
+    END LOOP;
+    RETURN v_n;
+END;
+$$;
+
 -- Métrica válida sobre o catálogo p_cat: medidas existentes (ratio do mesmo modelo com o
 -- mesmo tempo de agregação), cumulative com tempo de agregação, derived sem ciclo e com
 -- expr que compila; por fim o SQL de uma consulta só com ela é gerado e passa por
@@ -1137,7 +1302,7 @@ $$;
 
 -- Modelo: tabela, expressões e tipos; entidades primary/unique unívocas nos dados e
 -- primary em um modelo só; medidas com nome único entre modelos; nenhum caminho de join
--- ambíguo; as métricas ativas continuam válidas com a definição nova.
+-- ambíguo; as métricas ativas que dependem do modelo continuam válidas com a definição nova.
 CREATE OR REPLACE FUNCTION dag_semantic.fn_validate_semantic_model(p_spec JSONB)
 RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
@@ -1150,6 +1315,7 @@ DECLARE
     v_dup    BOOLEAN;
     v_other  TEXT;
     v_catalog JSONB;
+    v_change JSONB;
 BEGIN
     FOR r IN
         SELECT 'entidade' AS what, e.key, e.value FROM jsonb_each(p_spec->'entities') e
@@ -1207,11 +1373,16 @@ BEGIN
         END IF;
     END LOOP;
 
-    -- O grafo de joins com a definição nova (sem caminho ambíguo) e todas as métricas
-    -- ativas sobre ele: um filter pode usar dimensões de modelos ligados
+    -- O grafo de joins com a definição nova (sem caminho ambíguo) e as métricas ativas
+    -- que dependem do modelo (#128): as das medidas dele, as derived sobre elas e as que
+    -- usam nomes que chegam por join dele (um filter pode usar dimensões de modelos ligados)
     v_catalog := dag_semantic.fn_sem_catalog(p_spec);
     PERFORM dag_semantic.fn_sem_check_paths(v_catalog, v_lbl);
+    v_change := jsonb_build_array(jsonb_build_object('kind', 'semantic_model', 'name', p_spec->>'name', 'new', p_spec,
+        'old', (SELECT v.spec FROM dag_semantic.semantic_versions v
+                WHERE v.kind = 'semantic_model' AND v.name = p_spec->>'name' AND v.is_active)));
     FOR r IN SELECT m.value AS spec FROM jsonb_each(v_catalog->'metrics') m
+             WHERE dag_semantic.fn_sem_affected(v_catalog, dag_semantic.fn_sem_deps(v_catalog, ARRAY[m.key], NULL, NULL), v_change)
              ORDER BY (m.value->>'type' = 'derived'), m.key
     LOOP
         PERFORM dag_semantic.fn_validate_metric(r.spec, v_catalog, p_spec->>'name');
@@ -1353,6 +1524,8 @@ DECLARE
     v_tag      TEXT;
     v_id       INT;
     v_line     TEXT;
+    v_state    TEXT := dag_semantic.fn_semantic_state();   -- engine/18
+    v_changes  JSONB := '[]';
     r          RECORD;
 BEGIN
     -- Modelos, métricas (derived depois das que usam) e, por último, consultas salvas
@@ -1414,6 +1587,7 @@ BEGIN
                      ELSE nextval(pg_get_serial_sequence('dag_semantic.semantic_versions', 'version_id')) END,
                 v_kind, v_name, v_tag, v_spec, v_hash, COALESCE(p_summary, v_diff), v_cur_id)
         RETURNING semantic_versions.version_id INTO v_id;
+        v_changes := v_changes || jsonb_build_object('kind', v_kind, 'name', v_name, 'old', v_cur_spec, 'new', v_spec);
 
         IF p_notify THEN
             RAISE NOTICE '✅ % "%" publicado como % (bump: %) — version_id %',
@@ -1425,10 +1599,12 @@ BEGIN
         bump := v_bump; suggested_version := v_tag; diff_summary := v_diff; version_id := v_id;
         RETURN NEXT;
     END LOOP;
-    -- Consultas salvas ativas continuam válidas; as materializadas acompanham (engine/17)
-    PERFORM dag_semantic.fn_saved_queries_after_deploy(p_notify);
-    -- Consultas das funções por DAG sobre as métricas do motor (engine/18)
-    PERFORM dag_semantic.fn_compile_engine_queries();
+    -- Só o que depende do que mudou (#128): as derived sobre as métricas redefinidas, as
+    -- consultas salvas (as materializadas acompanham, engine/17) e as consultas das
+    -- funções por DAG sobre as métricas do motor (engine/18)
+    PERFORM dag_semantic.fn_validate_dependents(v_changes);
+    PERFORM dag_semantic.fn_saved_queries_after_deploy(p_notify, v_changes);
+    PERFORM dag_semantic.fn_engine_queries_after_deploy(v_changes, v_state);
 END;
 $$;
 
