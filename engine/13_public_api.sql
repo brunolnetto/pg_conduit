@@ -2042,7 +2042,7 @@ COMMENT ON FUNCTION conduit.chunk_window() IS
     'Chamada de dentro de uma task com chunk_config method "range": janela semiaberta [início, fim) '
     'do chunk corrente no dia da run. Fora de um chunk range: o dia inteiro de conduit.run_date().';
 COMMENT ON FUNCTION conduit.mermaid(TEXT, INT) IS
-    'Diagrama Mermaid (flowchart) do DAG; version_id renderiza uma versão histórica.';
+    'Diagrama Mermaid (flowchart) do DAG; version_id renderiza uma versão histórica. Cada task com execução recebe a classe do seu rótulo de saúde (conduit.health): health_ok, health_warn, health_critical ou health_calibrating.';
 COMMENT ON FUNCTION conduit.diff_versions(INT, INT) IS
     'Diferenças entre duas versões de um DAG: tasks adicionadas, removidas e alteradas.';
 COMMENT ON FUNCTION conduit.run_profile(TEXT, DATE) IS
