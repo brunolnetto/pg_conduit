@@ -80,7 +80,8 @@ Native PostgreSQL DAG orchestration engine (Airflow/dbt-like) built entirely in 
 │   ├── 13_public_api.sql       # pg_conduit schema: the public, documented API
 │   ├── 14_data_contracts.sql   # Data contracts: deploy checks, gate tasks, results
 │   ├── 15_node_ids.sql         # Multi-primary: interleaved sequences (configure_node)
-│   └── 16_semantic_layer.sql   # Semantic layer: semantic models, metrics, versioned deploy, metric queries
+│   ├── 16_semantic_layer.sql   # Semantic layer: semantic models, metrics, versioned deploy, metric queries
+│   └── 99_finalize.sql         # Always last: steps that need the whole engine (re-applies configure_node)
 ├── examples/                   # Three domains, several DAGs each — see examples/README.md
 │   ├── <domain>/
 │   │   ├── setup.sql           # Raw data: the source system's schema + seed (the only input)

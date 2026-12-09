@@ -1295,15 +1295,3 @@ COMMENT ON VIEW conduit.semantic_models IS
     'Camada semântica: modelos semânticos ativos.';
 COMMENT ON VIEW conduit.semantic_metrics IS
     'Camada semântica: métricas ativas, com o modelo de cada uma.';
-
--- Multi-primário (#101): a sequência de semantic_versions entra no intercalamento
--- (15_node_ids o reaplica no fim da reinstalação, mas este módulo vem depois)
-DO $$
-DECLARE
-    c RECORD;
-BEGIN
-    SELECT * INTO c FROM dag_engine.node_config;
-    IF FOUND THEN
-        PERFORM dag_engine.fn_apply_node_config(c.node_index, c.node_count);
-    END IF;
-END $$;
