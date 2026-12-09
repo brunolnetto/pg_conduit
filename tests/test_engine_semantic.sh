@@ -10,8 +10,8 @@
 #   - as consultas das funções por DAG são compiladas no deploy e filtram o DAG antes de
 #     agregar (dag_name IN em cada ramo);
 #   - redefinir uma métrica do motor (numa transação desfeita no fim) muda o resultado de
-#     todas as funções que a usam: task_performance, version_impact, reliability, dora
-#     e o diagnose que as reúne;
+#     todas as funções que a usam: task_performance, version_impact, reliability, dora,
+#     health (#125) e o diagnose que as reúne;
 #   - ciclo de vida (#127): uma redefinição que mudaria o tipo de uma coluna declarada por
 #     uma função por DAG é recusada; um item engine_* que saiu do spec é desativado na
 #     carga do motor, com as métricas e consultas salvas do usuário que dependiam dele
@@ -72,8 +72,9 @@ expect_value "a definição gravada é a do motor (fn_engine_semantic_spec)" "0"
     "SELECT count(*) FROM jsonb_array_elements(dag_semantic.fn_engine_semantic_spec()) e
      WHERE NOT EXISTS (SELECT 1 FROM dag_semantic.semantic_versions v WHERE v.is_active AND v.name = e->>'name'
                          AND v.spec = dag_semantic.fn_normalize_semantic(e))"
+# #125: mais a consulta de conduit.health
 expect_true "as consultas das funções por DAG estão compiladas para as versões ativas" \
-    "SELECT count(*) = 7 AND bool_and(catalog_state = dag_semantic.fn_semantic_state() AND sql IS NOT NULL)
+    "SELECT count(*) = 8 AND bool_and(catalog_state = dag_semantic.fn_semantic_state() AND sql IS NOT NULL)
      FROM dag_semantic.engine_queries"
 expect_value "toda métrica das consultas é uma métrica engine_* ativa" "" \
     "SELECT string_agg(m, ',') FROM dag_semantic.engine_queries q, unnest(q.metrics) m
@@ -141,7 +142,7 @@ expect_ok "modelo do usuário ligado ao motor pela entidade engine_run (foreign)
 expect_value "dimensões do cubo de run pelo join (status da run)" "FAILED:10,SUCCESS:50" \
     "SELECT string_agg(s || ':' || v, ',' ORDER BY s) FROM conduit.metrics_rows(ARRAY['es_custo_total'], ARRAY['run_status'])
          AS m(s TEXT, v NUMERIC)"
-expect_value "o deploy do usuário recompila as consultas do motor (versões ativas mudaram)" "7" \
+expect_value "o deploy do usuário recompila as consultas do motor (versões ativas mudaram)" "8" \
     "SELECT count(*) FROM dag_semantic.engine_queries WHERE catalog_state = dag_semantic.fn_semantic_state()"
 
 # ------------------------------------------------------------------------------
@@ -184,6 +185,7 @@ SELECT f, (SELECT array_agg(x::TEXT) FROM (SELECT conduit.task_performance('es_m
 UNION ALL SELECT 'version_impact', (SELECT array_agg(x::TEXT) FROM (SELECT conduit.version_impact('es_orq') x) s)
 UNION ALL SELECT 'reliability', (SELECT array_agg(x::TEXT) FROM (SELECT conduit.reliability('es_orq') x) s)
 UNION ALL SELECT 'dora', (SELECT array_agg(x::TEXT) FROM (SELECT conduit.dora('es_orq', '2000-01-01', '2100-01-01') x) s)
+UNION ALL SELECT 'health', (SELECT array_agg(x::TEXT) FROM (SELECT conduit.health('es_orq') x) s)   -- #125
 UNION ALL SELECT 'diagnose', ARRAY[(conduit.diagnose('es_orq') - 'generated_at' - 'node')::TEXT];
 SELECT count(*) FROM dag_semantic.fn_deploy_semantic(jsonb_build_array(
     conduit.metric('engine_task_ok_runs', measure => 'engine_task_runs_ok', filter => 'run_type = ''BACKFILL'''),
@@ -200,6 +202,7 @@ WHERE a.r IS DISTINCT FROM CASE a.f
     WHEN 'version_impact'   THEN (SELECT array_agg(x::TEXT) FROM (SELECT conduit.version_impact('es_orq') x) s)
     WHEN 'reliability'      THEN (SELECT array_agg(x::TEXT) FROM (SELECT conduit.reliability('es_orq') x) s)
     WHEN 'dora'             THEN (SELECT array_agg(x::TEXT) FROM (SELECT conduit.dora('es_orq', '2000-01-01', '2100-01-01') x) s)
+    WHEN 'health'           THEN (SELECT array_agg(x::TEXT) FROM (SELECT conduit.health('es_orq') x) s)
     ELSE ARRAY[(conduit.diagnose('es_orq') - 'generated_at' - 'node')::TEXT] END;
 SELECT 'meia:' || string_agg(DISTINCT (r.success_rate = round(50.0 * r.ok_runs / r.total_runs, 2))::TEXT, ',')
 FROM conduit.reliability('es_orq') r;
@@ -208,16 +211,16 @@ SELECT 'deploys:' || deployments FROM conduit.dora('es_main', '2000-01-01', '210
 ROLLBACK;
 SQL
 )
-grep -q "^mudou:diagnose,dora,reliability,task_performance,version_impact$" <<<"$OUT" \
-    && pass "task_performance, version_impact, reliability, dora e diagnose mudam" \
-    || fail "task_performance, version_impact, reliability, dora e diagnose mudam" "$OUT"
+grep -q "^mudou:diagnose,dora,health,reliability,task_performance,version_impact$" <<<"$OUT" \
+    && pass "task_performance, version_impact, reliability, dora, health e diagnose mudam" \
+    || fail "task_performance, version_impact, reliability, dora, health e diagnose mudam" "$OUT"
 grep -q "^meia:true$" <<<"$OUT" && pass "reliability: a taxa de sucesso segue a métrica redefinida (semanas e meses)" \
     || fail "reliability: a taxa de sucesso segue a métrica redefinida (semanas e meses)" "$OUT"
 grep -q "^runs0:true$" <<<"$OUT" && pass "task_performance: runs segue a métrica redefinida" \
     || fail "task_performance: runs segue a métrica redefinida" "$OUT"
 grep -q "^deploys:1$" <<<"$OUT" && pass "dora: deployments segue o filtro novo da métrica" \
     || fail "dora: deployments segue o filtro novo da métrica" "$OUT"
-expect_value "desfeita a transação, as métricas e as consultas voltam" "0|7" \
+expect_value "desfeita a transação, as métricas e as consultas voltam" "0|8" \
     "SELECT (SELECT count(*) FROM dag_semantic.semantic_versions WHERE change_summary = 'teste #98') || '|'
             || (SELECT count(*) FROM dag_semantic.engine_queries WHERE catalog_state = dag_semantic.fn_semantic_state())"
 expect_value "e as funções voltam ao resultado original" "2" \

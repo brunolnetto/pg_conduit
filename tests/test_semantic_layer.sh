@@ -351,5 +351,60 @@ expect_error "where: parêntese não fechado é recusado" 'where: esperava \)' \
 expect_value "where: aspas dentro do literal são só texto" "[]" \
     "SELECT conduit.metrics(ARRAY['st_revenue'], ARRAY['channel'], 'channel = ''x'''' OR 1=1 --''')"
 
+# ------------------------------------------------------------------------------
+section "Agregado de desvio padrão: stddev (amostral) e stddev_pop (#125)"
+# Modelo próprio sobre os mesmos pedidos; $1 = agg de amount_sd
+stats_model() {
+    echo "conduit.semantic_model('st_order_stats', 'st.orders',
+        dimensions => '{\"ordered_at\": {\"type\": \"time\"}, \"order_id\": {}, \"status\": {}}',
+        measures   => '{\"amount_sd\": {\"agg\": \"${1:-stddev}\", \"expr\": \"amount\"},
+                        \"amount_sd_pop\": {\"agg\": \"stddev_pop\", \"expr\": \"amount\"},
+                        \"amount_avg\": {\"agg\": \"avg\", \"expr\": \"amount\"}}')"
+}
+expect_error "stddev exige uma expressão numérica" 'medida "s": stddev exige uma expressão numérica \(é text\)' \
+    "CALL conduit.deploy_semantic(conduit.semantic_model('st_bad', 'st.orders',
+        measures => '{\"s\": {\"agg\": \"stddev\", \"expr\": \"status\"}}'))"
+expect_error "stddev_pop também (timestamp)" 'medida "s": stddev_pop exige uma expressão numérica \(é timestamp' \
+    "CALL conduit.deploy_semantic(conduit.semantic_model('st_bad', 'st.orders',
+        measures => '{\"s\": {\"agg\": \"stddev_pop\", \"expr\": \"ordered_at\"}}'))"
+expect_error "stddev não aceita p" 'medida "s": "p" só vale para percentile' \
+    "CALL conduit.deploy_semantic(conduit.semantic_model('st_bad', 'st.orders',
+        measures => '{\"s\": {\"agg\": \"stddev\", \"p\": 0.5, \"expr\": \"amount\"}}'))"
+expect_ok "modelo com stddev e stddev_pop; métricas simple, cumulative e derived sobre elas" \
+    "CALL conduit.deploy_semantic(jsonb_build_array($(stats_model),
+        conduit.metric('st_amount_sd', measure => 'amount_sd'),
+        conduit.metric('st_amount_sd_pop', measure => 'amount_sd_pop'),
+        conduit.metric('st_amount_sd_7d', type => 'cumulative', measure => 'amount_sd', \"window\" => '7 days'),
+        conduit.metric('st_amount_avg', measure => 'amount_avg'),
+        conduit.metric('st_amount_cv', type => 'derived', expr => 'sd / nullif(m, 0)',
+                       metrics => '[{\"name\": \"st_amount_sd\", \"alias\": \"sd\"}, {\"name\": \"st_amount_avg\", \"alias\": \"m\"}]')))"
+same "stddev = stddev_samp e stddev_pop, por status e mês" \
+    "SELECT date_trunc('month', ordered_at)::DATE, status, stddev_samp(amount)::NUMERIC, stddev_pop(amount)::NUMERIC
+     FROM st.orders GROUP BY 1, 2" \
+    "SELECT * FROM conduit.metrics_rows(ARRAY['st_amount_sd', 'st_amount_sd_pop'], ARRAY['metric_time', 'status'], NULL, 'month')
+         AS r(t DATE, s TEXT, sd NUMERIC, pop NUMERIC)"
+expect_value "uma linha: stddev NULL e stddev_pop 0 (como no PostgreSQL)" "NULL|0" \
+    "SELECT COALESCE(sd::TEXT, 'NULL') || '|' || round(pop, 6)::TEXT
+     FROM conduit.metrics_rows(ARRAY['st_amount_sd', 'st_amount_sd_pop'], NULL, 'order_id = 7') AS r(sd NUMERIC, pop NUMERIC)"
+expect_value "nenhuma linha: NULL nos dois" "NULL|NULL" \
+    "SELECT COALESCE(sd::TEXT, 'NULL') || '|' || COALESCE(pop::TEXT, 'NULL')
+     FROM conduit.metrics_rows(ARRAY['st_amount_sd', 'st_amount_sd_pop'], NULL, 'order_id = -1') AS r(sd NUMERIC, pop NUMERIC)"
+same "cumulative: o desvio das linhas da janela de 7 dias (não um acumulado dos desvios diários)" \
+    "SELECT d::DATE, x.sd FROM generate_series(DATE '2024-01-01', DATE '2024-02-08', INTERVAL '1 day') d,
+         LATERAL (SELECT stddev_samp(amount)::NUMERIC AS sd, count(*) AS n FROM st.orders
+                  WHERE ordered_at >= d + INTERVAL '1 day' - INTERVAL '7 days' AND ordered_at < d + INTERVAL '1 day') x
+     WHERE x.n > 0" \
+    "SELECT * FROM conduit.metrics_rows(ARRAY['st_amount_sd_7d'], ARRAY['metric_time']) AS r(t DATE, sd NUMERIC)"
+same "derived sobre stddev: coeficiente de variação por status" \
+    "SELECT status, stddev_samp(amount)::NUMERIC / nullif(avg(amount), 0) FROM st.orders GROUP BY 1" \
+    "SELECT * FROM conduit.metrics_rows(ARRAY['st_amount_cv'], ARRAY['status']) AS r(s TEXT, cv NUMERIC)"
+expect_ok "trocar stddev por stddev_pop" "CALL conduit.deploy_semantic($(stats_model stddev_pop))"
+expect_value "mudar o agg é MINOR, como nos demais agregados" "v1.0.0,v1.1.0" "$(model_versions st_order_stats)"
+expect_match "o resumo diz o agg antigo e o novo" '\[MINOR\] \[CHANGED\] medida amount_sd: agg: stddev → stddev_pop' \
+    "SELECT change_summary FROM conduit.semantic_versions WHERE name = 'st_order_stats' AND version = 'v1.1.0'"
+same "st_amount_sd agora é populacional" \
+    "SELECT status, stddev_pop(amount)::NUMERIC FROM st.orders GROUP BY 1" \
+    "SELECT * FROM conduit.metrics_rows(ARRAY['st_amount_sd'], ARRAY['status']) AS r(s TEXT, sd NUMERIC)"
+
 cleanup
 finish
