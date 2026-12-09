@@ -666,13 +666,219 @@ BEGIN
 END;
 $$;
 
--- Partes da telemetria que não dependem de uma run: arestas de dependência e views gold
--- materializadas. Chamada por proc_run_medallion (runs não-BACKFILL)
+-- Partes da telemetria que não dependem de uma run: arestas de dependência, views gold
+-- materializadas e a carga incremental do cubo de ocupação. Chamada por proc_run_medallion (runs não-BACKFILL)
 -- e uma vez no fim de proc_catchup.
 CREATE OR REPLACE PROCEDURE dag_medallion.proc_refresh_global_telemetry()
 LANGUAGE plpgsql AS $$
 BEGIN
     CALL dag_medallion.proc_populate_dim_dependency_edge();       -- dim_dependency_edge Silver
     CALL dag_medallion.proc_refresh_gold_views();                -- refresh das mat views gold
+    CALL dag_medallion.proc_upsert_occupancy_cube();             -- cubo de ocupação (#94): só os minutos novos
+END;
+$$;
+
+-- ============================================================
+-- GOLD: gold_occupancy_cube — o cubo de ocupação (#94, parte da #67)
+-- ============================================================
+-- Snapshot periódico: uma linha por minuto × DAG com atividade, reconstruída das
+-- transições de estado (dag_engine.state_transitions). Para dimensionar workers e
+-- janelas de agendamento.
+--
+--   rodando: a task entre a entrada em RUNNING e a saída (ainda RUNNING: até o fim da
+--            janela carregada; a run encerrada fecha o que ficou aberto);
+--   na fila: PENDING e pronta para despachar: as dependências já em SUCCESS e, num
+--            retry, passado o atraso (retry_delay_seconds × (tentativa + 1), como em
+--            fn_task_failed). A espera por dependência ou pelo atraso não é fila.
+--
+-- Medidas por minuto: segundos-task rodando e na fila (a média é segundos / 60), pico
+-- de cada uma, tempo com fila, e tempo com fila sem slot livre (todas as tasks rodando
+-- no cluster, de qualquer DAG, ocupam os worker_slots). Os slots vêm do GUC
+-- dag_engine.worker_slots; sem ele, max_connections - superuser_reserved_connections (o
+-- motor não limita o paralelismo: cada task é uma sessão dblink). O valor do momento da
+-- carga fica na linha. Minuto sem atividade não é gravado: conduit.occupancy o mostra
+-- com zero.
+--
+-- Carga incremental no refresh global (proc_refresh_global_telemetry): da marca d'água
+-- até o último minuto fechado, com um minuto de folga para transações que ainda não
+-- fizeram commit. A tabela é LOGGED; as transições são UNLOGGED e somem com a run em
+-- clear_run, por isso clear_run carrega os minutos fechados antes de limpar, e a
+-- ocupação passada fica (os workers estiveram ocupados). reset_dag apaga a do DAG.
+CREATE TABLE IF NOT EXISTS dag_medallion.gold_occupancy_cube (
+    bucket_start         TIMESTAMP    NOT NULL,   -- início do minuto
+    dag_name             VARCHAR(100) NOT NULL,
+    running_task_seconds NUMERIC      NOT NULL,   -- soma, sobre as tasks, do tempo rodando no minuto
+    running_peak         INT          NOT NULL,
+    queued_task_seconds  NUMERIC      NOT NULL,
+    queued_peak          INT          NOT NULL,
+    queued_seconds       NUMERIC      NOT NULL,   -- tempo do minuto com fila
+    saturated_seconds    NUMERIC      NOT NULL,   -- tempo do minuto com fila e sem slot livre
+    worker_slots         INT          NOT NULL,
+    occupancy_pct        NUMERIC,                 -- 100 × média rodando / worker_slots
+    loaded_at            TIMESTAMP DEFAULT clock_timestamp(),
+    PRIMARY KEY (dag_name, bucket_start)
+);
+CREATE INDEX IF NOT EXISTS idx_gold_occupancy_cube_bucket ON dag_medallion.gold_occupancy_cube (bucket_start);
+
+-- Até onde a carga incremental já foi (uma linha, criada na primeira carga)
+CREATE TABLE IF NOT EXISTS dag_medallion.gold_occupancy_watermark (
+    id           BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+    loaded_until TIMESTAMP NOT NULL,
+    updated_at   TIMESTAMP DEFAULT clock_timestamp()
+);
+
+-- Slots de worker para a ocupação: GUC dag_engine.worker_slots ou o limite de conexões
+CREATE OR REPLACE FUNCTION dag_medallion.fn_worker_slots()
+RETURNS INT LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN GREATEST(COALESCE(NULLIF(current_setting('dag_engine.worker_slots', true), '')::INT,
+                             current_setting('max_connections')::INT
+                             - current_setting('superuser_reserved_connections')::INT), 1);
+END;
+$$;
+
+-- Grava os minutos de [p_from, p_to) (alinhados ao minuto) a partir das transições que
+-- existem: apaga os da janela e regrava, então é idempotente.
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_load_occupancy_window(p_from TIMESTAMP, p_to TIMESTAMP)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_slots INT := dag_medallion.fn_worker_slots();
+BEGIN
+    DELETE FROM dag_medallion.gold_occupancy_cube WHERE bucket_start >= p_from AND bucket_start < p_to;
+
+    INSERT INTO dag_medallion.gold_occupancy_cube (
+        bucket_start, dag_name, running_task_seconds, running_peak, queued_task_seconds, queued_peak,
+        queued_seconds, saturated_seconds, worker_slots, occupancy_pct
+    )
+    WITH runs AS (
+        SELECT r.run_id, r.dag_name, r.end_ts FROM dag_engine.dag_runs r
+        WHERE r.start_ts < p_to AND (r.end_ts IS NULL OR r.end_ts > p_from)
+    ),
+    tr AS (
+        SELECT st.run_id, r.dag_name, r.end_ts AS run_end, st.task_name, st.old_state, st.new_state,
+               st.attempt, st.error_text, st.transition_ts AS ts,
+               lead(st.transition_ts) OVER (PARTITION BY st.run_id, st.task_name
+                                            ORDER BY st.transition_ts, st.transition_id) AS next_ts
+        FROM runs r
+        JOIN dag_engine.state_transitions st ON st.run_id = r.run_id AND st.task_name IS NOT NULL
+        WHERE st.transition_ts < p_to
+    ),
+    ok AS (   -- quando cada task terminou em SUCCESS (libera as dependentes)
+        SELECT run_id, task_name, min(ts) AS ok_ts FROM tr WHERE new_state = 'SUCCESS' GROUP BY run_id, task_name
+    ),
+    seg AS (
+        SELECT tr.dag_name, TRUE AS is_running, tr.ts AS s,
+               LEAST(COALESCE(tr.next_ts, p_to), COALESCE(tr.run_end, p_to), p_to) AS e
+        FROM tr WHERE tr.new_state = 'RUNNING'
+        UNION ALL
+        SELECT tr.dag_name, FALSE,
+               CASE WHEN tr.old_state = 'RUNNING' AND COALESCE(tr.error_text, '') NOT LIKE 'Failover | %'
+                    -- retry: pronta depois do atraso (fn_task_failed)
+                    THEN tr.ts + COALESCE(ti.retry_delay_seconds, 5) * (COALESCE(tr.attempt, 1) + 1) * INTERVAL '1 second'
+                    WHEN COALESCE(d.blocked, FALSE) THEN NULL
+                    ELSE GREATEST(tr.ts, d.ready) END,
+               LEAST(COALESCE(tr.next_ts, p_to), COALESCE(tr.run_end, p_to), p_to)
+        FROM tr
+        LEFT JOIN dag_engine.task_instances ti ON ti.run_id = tr.run_id AND ti.task_name = tr.task_name
+        LEFT JOIN LATERAL (
+            SELECT bool_or(ok.ok_ts IS NULL) AS blocked, max(ok.ok_ts) AS ready
+            FROM unnest(ti.dependencies) dep
+            LEFT JOIN ok ON ok.run_id = tr.run_id AND ok.task_name = dep) d ON TRUE
+        WHERE tr.new_state = 'PENDING'
+    ),
+    segc AS (   -- recortado à janela
+        SELECT dag_name, is_running, GREATEST(s, p_from) AS s, e FROM seg
+        WHERE s IS NOT NULL AND GREATEST(s, p_from) < e
+    ),
+    ev AS (
+        SELECT dag_name, s AS ts, is_running::INT AS dr, (NOT is_running)::INT AS dq FROM segc
+        UNION ALL
+        SELECT dag_name, e, -is_running::INT, -(NOT is_running)::INT FROM segc
+    ),
+    -- Pontos de quebra: todo evento de qualquer DAG (o slot livre é do cluster) e as
+    -- viradas de minuto dentro dos trechos com atividade
+    brk AS (
+        SELECT ts FROM ev
+        UNION
+        SELECT generate_series(date_trunc('minute', s), e, INTERVAL '1 minute') FROM segc
+    ),
+    pts AS (
+        SELECT x.dag_name, x.ts, sum(x.dr) AS dr, sum(x.dq) AS dq
+        FROM (SELECT dag_name, ts, dr, dq FROM ev
+              UNION ALL
+              SELECT d.dag_name, b.ts, 0, 0 FROM (SELECT DISTINCT dag_name FROM segc) d CROSS JOIN brk b) x
+        GROUP BY x.dag_name, x.ts
+    ),
+    lvl AS (   -- nível de cada DAG em [ts, ts_next)
+        SELECT dag_name, ts, lead(ts) OVER w AS ts_next,
+               sum(dr) OVER w AS running, sum(dq) OVER w AS queued
+        FROM pts WINDOW w AS (PARTITION BY dag_name ORDER BY ts)
+    ),
+    piece AS (
+        SELECT l.dag_name, date_trunc('minute', l.ts) AS bucket_start, l.running, l.queued,
+               sum(l.running) OVER (PARTITION BY l.ts) AS cluster_running,
+               EXTRACT(EPOCH FROM l.ts_next - l.ts) AS secs
+        FROM lvl l
+        WHERE l.ts_next IS NOT NULL AND l.ts_next > l.ts AND l.ts >= p_from AND l.ts < p_to
+    )
+    SELECT bucket_start, dag_name,
+           round(sum(running * secs), 3),
+           max(running),
+           round(sum(queued * secs), 3),
+           max(queued),
+           round(COALESCE(sum(secs) FILTER (WHERE queued > 0), 0), 3),
+           round(COALESCE(sum(secs) FILTER (WHERE queued > 0 AND cluster_running >= v_slots), 0), 3),
+           v_slots,
+           round(100 * sum(running * secs) / (60 * v_slots), 2)
+    FROM piece
+    GROUP BY bucket_start, dag_name
+    HAVING max(running) > 0 OR max(queued) > 0;
+END;
+$$;
+
+-- Carga do cubo de ocupação. Sem argumentos (refresh global): incremental, da marca
+-- d'água até o último minuto fechado, menos um minuto de folga; só os intervalos novos.
+-- Com p_from e p_to: reprocessa essa janela (com as transições que ainda existem) sem
+-- mexer na marca d'água. O tempo ocioso (sem run) é pulado; o resto, de hora em hora.
+CREATE OR REPLACE PROCEDURE dag_medallion.proc_upsert_occupancy_cube(p_from TIMESTAMP DEFAULT NULL, p_to TIMESTAMP DEFAULT NULL)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_from        TIMESTAMP;
+    v_to          TIMESTAMP;
+    v_next        TIMESTAMP;
+    v_incremental BOOLEAN := p_from IS NULL AND p_to IS NULL;
+BEGIN
+    IF v_incremental THEN
+        v_to := date_trunc('minute', clock_timestamp()) - INTERVAL '1 minute';
+        IF NOT EXISTS (SELECT 1 FROM dag_medallion.gold_occupancy_watermark) THEN
+            INSERT INTO dag_medallion.gold_occupancy_watermark (loaded_until)
+            SELECT COALESCE(LEAST(date_trunc('minute', min(transition_ts)), v_to), v_to)
+            FROM dag_engine.state_transitions
+            ON CONFLICT (id) DO NOTHING;
+        END IF;
+        -- serializa cargas concorrentes (DAGs que terminam juntos)
+        SELECT loaded_until INTO v_from FROM dag_medallion.gold_occupancy_watermark FOR UPDATE;
+        IF v_from >= v_to THEN RETURN; END IF;
+    ELSE
+        IF p_from IS NULL OR p_to IS NULL OR p_to <= p_from THEN
+            RAISE EXCEPTION 'Janela inválida: informe início e fim posterior ao início (veio % a %)', p_from, p_to;
+        END IF;
+        v_from := date_trunc('minute', p_from);
+        v_to   := date_trunc('minute', p_to);
+        DELETE FROM dag_medallion.gold_occupancy_cube WHERE bucket_start >= v_from AND bucket_start < v_to;
+    END IF;
+
+    WHILE v_from < v_to LOOP
+        SELECT min(GREATEST(r.start_ts, v_from)) INTO v_next FROM dag_engine.dag_runs r
+        WHERE r.start_ts < v_to AND (r.end_ts IS NULL OR r.end_ts > v_from);
+        EXIT WHEN v_next IS NULL;
+        v_from := date_trunc('minute', v_next);
+        CALL dag_medallion.proc_load_occupancy_window(v_from, LEAST(v_from + INTERVAL '1 hour', v_to));
+        v_from := LEAST(v_from + INTERVAL '1 hour', v_to);
+    END LOOP;
+
+    IF v_incremental THEN
+        UPDATE dag_medallion.gold_occupancy_watermark SET loaded_until = v_to, updated_at = clock_timestamp();
+    END IF;
 END;
 $$;

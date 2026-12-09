@@ -1653,6 +1653,64 @@ BEGIN
 END;
 $$;
 
+-- Cubo de ocupação (#94): argumentos de conduit.occupancy. Devolve o grão em segundos.
+CREATE OR REPLACE FUNCTION dag_engine.fn_occupancy_grain(p_from TIMESTAMP, p_to TIMESTAMP, p_grain INTERVAL)
+RETURNS NUMERIC LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_secs NUMERIC := EXTRACT(EPOCH FROM p_grain);
+BEGIN
+    IF p_from IS NULL OR p_to IS NULL OR p_to <= p_from THEN
+        RAISE EXCEPTION 'Janela inválida: to_ts (%) deve ser posterior a from_ts (%)', p_to, p_from;
+    END IF;
+    IF p_grain IS NULL OR v_secs < 60 OR v_secs % 60 <> 0
+       OR EXTRACT(MONTH FROM p_grain) <> 0 OR EXTRACT(YEAR FROM p_grain) <> 0 THEN
+        RAISE EXCEPTION 'grain inválido (%): use um múltiplo de 1 minuto, sem meses nem anos', p_grain
+            USING HINT = 'Ex.: ''1 minute'', ''15 minutes'', ''1 hour'', ''1 day''.';
+    END IF;
+    IF EXTRACT(EPOCH FROM p_to - p_from) / v_secs > 100000 THEN
+        RAISE EXCEPTION 'Janela com mais de 100000 intervalos de %: aumente o grain ou encurte a janela', p_grain;
+    END IF;
+    RETURN v_secs;
+END;
+$$;
+
+-- Ocupação do DAG e dos DAGs que ele dispara (dag_medallion.gold_occupancy_cube), por
+-- intervalo do grão (alinhado a 2000-01-01 00:00; o primeiro contém from_ts) até to_ts.
+-- Intervalo sem atividade aparece com zero. Médias: segundos-task / duração do intervalo;
+-- picos: o maior do intervalo; tempos com fila e sem slot livre: somados.
+CREATE OR REPLACE FUNCTION conduit.occupancy(dag_name TEXT, from_ts TIMESTAMP, to_ts TIMESTAMP,
+                                             grain INTERVAL DEFAULT INTERVAL '1 minute')
+RETURNS TABLE (dag_name TEXT, bucket_start TIMESTAMP, bucket_end TIMESTAMP,
+               running_avg NUMERIC, running_peak INT, queued_avg NUMERIC, queued_peak INT,
+               worker_slots INT, occupancy_pct NUMERIC, queued_seconds NUMERIC, saturated_seconds NUMERIC)
+LANGUAGE sql STABLE AS $$
+    WITH g AS (   -- valida os argumentos; o passo vem daqui, então é avaliado antes da série
+        SELECT s.secs, make_interval(secs => s.secs) AS step
+        FROM (SELECT dag_engine.fn_occupancy_grain(occupancy.from_ts, occupancy.to_ts, occupancy.grain) AS secs) s
+    ),
+    fam AS (SELECT f.dag_name, f.depth FROM dag_engine.fn_dag_family(occupancy.dag_name) f),
+    b AS (
+        SELECT bs AS bucket_start, bs + g.step AS bucket_end, g.secs
+        FROM g, generate_series(date_bin(g.step, occupancy.from_ts, TIMESTAMP '2000-01-01'),
+                                occupancy.to_ts - INTERVAL '1 microsecond', g.step) bs
+    )
+    SELECT fam.dag_name::TEXT, b.bucket_start, b.bucket_end,
+           round(COALESCE(sum(c.running_task_seconds), 0) / b.secs, 3),
+           COALESCE(max(c.running_peak), 0),
+           round(COALESCE(sum(c.queued_task_seconds), 0) / b.secs, 3),
+           COALESCE(max(c.queued_peak), 0),
+           max(c.worker_slots),
+           round(100 * COALESCE(sum(c.running_task_seconds / c.worker_slots), 0) / b.secs, 2),
+           COALESCE(sum(c.queued_seconds), 0),
+           COALESCE(sum(c.saturated_seconds), 0)
+    FROM fam CROSS JOIN b
+    LEFT JOIN dag_medallion.gold_occupancy_cube c
+           ON c.dag_name = fam.dag_name
+          AND c.bucket_start >= b.bucket_start AND c.bucket_start < b.bucket_end
+    GROUP BY fam.dag_name, fam.depth, b.bucket_start, b.bucket_end, b.secs
+    ORDER BY b.bucket_start, fam.depth, fam.dag_name;
+$$;
+
 -- ------------------------------------------------------------------------------
 -- Documentação (\dn+, \df+, \dv+ e ferramentas de catálogo leem estes comentários)
 -- ------------------------------------------------------------------------------
@@ -1796,6 +1854,11 @@ COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
 COMMENT ON FUNCTION conduit.report(TEXT) IS
     'Resumo de plantão da última run do DAG e dos DAGs que ele dispara: status, falhas, retries, '
     'breaches de SLA e anomalias (dag_semantic.rpt_oncall_handoff).';
+COMMENT ON FUNCTION conduit.occupancy(TEXT, TIMESTAMP, TIMESTAMP, INTERVAL) IS
+    'Cubo de ocupação do DAG e dos DAGs que ele dispara, por intervalo do grain (padrão 1 minuto, múltiplo de '
+    '1 minuto): tasks rodando e na fila (média e pico), ocupação dos worker_slots, tempo com fila e tempo com fila '
+    'sem slot livre. Intervalo sem atividade aparece com zero. Lê dag_medallion.gold_occupancy_cube, carregado no '
+    'refresh global (só os minutos novos).';
 -- ------------------------------------------------------------------------------
 -- Camada das tabelas (#68): a camada de uma task no Mermaid é a da tabela que ela
 -- escreve. Propriedade da tabela, não do DAG (uma tabela Bronze serve a vários DAGs).
