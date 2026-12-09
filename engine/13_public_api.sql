@@ -34,6 +34,35 @@ BEGIN
 END;
 $$;
 
+-- O estado transitório (task_instances & cia.) pode ser lido neste nó? Não numa réplica
+-- com as tabelas UNLOGGED (conduit.set_unlogged_state): o PostgreSQL recusa no
+-- planejamento qualquer consulta que as referencie durante a recuperação. As consultas da
+-- telemetria semântica usam então a forma durável, só com os cubos (#133).
+-- dag_engine.test_as_replica = on simula a réplica (testes).
+CREATE OR REPLACE FUNCTION dag_engine.fn_live_state_readable()
+RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN NOT ((pg_is_in_recovery() OR current_setting('dag_engine.test_as_replica', true) IS NOT DISTINCT FROM 'on')
+                AND (SELECT c.relpersistence FROM pg_class c WHERE c.oid = 'dag_engine.task_instances'::regclass) = 'u');
+END;
+$$;
+COMMENT ON FUNCTION dag_engine.fn_live_state_readable() IS
+    'Falso numa réplica com o estado transitório UNLOGGED: as consultas da telemetria semântica leem só os cubos (#133).';
+
+-- Aviso das funções que, nessa réplica, respondem só com o que já está nos cubos (#133)
+CREATE OR REPLACE FUNCTION dag_engine.fn_notice_cube_only(p_routine TEXT)
+RETURNS VOID LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF NOT dag_engine.fn_live_state_readable() THEN
+        RAISE NOTICE '%: réplica com o estado transitório UNLOGGED; só as runs já carregadas no cubo de execução '
+                     '(as em andamento ficam de fora)', p_routine
+            USING HINT = 'Consulte o primário para incluir as runs em andamento.';
+    END IF;
+END;
+$$;
+COMMENT ON FUNCTION dag_engine.fn_notice_cube_only(TEXT) IS
+    'NOTICE de resultado parcial (só os cubos) numa réplica com o estado transitório UNLOGGED (#133).';
+
 -- Nó de controle (#102, multi-primário #76): num cluster em que todo nó aceita escrita,
 -- o deploy (números de versão), a configuração global (camadas, executores, remotos) e
 -- os jobs do pg_cron (runs agendadas, dag_alert_check, dag_recover_runs) ficam num nó
@@ -1309,7 +1338,11 @@ LANGUAGE sql STABLE AS $$
            round((percentile_cont(0.5) WITHIN GROUP (ORDER BY r.duration_ms))::NUMERIC, 1)
     FROM dag_engine.fn_dag_family(version_performance.dag_name) f
     JOIN conduit.versions v ON v.dag_name = f.dag_name AND f.depth = 0
-    LEFT JOIN conduit.runs r ON r.dag_name = v.dag_name AND r.version = v.version
+    -- dag_runs, não conduit.runs: a contagem de tasks dela lê task_instances, que uma
+    -- réplica com o estado transitório UNLOGGED não lê (#133)
+    LEFT JOIN (SELECT r.run_id, r.dag_name, r.version_id, r.status,
+                      ROUND(EXTRACT(EPOCH FROM (r.end_ts - r.start_ts)) * 1000)::BIGINT AS duration_ms
+               FROM dag_engine.dag_runs r) r ON r.dag_name = v.dag_name AND r.version_id = v.version_id
     GROUP BY v.dag_name, v.version_id, v.version, v.is_active, v.deployed_at
     ORDER BY v.version_id;
 $$;
@@ -1756,7 +1789,11 @@ BEGIN
         END;
         v_doc := v_doc || jsonb_build_object(v_key, v_val);
     END LOOP;
-    RETURN jsonb_set(v_doc, '{node,unavailable_sections}', to_jsonb(v_unavailable));
+    -- Seções que saem com só uma parte dos dados (#133): numa réplica com o estado
+    -- UNLOGGED, task_performance traz só as runs já carregadas no cubo de execução
+    RETURN jsonb_set(jsonb_set(v_doc, '{node,unavailable_sections}', to_jsonb(v_unavailable)),
+                     '{node,partial_sections}',
+                     CASE WHEN dag_engine.fn_live_state_readable() THEN '[]'::JSONB ELSE '["task_performance"]'::JSONB END);
 END;
 $$;
 
@@ -1818,6 +1855,10 @@ BEGIN
         IF v_doc#>'{node,unavailable_sections}' ? s.section THEN
             v_out := v_out || E'_indisponível nesta réplica: a seção lê tabelas UNLOGGED do motor; consulte o primário_\n';
             CONTINUE;
+        END IF;
+        IF v_doc#>'{node,partial_sections}' ? s.section THEN
+            v_out := v_out || E'_parcial nesta réplica: só as runs já carregadas nos cubos (as em andamento estão '
+                              'em tabelas UNLOGGED do motor); consulte o primário_\n\n';
         END IF;
         v_rows := v_doc->s.section;
         IF jsonb_typeof(v_rows) = 'object' THEN v_rows := jsonb_build_array(v_rows); END IF;

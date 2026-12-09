@@ -50,7 +50,9 @@
 -- de execução vem das execuções finais dele; a que ainda não está nele (em andamento, ou
 -- terminada e à espera da carga) vem de task_instances, com is_open (#126). Para a mesma
 -- run as duas dão o mesmo valor: a execução final do cubo é a linha de task_instances.
-CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_runs AS
+-- A parte do cubo é uma view própria (#133): numa réplica com o estado transitório
+-- UNLOGGED, as consultas do motor leem só ela (dag_semantic.fn_engine_durable_sql).
+CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_runs_closed AS
 SELECT c.run_id, c.dag_name::TEXT AS dag_name, c.version_id, c.run_date, c.run_type::TEXT AS run_type,
        c.logical_task_name::TEXT                                     AS task_name,
        count(*)::INT                                                 AS pieces,
@@ -60,7 +62,10 @@ SELECT c.run_id, c.dag_name::TEXT AS dag_name, c.version_id, c.run_date, c.run_t
        FALSE                                                         AS is_open
 FROM dag_medallion.gold_execution_cube c
 WHERE c.is_final_attempt
-GROUP BY c.run_id, c.dag_name, c.version_id, c.run_date, c.run_type, c.logical_task_name
+GROUP BY c.run_id, c.dag_name, c.version_id, c.run_date, c.run_type, c.logical_task_name;
+
+CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_runs AS
+SELECT * FROM dag_semantic.vw_engine_task_runs_closed
 UNION ALL
 SELECT r.run_id, r.dag_name::TEXT AS dag_name, r.version_id, r.run_date, r.run_type::TEXT AS run_type,
        COALESCE(ti.parent_task, ti.task_name)::TEXT                    AS task_name,
@@ -655,6 +660,20 @@ BEGIN
 END;
 $$;
 
+-- Réplica com o estado transitório UNLOGGED (#133): o PostgreSQL recusa já no planejamento
+-- uma consulta que referencie tabela UNLOGGED durante a recuperação, mesmo que um filtro
+-- (is_open = FALSE) descarte aquele ramo. Esta forma da consulta troca cada fonte que tem
+-- uma parte viva pela parte durável dela, e o texto da consulta deixa de citar
+-- task_instances: vw_engine_task_runs → vw_engine_task_runs_closed (só o cubo de execução).
+-- A consulta com is_open = FALSE (version_impact) dá o mesmo resultado nas duas formas; a
+-- que vê as runs abertas (task_performance) perde só as que ainda não estão no cubo.
+CREATE OR REPLACE FUNCTION dag_semantic.fn_engine_durable_sql(p_sql TEXT)
+RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    RETURN regexp_replace(p_sql, '\mdag_semantic\.vw_engine_task_runs\M(?!_)', 'dag_semantic.vw_engine_task_runs_closed', 'g');
+END;
+$$;
+
 -- Recompila as consultas geradas para outro conjunto de versões, verificando o tipo de
 -- cada coluna. Chamada no fim de todo deploy semântico (fn_engine_queries_after_deploy,
 -- que antes marca em dia as não afetadas) e na instalação: uma definição que mude um
@@ -670,6 +689,9 @@ BEGIN
     FOR q IN SELECT * FROM dag_semantic.engine_queries e WHERE e.catalog_state IS DISTINCT FROM v_state ORDER BY e.name LOOP
         v_sql := dag_semantic.fn_engine_query_compile(q);
         PERFORM dag_semantic.fn_check_engine_query_types(q, v_sql);
+        IF dag_semantic.fn_engine_durable_sql(v_sql) <> v_sql THEN   -- a forma da réplica UNLOGGED (#133)
+            PERFORM dag_semantic.fn_check_engine_query_types(q, dag_semantic.fn_engine_durable_sql(v_sql));
+        END IF;
         UPDATE dag_semantic.engine_queries e SET sql = v_sql, catalog_state = v_state, compiled_at = clock_timestamp()
         WHERE e.name = q.name;
         v_n := v_n + 1;
@@ -717,6 +739,9 @@ BEGIN
     END IF;
     v_sql := CASE WHEN v_q.catalog_state = dag_semantic.fn_semantic_state() THEN v_q.sql
                   ELSE dag_semantic.fn_engine_query_compile(v_q) END;
+    IF NOT dag_engine.fn_live_state_readable() THEN   -- réplica com o estado UNLOGGED (#133)
+        v_sql := dag_semantic.fn_engine_durable_sql(v_sql);
+    END IF;
     v_sql := replace(v_sql, quote_literal('{{dags}}'), (SELECT string_agg(quote_literal(d), ', ') FROM unnest(p_dags) d));
     FOR p IN SELECT e.key, e.value FROM jsonb_each_text(p_params) e LOOP
         v_sql := replace(v_sql, quote_literal('{{' || p.key || '}}'), quote_nullable(p.value));
@@ -746,10 +771,14 @@ $$;
 -- lógica (#55), todas as runs (as fechadas do cubo de execução e as em andamento de
 -- task_instances, #126): wall (engine_task_wall_ms, engine_task_wall_median_ms) e
 -- trabalho (engine_task_work_ms) das runs em que todos os pedaços terminaram em SUCCESS.
+-- Numa réplica com o estado transitório UNLOGGED (#133), só as runs já carregadas no cubo
+-- (a em andamento, ou terminada à espera da carga, fica de fora), com um NOTICE.
+-- Mesmas colunas de antes; conduit.diagnose lista a seção em node.partial_sections.
 CREATE OR REPLACE FUNCTION conduit.task_performance(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, task_name TEXT, version TEXT, chunks INT, runs BIGINT,
                avg_wall_ms NUMERIC, median_wall_ms NUMERIC, avg_work_ms NUMERIC)
 LANGUAGE sql STABLE AS $$
+    SELECT dag_engine.fn_notice_cube_only('conduit.task_performance');
     SELECT m.dag_name, m.task_name, v.version_tag::TEXT, m.chunks, m.runs::BIGINT,
            round(m.wall, 1), round(m.wall_median, 1), round(m.work, 1)
     FROM dag_semantic.fn_engine_metrics(task_performance.dag_name, FALSE, 'task_performance')
@@ -949,13 +978,17 @@ $$;
 COMMENT ON VIEW dag_semantic.vw_engine_task_runs IS
     'Run × task lógica (chunks somados): pedaços, todos em SUCCESS, wall e trabalho; do cubo de execução, ou de '
     'task_instances se a run ainda não está nele (is_open). Fonte do modelo engine_task_runs (#98, #126).';
+COMMENT ON VIEW dag_semantic.vw_engine_task_runs_closed IS
+    'Parte de vw_engine_task_runs que vem do cubo de execução (runs fechadas, is_open = FALSE); a única lida numa '
+    'réplica com o estado transitório UNLOGGED (#133).';
 COMMENT ON VIEW dag_semantic.vw_engine_task_executions IS
     'Execução final de cada task em cada run, do cubo de execução, com DAG e versão da run. Fonte do modelo engine_task_executions (#98, #126).';
 COMMENT ON VIEW dag_semantic.vw_engine_task_run_execs IS
     'Run × task lógica das execuções finais (cubo de execução): wall, trabalho e todos em SUCCESS. Fonte do modelo engine_task_run_execs (#98).';
 COMMENT ON FUNCTION conduit.task_performance(TEXT) IS
     'Por task e versão, chunks somados na task lógica: wall (primeiro início → último fim) e trabalho (soma das durações), '
-    'das runs fechadas (cubo de execução) e das em andamento (task_instances). Métricas engine_task_* da camada semântica.';
+    'das runs fechadas (cubo de execução) e das em andamento (task_instances). Métricas engine_task_* da camada semântica. '
+    'Numa réplica com o estado transitório UNLOGGED, só as runs do cubo, com NOTICE (#133).';
 COMMENT ON FUNCTION conduit.version_impact(TEXT) IS
     'Por task e versão, contra a anterior: sucesso, wall da task lógica, p95, fila e sinal de impacto (só runs INCREMENTAL '
     'fechadas). Métricas engine_execution_* e engine_task_wall_ms da camada semântica.';
@@ -995,6 +1028,10 @@ COMMENT ON FUNCTION dag_semantic.fn_engine_queries_after_deploy(JSONB, TEXT) IS
     'Fim do deploy semântico: recompila só as consultas de engine_queries afetadas pelas mudanças; as demais, em dia antes '
     'do deploy, passam a valer para as versões ativas de agora (#128).';
 COMMENT ON FUNCTION dag_semantic.fn_engine_metrics_sql(TEXT[], TEXT, JSONB) IS
-    'SQL pronto de uma consulta de engine_queries para os DAGs dados, com os parâmetros como literais.';
+    'SQL pronto de uma consulta de engine_queries para os DAGs dados, com os parâmetros como literais; numa réplica '
+    'com o estado transitório UNLOGGED, na forma durável (fn_engine_durable_sql).';
+COMMENT ON FUNCTION dag_semantic.fn_engine_durable_sql(TEXT) IS
+    'Forma de uma consulta do motor sem as fontes vivas (vw_engine_task_runs → vw_engine_task_runs_closed): a que uma '
+    'réplica com o estado transitório UNLOGGED consegue planejar (#133).';
 COMMENT ON FUNCTION dag_semantic.fn_engine_metrics(TEXT, BOOLEAN, TEXT, JSONB) IS
     'Executa uma consulta de engine_queries para o DAG (p_family: e os DAGs que ele dispara); colunas: group_by e métricas.';
