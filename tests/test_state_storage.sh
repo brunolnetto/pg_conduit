@@ -56,10 +56,15 @@ expect_value "a run termina" "SUCCESS|1" \
 
 # ------------------------------------------------------------------------------
 section "a escolha sobrevive à recarga do motor"
-if out=$(expand_sql "$PROJECT_ROOT/pg_conduit.sql" | $PSQL -X -q -v ON_ERROR_STOP=1 2>&1 >/dev/null); then
-    pass "pg_conduit.sql reaplicado"
-else fail "pg_conduit.sql reaplicado" "$out"; fi
-expect_value "as cinco tabelas seguem UNLOGGED" "uuuuu" "$PERSIST"
+if [[ "${INSTALL:-script}" == "extension" ]]; then
+    # ALTER EXTENSION UPDATE reaplica o mesmo script: coberto por scripts/test_extension.sh
+    pass "instalação por extensão: reinstalação testada em scripts/test_extension.sh"
+else
+    if out=$(expand_sql "$PROJECT_ROOT/pg_conduit.sql" | $PSQL -X -q -v ON_ERROR_STOP=1 2>&1 >/dev/null); then
+        pass "pg_conduit.sql reaplicado"
+    else fail "pg_conduit.sql reaplicado" "$out"; fi
+    expect_value "as cinco tabelas seguem UNLOGGED" "uuuuu" "$PERSIST"
+fi
 
 # ------------------------------------------------------------------------------
 section "recusas"
