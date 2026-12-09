@@ -75,7 +75,7 @@ done
 echo "▶ replicação bidirecional: conjunto 'conduit' (o estado do motor), sem as tabelas locais"
 # Locais de cada nó: a configuração do nó, a semente de referência e as tabelas de
 # execução (instâncias de task, transições, workers e os snapshots Bronze delas)
-LOCAL="'dag_engine.node_config', 'dag_medallion.dim_error_class',
+LOCAL="'dag_engine.node_config', 'dag_engine.state_storage', 'dag_medallion.dim_error_class',
        'dag_engine.task_instances', 'dag_engine.state_transitions', 'dag_engine.async_workers',
        'dag_medallion.brnz_task_instances_snap', 'dag_medallion.brnz_state_transitions_snap'"
 for n in "a:$NA" "b:$NB"; do

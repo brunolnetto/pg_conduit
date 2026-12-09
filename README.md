@@ -283,6 +283,7 @@ routine's comment). `dag_engine`, `dag_medallion` and `dag_semantic` are interna
 | Run another DAG from a task (DAG of DAGs) | `{"task_name": "...", "trigger": "child_dag"}` in the manifest |
 | Run a task on another PostgreSQL server | `SELECT conduit.set_executor(name, dsn)`, `conduit.install_executor(name)`, then `"executor": "<name>"` in the task; `conduit.unset_executor(name)`, see [Remote executors](#remote-executors) |
 | Run a DAG on another pg_conduit cluster | `SELECT conduit.set_remote(name, dsn)`, then `"trigger": "<dag>", "remote": "<name>"` in the task; `conduit.unset_remote(name)`, see [Orchestration across clusters](#orchestration-across-clusters) |
+| Transient execution state UNLOGGED (less WAL) or LOGGED (default; readable on replicas) | `CALL conduit.set_unlogged_state(true)`, see [Important caveats](#important-caveats) |
 | Make this node the control node of a multi-primary cluster | `SELECT conduit.set_control_node()`, `conduit.unset_control_node()`, see [Multi-primary clusters](#multi-primary-clusters-the-control-node) |
 | Accept writes on several primaries without ID collisions | `SELECT * FROM conduit.configure_node(node_index, node_count)` on each node, see [Multi-primary: collision-free IDs](#multi-primary-collision-free-ids) |
 | Declare semantic models and metrics (versioned, independent of DAG deploys) | `CALL conduit.deploy_semantic(conduit.semantic_model(...) \| conduit.metric(...) \| jsonb array of them)`; dry run: `SELECT * FROM conduit.validate_semantic(spec)`, see [Semantic layer](#semantic-layer) |
@@ -481,8 +482,8 @@ with activity. Use it to size workers and to place schedules.
   window from the transitions that still exist.
 - **`clear_run`** loads the closed minutes before deleting the run's transitions and keeps
   the past occupancy (the workers were busy; a new execution of that date lands on other
-  minutes). `reset_dag` deletes the DAG's rows. `state_transitions` is UNLOGGED: the cube is
-  the copy that survives a crash.
+  minutes). `reset_dag` deletes the DAG's rows. With `conduit.set_unlogged_state(true)`,
+  `state_transitions` is UNLOGGED: the cube is the copy that survives a crash.
 
 ```sql
 -- peak and mean running tasks per hour over the last day, with the time spent queued with no free slot
@@ -1369,8 +1370,10 @@ runs without a live coordinator:
   contract already requires idempotency per date.
 - `mode => 'fail'`: the run closes `FAILED`, with a failover error on the interrupted tasks.
 
-`task_instances` is UNLOGGED, so it is not replicated and reaches the new primary empty.
-A requeued run rebuilds its tasks from its version's spec, and all of them run again.
+With `conduit.set_unlogged_state(true)`, `task_instances` is UNLOGGED, so it is not
+replicated and reaches the new primary empty. A requeued run then rebuilds its tasks from its
+version's spec, and all of them run again. With the default (LOGGED), the tasks reach the new
+primary and the ones already `SUCCESS` don't run again.
 
 Each recovery is logged as a `FAILOVER_RECOVERY` alert (`conduit.alerts`, `NOTIFY dag_alerts`),
 and the `RUNNING → PENDING` transitions show in `conduit.audit_trail`.
@@ -1541,9 +1544,9 @@ The image is pgEdge's public `ghcr.io/pgedge/pgedge-postgres:16.16-spock5.0.15-s
 
 | Replicated (the `conduit` replication set) | Local to each node (leave out) |
 |--------------------------------------------|--------------------------------|
-| Definitions: `dag_engine.tasks`, `dag_versions`, `dag_semantic.*` | `dag_engine.node_config`: the node's own `configure_node` setting |
+| Definitions: `dag_engine.tasks`, `dag_versions`, `dag_semantic.*` | `dag_engine.node_config` and `dag_engine.state_storage`: the node's own `configure_node` and `set_unlogged_state` settings |
 | Runs: `dag_runs`, `run_claims`, `coordinator_lease`, `remote_child_runs` | `dag_medallion.dim_error_class`: reference data, the same seed with the same keys (1 to 7) on every node |
-| Global settings: `control_node`, `executors`, `executor_routines`, `remotes`, `table_layer_registry` | Execution state of the node that runs the run: `dag_engine.task_instances`, `state_transitions`, `async_workers` and their Bronze snapshots `dag_medallion.brnz_task_instances_snap`, `brnz_state_transitions_snap` (transient; UNLOGGED in a reinstalled engine, and logical replication skips unlogged tables) |
+| Global settings: `control_node`, `executors`, `executor_routines`, `remotes`, `table_layer_registry` | Execution state of the node that runs the run: `dag_engine.task_instances`, `state_transitions`, `async_workers` and their Bronze snapshots `dag_medallion.brnz_task_instances_snap`, `brnz_state_transitions_snap` (transient; logical replication skips them when UNLOGGED, see `conduit.set_unlogged_state`) |
 | Observability: `alert_log`, `contract_results`, the Medallion Silver and Gold tables (`dim_run`, `dim_task`, `dim_dependency_edge`, `fato_task_exec`, `gold_*`, `task_health_*`) | Sequences (interleaved per node), materialized views (`mgold_*`, refreshed locally) and `cron.job` |
 
 So the live state of a run in progress (`conduit.run_status`, the task instances) is only
@@ -1558,7 +1561,7 @@ SELECT spock.node_create('node_a', 'host=node_a dbname=conduit user=conduit');
 SELECT spock.repset_create('conduit');
 SELECT spock.repset_add_all_tables('conduit', ARRAY['dag_engine', 'dag_medallion', 'dag_semantic']);
 SELECT spock.repset_remove_table('conduit', t::regclass) FROM unnest(ARRAY[
-    'dag_engine.node_config', 'dag_medallion.dim_error_class',
+    'dag_engine.node_config', 'dag_engine.state_storage', 'dag_medallion.dim_error_class',
     'dag_engine.task_instances', 'dag_engine.state_transitions', 'dag_engine.async_workers',
     'dag_medallion.brnz_task_instances_snap', 'dag_medallion.brnz_state_transitions_snap']) t;
 -- on node_a, one subscription per other node (and the mirror on node_b)
@@ -1743,8 +1746,21 @@ FROM conduit.run_claims;
   `check_alerts`, `set_layer`, `unset_layer`, `configure_node`) fail at once with
   `pg_conduit: este nó é uma réplica (somente leitura)`. Every query (`conduit.runs`,
   `run_status`, `report`, `health`, `diagnose`, ...) works there and offloads the primary;
-  `conduit.diagnose` reports the node in `node` (`is_replica`, `replay_lag_s`, and
-  `node_index`, `node_count`, `ids_interleaved` from [multi-primary](#multi-primary-collision-free-ids)).
+  `conduit.diagnose` reports the node in `node` (`is_replica`, `replay_lag_s`, `unlogged_state`,
+  `unavailable_sections`, and `node_index`, `node_count`, `ids_interleaved` from
+  [multi-primary](#multi-primary-collision-free-ids)).
+- **Transient execution state, LOGGED or UNLOGGED:** `dag_engine.task_instances`,
+  `state_transitions`, `async_workers` and their Bronze snapshots
+  (`dag_medallion.brnz_task_instances_snap`, `brnz_state_transitions_snap`) are LOGGED by
+  default, so a replica reads them and a failover keeps them.
+  `CALL conduit.set_unlogged_state(true)` makes them UNLOGGED: less WAL per run, but a
+  replica cannot read them (`conduit.runs` fails there, and `conduit.diagnose` returns the
+  sections that need them as NULL, listed in `node.unavailable_sections`), and a failover
+  hands them to the new primary empty. `CALL conduit.set_unlogged_state(false)` goes back.
+  Both rewrite the tables and refuse while a run is `RUNNING`. The choice is stored per node
+  in `dag_engine.state_storage` and reapplied every time the engine is loaded
+  (`pg_conduit.sql` or `ALTER EXTENSION UPDATE`). After a `pg_dump`/restore of the
+  extension, call `set_unlogged_state(true)` again to reapply it.
   pg_cron also runs jobs only on the primary: after a failover the jobs, replicated in
   `cron.job`, run on the new primary. The runs that were in progress are resumed with
   `conduit.recover_runs` ([details](#recovering-runs-after-a-failover)).

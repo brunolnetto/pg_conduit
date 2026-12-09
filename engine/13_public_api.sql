@@ -1736,79 +1736,102 @@ CREATE OR REPLACE FUNCTION conduit.diagnose(dag_name TEXT)
 RETURNS JSONB
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    v_dag TEXT := diagnose.dag_name;
-    v_doc JSONB;
+    v_dag         TEXT := diagnose.dag_name;
+    v_doc         JSONB;
+    v_key         TEXT;
+    v_sql         TEXT;
+    v_val         JSONB;
+    v_unavailable TEXT[] := '{}';
 BEGIN
     PERFORM 1 FROM dag_engine.fn_dag_family(v_dag);   -- DAG inexistente: mesmo erro das demais
-    SELECT jsonb_build_object(
-        'dag_name',            v_dag,
-        'generated_at',        now(),
+    v_doc := jsonb_build_object(
+        'dag_name',     v_dag,
+        'generated_at', now(),
         -- Nó que respondeu (#74): numa réplica, os dados têm a defasagem de replicação
-        'node',                jsonb_build_object(
-                                   'is_replica',     pg_is_in_recovery(),
-                                   'last_replay_at', CASE WHEN pg_is_in_recovery() THEN pg_last_xact_replay_timestamp() END,
-                                   'replay_lag_s',   CASE WHEN pg_is_in_recovery() THEN
-                                       round(extract(epoch FROM now() - pg_last_xact_replay_timestamp())::NUMERIC, 1) END,
-                                   -- Multi-primário (#102): o nó de controle (NULL = não definido)
-                                   'system_identifier', (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n),
-                                   'is_control_node',   dag_engine.fn_is_control_node(),
-                                   'control_node',      (SELECT c.system_identifier FROM dag_engine.control_node c))
-                               -- Multi-primário (#101): índice e quantidade de nós (0 de 1 sem
-                               -- configuração) e se as sequências do motor estão intercaladas
-                               || (SELECT to_jsonb(n) FROM dag_engine.fn_node_ids_status() n),
-        'dag',                 (SELECT to_jsonb(d) FROM conduit.dags d WHERE d.dag_name = v_dag),
-        'report',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.report(v_dag) x),
-        'run_profile',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.run_profile(v_dag) x),
-        'health',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.health(v_dag) x),
-        'version_performance', (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.version_performance(v_dag) x),
-        'task_performance',    (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.task_performance(v_dag) x),
-        'diff',                (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.diff_versions(v_dag) x),
-        'contracts',           (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.status = 'PASS', x.dag_name, x.table_name, x.check_name), '[]')
-                                FROM (SELECT c.dag_name, c.table_name, c.check_name, c.column_name, c.severity,
-                                             c.status, c.failing_rows, c.detail
-                                      FROM dag_engine.fn_dag_family(v_dag) f
-                                      JOIN conduit.contract_results c ON c.dag_name = f.dag_name
-                                      WHERE c.run_id = (SELECT max(r.run_id) FROM dag_engine.dag_runs r
-                                                        WHERE r.dag_name = f.dag_name)) x),
-        'lineage',             (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.lineage_check(v_dag) x),
-        'concurrency',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.concurrency(v_dag) x),
-        'version_impact',      (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.version_impact(v_dag) x),
-        'audit_trail',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.audit_trail(v_dag) x),
-        'throughput',          (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.throughput(v_dag) x),
-        'reliability',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.reliability(v_dag) x),
-        'health_history',      (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.health_history(v_dag) x),
-        'anomalies',           (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.anomalies(v_dag) x),
-        'alerts',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.alerts(v_dag) x),
+        'node',         jsonb_build_object(
+                            'is_replica',     pg_is_in_recovery(),
+                            'last_replay_at', CASE WHEN pg_is_in_recovery() THEN pg_last_xact_replay_timestamp() END,
+                            'replay_lag_s',   CASE WHEN pg_is_in_recovery() THEN
+                                round(extract(epoch FROM now() - pg_last_xact_replay_timestamp())::NUMERIC, 1) END,
+                            -- Multi-primário (#102): o nó de controle (NULL = não definido)
+                            'system_identifier', (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n),
+                            'is_control_node',   dag_engine.fn_is_control_node(),
+                            'control_node',      (SELECT c.system_identifier FROM dag_engine.control_node c),
+                            -- Estado transitório (task_instances & cia.) UNLOGGED neste nó (conduit.set_unlogged_state)
+                            'unlogged_state',    (SELECT c.relpersistence = 'u' FROM pg_class c
+                                                  WHERE c.oid = 'dag_engine.task_instances'::regclass))
+                        -- Multi-primário (#101): índice e quantidade de nós (0 de 1 sem
+                        -- configuração) e se as sequências do motor estão intercaladas
+                        || (SELECT to_jsonb(n) FROM dag_engine.fn_node_ids_status() n));
+    -- Uma consulta por seção ($1 = o DAG). Numa réplica, as tabelas UNLOGGED do motor
+    -- (task_instances, state_transitions, async_workers, snapshots do Bronze) não podem ser
+    -- lidas: a seção que depende delas fica NULL e entra em node.unavailable_sections, e as
+    -- demais saem normalmente. No primário, o erro sobe como antes.
+    FOR v_key, v_sql IN VALUES
+        ('dag',                 $q$SELECT to_jsonb(d) FROM conduit.dags d WHERE d.dag_name = $1$q$),
+        ('report',              $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.report($1) x$q$),
+        ('run_profile',         $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.run_profile($1) x$q$),
+        ('health',              $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.health($1) x$q$),
+        ('version_performance', $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.version_performance($1) x$q$),
+        ('task_performance',    $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.task_performance($1) x$q$),
+        ('diff',                $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.diff_versions($1) x$q$),
+        ('contracts',           $q$SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.status = 'PASS', x.dag_name, x.table_name, x.check_name), '[]')
+                                   FROM (SELECT c.dag_name, c.table_name, c.check_name, c.column_name, c.severity,
+                                                c.status, c.failing_rows, c.detail
+                                         FROM dag_engine.fn_dag_family($1) f
+                                         JOIN conduit.contract_results c ON c.dag_name = f.dag_name
+                                         WHERE c.run_id = (SELECT max(r.run_id) FROM dag_engine.dag_runs r
+                                                           WHERE r.dag_name = f.dag_name)) x$q$),
+        ('lineage',             $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.lineage_check($1) x$q$),
+        ('concurrency',         $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.concurrency($1) x$q$),
+        ('version_impact',      $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.version_impact($1) x$q$),
+        ('audit_trail',         $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.audit_trail($1) x$q$),
+        ('throughput',          $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.throughput($1) x$q$),
+        ('reliability',         $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.reliability($1) x$q$),
+        ('health_history',      $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.health_history($1) x$q$),
+        ('anomalies',           $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.anomalies($1) x$q$),
+        ('alerts',              $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.alerts($1) x$q$),
         -- DAGs disparados em outros clusters (#79), na última run de cada DAG da família,
         -- com o diagnóstico do remoto ({"error": ...} se ele não responde)
-        'remote_dags',         (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.parent_dag_name, x.task_name), '[]')
-                                FROM (SELECT rr.parent_dag_name, rr.task_name, rr.remote, rr.dag_name, rr.run_date,
-                                             rr.status, rr.remote_run_id, rr.first_error,
-                                             dag_engine.fn_remote_diagnose(rr.remote, rr.dag_name) AS diagnose
-                                      FROM dag_engine.fn_dag_family(v_dag) f
-                                      JOIN conduit.remote_runs rr ON rr.parent_dag_name = f.dag_name
-                                      WHERE rr.parent_run_id = (SELECT max(r.run_id) FROM dag_engine.dag_runs r
-                                                                WHERE r.dag_name = f.dag_name)) x),
-        'mermaid',             conduit.mermaid(v_dag),
+        ('remote_dags',         $q$SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.parent_dag_name, x.task_name), '[]')
+                                   FROM (SELECT rr.parent_dag_name, rr.task_name, rr.remote, rr.dag_name, rr.run_date,
+                                                rr.status, rr.remote_run_id, rr.first_error,
+                                                dag_engine.fn_remote_diagnose(rr.remote, rr.dag_name) AS diagnose
+                                         FROM dag_engine.fn_dag_family($1) f
+                                         JOIN conduit.remote_runs rr ON rr.parent_dag_name = f.dag_name
+                                         WHERE rr.parent_run_id = (SELECT max(r.run_id) FROM dag_engine.dag_runs r
+                                                                   WHERE r.dag_name = f.dag_name)) x$q$),
+        ('mermaid',             $q$SELECT to_jsonb(conduit.mermaid($1))$q$),
         -- Qualidade de dados (#92): a última checagem de cada check (DAG, tabela, check,
         -- coluna) da família, com as taxas acumuladas até ela; menor aprovação primeiro
-        'quality',             (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.runs_pass_rate, x.dag_name, x.table_name,
-                                                          x.check_name, x.column_name), '[]')
-                                FROM (SELECT DISTINCT ON (q.dag_name, q.table_name, q.check_name, q.column_name)
-                                             q.dag_name, q.layer, q.table_name, q.check_name, q.column_name, q.severity,
-                                             q.run_date AS last_run_date, q.status AS last_status,
-                                             q.runs_evaluations, q.runs_pass_rate, q.days_evaluations, q.days_pass_rate
-                                      FROM conduit.quality(v_dag) q
-                                      ORDER BY q.dag_name, q.table_name, q.check_name, q.column_name,
-                                               q.run_date DESC, q.run_id DESC, q.attempt DESC) x),
+        ('quality',             $q$SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.runs_pass_rate, x.dag_name, x.table_name,
+                                                             x.check_name, x.column_name), '[]')
+                                   FROM (SELECT DISTINCT ON (q.dag_name, q.table_name, q.check_name, q.column_name)
+                                                q.dag_name, q.layer, q.table_name, q.check_name, q.column_name, q.severity,
+                                                q.run_date AS last_run_date, q.status AS last_status,
+                                                q.runs_evaluations, q.runs_pass_rate, q.days_evaluations, q.days_pass_rate
+                                         FROM conduit.quality($1) q
+                                         ORDER BY q.dag_name, q.table_name, q.check_name, q.column_name,
+                                                  q.run_date DESC, q.run_id DESC, q.attempt DESC) x$q$),
         -- Cubo de run (#91): as 30 runs mais recentes da família
-        'run_facts',           (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.run_date, x.run_id), '[]')
-                                FROM (SELECT * FROM conduit.run_facts(v_dag) r
-                                      ORDER BY r.run_date DESC, r.run_id DESC LIMIT 30) x),
+        ('run_facts',           $q$SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.run_date, x.run_id), '[]')
+                                   FROM (SELECT * FROM conduit.run_facts($1) r
+                                         ORDER BY r.run_date DESC, r.run_id DESC LIMIT 30) x$q$),
         -- Métricas DORA (#93): os últimos dag_engine.analytics_window_days dias, por DAG da família
-        'dora',                (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.dora(v_dag) x))
-    INTO v_doc;
-    RETURN v_doc;
+        ('dora',                $q$SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.dora($1) x$q$)
+    LOOP
+        BEGIN
+            EXECUTE v_sql INTO v_val USING v_dag;
+        EXCEPTION WHEN feature_not_supported THEN
+            IF NOT pg_is_in_recovery() THEN
+                RAISE;
+            END IF;
+            v_val := NULL;
+            v_unavailable := v_unavailable || v_key;
+        END;
+        v_doc := v_doc || jsonb_build_object(v_key, v_val);
+    END LOOP;
+    RETURN jsonb_set(v_doc, '{node,unavailable_sections}', to_jsonb(v_unavailable));
 END;
 $$;
 
@@ -1865,6 +1888,10 @@ BEGIN
         v_out := v_out || format(E'\n## %s\n\n', s.title);
         IF s.section = 'mermaid' THEN
             v_out := v_out || E'```mermaid\n' || COALESCE(v_doc->>'mermaid', '') || E'\n```\n';
+            CONTINUE;
+        END IF;
+        IF v_doc#>'{node,unavailable_sections}' ? s.section THEN
+            v_out := v_out || E'_indisponível nesta réplica: a seção lê tabelas UNLOGGED do motor; consulte o primário_\n';
             CONTINUE;
         END IF;
         v_rows := v_doc->s.section;

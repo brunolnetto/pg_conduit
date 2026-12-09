@@ -52,7 +52,13 @@ BEGIN
     LOOP
         seq := r.seq; owner_table := r.owner_table; owner_column := r.owner_column;
         increment_by := r.increment_by;
-        EXECUTE format('SELECT last_value, is_called FROM %s', r.seq) INTO last_value, is_called;
+        -- Numa réplica, a sequência de uma tabela UNLOGGED não pode ser lida (e é reiniciada
+        -- na promoção): last_value e is_called ficam NULL
+        IF pg_is_in_recovery() AND (SELECT c.relpersistence FROM pg_class c WHERE c.oid = r.seq) = 'u' THEN
+            last_value := NULL; is_called := NULL;
+        ELSE
+            EXECUTE format('SELECT last_value, is_called FROM %s', r.seq) INTO last_value, is_called;
+        END IF;
         RETURN NEXT;
     END LOOP;
 END;

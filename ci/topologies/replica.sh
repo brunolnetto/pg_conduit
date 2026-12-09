@@ -71,6 +71,29 @@ check_eq "report" "rp_dag" "$($P_STB -c "SELECT dag_name FROM conduit.report('rp
 check_eq "diagnose: is_replica" "true" "$($P_STB -c "SELECT conduit.diagnose('rp_dag')->'node'->>'is_replica'" 2>&1)"
 check_eq "diagnose: replay_lag_s preenchido" "t" "$($P_STB -c "SELECT conduit.diagnose('rp_dag')->'node'->>'replay_lag_s' IS NOT NULL" 2>&1)"
 check "diagnose markdown avisa a réplica" "Gerado numa réplica" "$($P_STB -c "SELECT conduit.diagnose('rp_dag', 'markdown')" 2>&1)"
+check_eq "diagnose: estado transitório LOGGED (padrão), nenhuma seção indisponível" "false|[]" \
+    "$($P_STB -c "SELECT d#>>'{node,unlogged_state}' || '|' || (d#>>'{node,unavailable_sections}') FROM conduit.diagnose('rp_dag') d" 2>&1)"
+
+# Estado transitório UNLOGGED (opt-in): a réplica não lê task_instances & cia. As seções do
+# diagnose que dependem delas saem NULL e listadas, e as demais saem normalmente.
+echo "▶ estado transitório UNLOGGED (conduit.set_unlogged_state)"
+$P_PRI -qc "CALL conduit.set_unlogged_state(true)" >/dev/null
+for _ in $(seq 1 60); do
+    [[ "$($P_STB -c "SELECT relpersistence FROM pg_class WHERE oid = 'dag_engine.task_instances'::regclass" 2>/dev/null)" == "u" ]] && break
+    sleep 0.5
+done
+check_eq "a réplica recebeu as tabelas UNLOGGED" "u" \
+    "$($P_STB -c "SELECT relpersistence FROM pg_class WHERE oid = 'dag_engine.task_instances'::regclass" 2>&1)"
+check_eq "diagnose: seções indisponíveis listadas e NULL; as demais preenchidas" "true|true|true|true|true" \
+    "$($P_STB -c "SELECT (jsonb_array_length(d#>'{node,unavailable_sections}') > 0)::TEXT
+                         || '|' || (SELECT bool_and(d->(s #>> '{}') = 'null') FROM jsonb_array_elements(d#>'{node,unavailable_sections}') s)::TEXT
+                         || '|' || (d->'dag'->>'dag_name' = 'rp_dag')::TEXT
+                         || '|' || (d->>'mermaid' LIKE '%graph LR%')::TEXT
+                         || '|' || (d#>>'{node,unlogged_state}')
+                  FROM conduit.diagnose('rp_dag') d" 2>&1)"
+echo "  ℹ seções indisponíveis na réplica: $($P_STB -c "SELECT conduit.diagnose('rp_dag')#>>'{node,unavailable_sections}'" 2>&1)"
+check "diagnose markdown marca as seções indisponíveis" "indisponível nesta réplica" \
+    "$($P_STB -c "SELECT conduit.diagnose('rp_dag', 'markdown')" 2>&1)"
 
 check "mermaid (sem tabelas temporárias)" "graph LR" "$($P_STB -c "SELECT conduit.mermaid('rp_dag')" 2>&1)"
 check "mermaid com linhagem" "rp_out" "$($P_STB -c "SELECT dag_engine.fn_dag_to_mermaid('rp_dag', NULL, false, true, false)" 2>&1)"
