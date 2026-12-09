@@ -34,6 +34,109 @@ BEGIN
 END;
 $$;
 
+-- Nó de controle (#102, multi-primário #76): num cluster em que todo nó aceita escrita,
+-- o deploy (números de versão), a configuração global (camadas, executores, remotos) e
+-- os jobs do pg_cron (runs agendadas, dag_alert_check, dag_recover_runs) ficam num nó
+-- só, identificado pelo system_identifier (fn_node_identity, #75). A designação mora
+-- numa tabela de uma linha, replicada com o resto do estado. Sem linha, todo nó é o de
+-- controle: o comportamento de nó único.
+CREATE TABLE IF NOT EXISTS dag_engine.control_node (
+    singleton         BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    system_identifier BIGINT NOT NULL,
+    set_at            TIMESTAMP NOT NULL DEFAULT clock_timestamp()
+);
+
+-- fn_is_control_node: este nó é o de controle (ou não há nó de controle definido)
+CREATE OR REPLACE FUNCTION dag_engine.fn_is_control_node()
+RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_ctrl BIGINT;
+BEGIN
+    SELECT c.system_identifier INTO v_ctrl FROM dag_engine.control_node c;
+    RETURN v_ctrl IS NULL
+        OR v_ctrl IS NOT DISTINCT FROM (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n);
+END;
+$$;
+
+-- Guarda das rotinas globais, no molde de fn_assert_primary (que vem antes dela)
+CREATE OR REPLACE FUNCTION dag_engine.fn_assert_control_node(p_routine TEXT)
+RETURNS VOID LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    IF NOT dag_engine.fn_is_control_node() THEN
+        RAISE EXCEPTION 'pg_conduit: este nó não é o nó de controle (system_identifier %); execute % no nó de controle (system_identifier %)',
+                        COALESCE((SELECT n.system_identifier FROM dag_engine.fn_node_identity() n)::TEXT, '?'),
+                        p_routine, (SELECT c.system_identifier FROM dag_engine.control_node c)
+            USING ERRCODE = 'object_not_in_prerequisite_state',
+                  HINT = 'Veja conduit.control_node; conduit.set_control_node(), rodado num nó, faz dele o nó de controle.';
+    END IF;
+END;
+$$;
+
+-- Designa este nó como o de controle (rodar no nó escolhido); devolve o system_identifier.
+-- Não exige ser o nó de controle: é assim que outro nó assume quando o atual cai.
+CREATE OR REPLACE FUNCTION conduit.set_control_node()
+RETURNS BIGINT LANGUAGE plpgsql AS $$
+DECLARE
+    v_me BIGINT := (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n);
+BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.set_control_node');
+    IF v_me IS NULL THEN
+        RAISE EXCEPTION 'pg_conduit: system_identifier deste nó indisponível (pg_control_system)'
+            USING HINT = 'Rode conduit.set_control_node() com um papel que leia pg_control_system() (superusuário ou pg_monitor).';
+    END IF;
+    INSERT INTO dag_engine.control_node AS c (singleton, system_identifier) VALUES (TRUE, v_me)
+    ON CONFLICT (singleton) DO UPDATE SET system_identifier = EXCLUDED.system_identifier, set_at = clock_timestamp()
+    WHERE c.system_identifier IS DISTINCT FROM EXCLUDED.system_identifier;
+    RETURN v_me;
+END;
+$$;
+
+-- Remove a designação: volta o comportamento de nó único. FALSE se não havia.
+CREATE OR REPLACE FUNCTION conduit.unset_control_node()
+RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM dag_engine.fn_assert_primary('conduit.unset_control_node');
+    DELETE FROM dag_engine.control_node;
+    RETURN FOUND;
+END;
+$$;
+
+CREATE OR REPLACE VIEW conduit.control_node AS
+SELECT c.system_identifier,
+       c.set_at,
+       c.system_identifier IS NOT DISTINCT FROM (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n) AS is_this_node
+FROM dag_engine.control_node c;
+
+-- Job dag_run_<dag> do pg_cron (proc_register_cron_job): o job fica registrado em todos
+-- os nós, mas só age no primário e no nó de controle; nos outros, retorna sem criar run.
+CREATE OR REPLACE PROCEDURE dag_engine.proc_scheduled_run(p_dag_name TEXT, p_run_date DATE)
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF pg_is_in_recovery() OR NOT dag_engine.fn_is_control_node() THEN
+        RAISE NOTICE 'pg_conduit: run agendada de "%" em % ignorada: este nó não é o nó de controle (ou é uma réplica).',
+                     p_dag_name, p_run_date;
+        RETURN;
+    END IF;
+    PERFORM set_config('conduit.trigger_source', 'cron', true);   -- origem da run (#91)
+    CALL dag_engine.proc_run_dag(p_dag_name, p_run_date);
+END;
+$$;
+
+-- Jobs de DAG registrados antes do #102 chamavam proc_run_dag direto: recria-os
+DO $$
+DECLARE
+    v_dag TEXT;
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron') THEN
+        FOR v_dag IN
+            EXECUTE $q$SELECT substr(j.jobname, 9) FROM cron.job j
+                      WHERE j.jobname LIKE 'dag\_run\_%' AND j.command LIKE 'CALL dag_engine.proc_run_dag(%'$q$
+        LOOP
+            CALL dag_engine.proc_register_cron_job(v_dag);
+        END LOOP;
+    END IF;
+END $$;
+
 -- ------------------------------------------------------------------------------
 -- Ações
 -- ------------------------------------------------------------------------------
@@ -41,6 +144,7 @@ CREATE OR REPLACE PROCEDURE conduit.deploy(spec JSONB, summary TEXT DEFAULT NULL
 LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.deploy');
+    PERFORM dag_engine.fn_assert_control_node('conduit.deploy');
     CALL dag_engine.proc_deploy_dag(spec, summary);
 END;
 $$;
@@ -85,6 +189,7 @@ CREATE OR REPLACE PROCEDURE conduit.reset_dag(dag_name TEXT, show_progress BOOLE
 LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.reset_dag');
+    PERFORM dag_engine.fn_assert_control_node('conduit.reset_dag');
     CALL dag_engine.proc_reset_dag(dag_name, show_progress);
 END;
 $$;
@@ -129,14 +234,14 @@ BEGIN
 END;
 $$;
 
--- Job dag_recover_runs do pg_cron (opt-in): só age com dag_engine.auto_recover = on e
--- no primário (o job roda em todos os nós que têm o pg_cron ativo).
+-- Job dag_recover_runs do pg_cron (opt-in): só age com dag_engine.auto_recover = on,
+-- no primário e no nó de controle (#102) (o job roda em todos os nós que têm o pg_cron ativo).
 --   ALTER DATABASE conduit SET dag_engine.auto_recover = on;
 CREATE OR REPLACE PROCEDURE dag_engine.proc_auto_recover()
 LANGUAGE plpgsql AS $$
 BEGIN
     IF COALESCE(NULLIF(current_setting('dag_engine.auto_recover', true), ''), 'off') NOT IN ('on', 'true', '1')
-       OR pg_is_in_recovery() THEN
+       OR pg_is_in_recovery() OR NOT dag_engine.fn_is_control_node() THEN
         RETURN;
     END IF;
     CALL conduit.recover_runs('requeue');
@@ -584,6 +689,7 @@ RETURNS VOID LANGUAGE plpgsql AS $$
 #variable_conflict use_variable
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.set_executor');
+    PERFORM dag_engine.fn_assert_control_node('conduit.set_executor');
     IF name IS NULL OR name !~ '^[a-z_][a-z0-9_]*$' THEN
         RAISE EXCEPTION 'nome de executor inválido: "%"', name
             USING HINT = 'Use letras minúsculas, dígitos e _, começando por letra ou _.';
@@ -605,6 +711,7 @@ DECLARE
     v_dags TEXT;
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.unset_executor');
+    PERFORM dag_engine.fn_assert_control_node('conduit.unset_executor');
     SELECT string_agg(DISTINCT v.dag_name, ', ') INTO v_dags
     FROM dag_engine.dag_versions v,
          jsonb_array_elements(COALESCE(v.spec->'tasks', v.spec)) t
@@ -754,6 +861,7 @@ DECLARE
     v_local  TEXT := (SELECT e.extversion FROM pg_extension e WHERE e.extname = 'pg_conduit');
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.set_remote');
+    PERFORM dag_engine.fn_assert_control_node('conduit.set_remote');
     IF name IS NULL OR name !~ '^[a-z_][a-z0-9_]*$' THEN
         RAISE EXCEPTION 'nome de remoto inválido: "%"', name
             USING HINT = 'Use letras minúsculas, dígitos e _, começando por letra ou _.';
@@ -791,6 +899,7 @@ DECLARE
     v_dags TEXT;
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.unset_remote');
+    PERFORM dag_engine.fn_assert_control_node('conduit.unset_remote');
     SELECT string_agg(DISTINCT v.dag_name, ', ') INTO v_dags
     FROM dag_engine.dag_versions v,
          jsonb_array_elements(COALESCE(v.spec->'tasks', v.spec)) t
@@ -1420,6 +1529,7 @@ $$;
 CREATE OR REPLACE FUNCTION conduit.check_alerts()
 RETURNS INT LANGUAGE sql AS $$
     SELECT dag_engine.fn_assert_primary('conduit.check_alerts');
+    SELECT dag_engine.fn_assert_control_node('conduit.check_alerts');
     SELECT dag_engine.fn_check_alerts();
 $$;
 
@@ -1569,11 +1679,15 @@ BEGIN
         (17, 'alerts',              'Alertas disparados',                       'conduit.alerts(text)', NULL),
         (18, 'remote_dags',         'DAGs disparados em outros clusters',       NULL,
              ARRAY['parent_dag_name','task_name','remote','dag_name','run_date','status','remote_run_id','first_error']),
-        (20, 'run_facts',           'Fatos por run',                            NULL,   -- #91
+        (99, 'mermaid',             'Topologia',                                NULL, NULL),
+        -- Qualidade de dados (#92): por check, a última checagem e as taxas acumuladas
+        (20, 'quality',             'Qualidade de dados por check',             NULL,
+             ARRAY['dag_name','layer','table_name','check_name','column_name','severity','last_run_date','last_status',
+                   'runs_evaluations','runs_pass_rate','days_evaluations','days_pass_rate']),
+        (21, 'run_facts',           'Fatos por run',                            NULL,   -- #91
              ARRAY['dag_name','run_date','version','run_type','status','trigger_source','origin','wall_ms',
                    'tasks_wall_ms','work_ms','avg_parallelism','critical_path_ms','queue_ms','tasks_total',
-                   'tasks_failed','retries']),
-        (99, 'mermaid',             'Topologia',                                NULL, NULL)
+                   'tasks_failed','retries'])
     ) s(ord, section, title, src, cols);
 END;
 $$;
@@ -1594,7 +1708,14 @@ BEGIN
                                    'is_replica',     pg_is_in_recovery(),
                                    'last_replay_at', CASE WHEN pg_is_in_recovery() THEN pg_last_xact_replay_timestamp() END,
                                    'replay_lag_s',   CASE WHEN pg_is_in_recovery() THEN
-                                       round(extract(epoch FROM now() - pg_last_xact_replay_timestamp())::NUMERIC, 1) END),
+                                       round(extract(epoch FROM now() - pg_last_xact_replay_timestamp())::NUMERIC, 1) END,
+                                   -- Multi-primário (#102): o nó de controle (NULL = não definido)
+                                   'system_identifier', (SELECT n.system_identifier FROM dag_engine.fn_node_identity() n),
+                                   'is_control_node',   dag_engine.fn_is_control_node(),
+                                   'control_node',      (SELECT c.system_identifier FROM dag_engine.control_node c))
+                               -- Multi-primário (#101): índice e quantidade de nós (0 de 1 sem
+                               -- configuração) e se as sequências do motor estão intercaladas
+                               || (SELECT to_jsonb(n) FROM dag_engine.fn_node_ids_status() n),
         'dag',                 (SELECT to_jsonb(d) FROM conduit.dags d WHERE d.dag_name = v_dag),
         'report',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.report(v_dag) x),
         'run_profile',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.run_profile(v_dag) x),
@@ -1628,11 +1749,22 @@ BEGIN
                                       JOIN conduit.remote_runs rr ON rr.parent_dag_name = f.dag_name
                                       WHERE rr.parent_run_id = (SELECT max(r.run_id) FROM dag_engine.dag_runs r
                                                                 WHERE r.dag_name = f.dag_name)) x),
+        'mermaid',             conduit.mermaid(v_dag),
+        -- Qualidade de dados (#92): a última checagem de cada check (DAG, tabela, check,
+        -- coluna) da família, com as taxas acumuladas até ela; menor aprovação primeiro
+        'quality',             (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.runs_pass_rate, x.dag_name, x.table_name,
+                                                          x.check_name, x.column_name), '[]')
+                                FROM (SELECT DISTINCT ON (q.dag_name, q.table_name, q.check_name, q.column_name)
+                                             q.dag_name, q.layer, q.table_name, q.check_name, q.column_name, q.severity,
+                                             q.run_date AS last_run_date, q.status AS last_status,
+                                             q.runs_evaluations, q.runs_pass_rate, q.days_evaluations, q.days_pass_rate
+                                      FROM conduit.quality(v_dag) q
+                                      ORDER BY q.dag_name, q.table_name, q.check_name, q.column_name,
+                                               q.run_date DESC, q.run_id DESC, q.attempt DESC) x),
         -- Cubo de run (#91): as 30 runs mais recentes da família
         'run_facts',           (SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.run_date, x.run_id), '[]')
                                 FROM (SELECT * FROM conduit.run_facts(v_dag) r
-                                      ORDER BY r.run_date DESC, r.run_id DESC LIMIT 30) x),
-        'mermaid',             conduit.mermaid(v_dag))
+                                      ORDER BY r.run_date DESC, r.run_id DESC LIMIT 30) x))
     INTO v_doc;
     RETURN v_doc;
 END;
@@ -1670,6 +1802,16 @@ BEGIN
         v_out := v_out || format(E'\nGerado numa réplica: dados com %s s de defasagem de replicação.\n',
                                  COALESCE(v_doc#>>'{node,replay_lag_s}', '?'));
     END IF;
+    IF NOT (v_doc#>>'{node,is_control_node}')::BOOLEAN THEN
+        v_out := v_out || format(E'\nGerado fora do nó de controle (system_identifier %s): deploy, agendamento e '
+                                 'jobs globais agem só nele.\n', v_doc#>>'{node,control_node}');
+    END IF;
+    IF (v_doc#>>'{node,node_count}')::INT > 1 OR NOT (v_doc#>>'{node,ids_interleaved}')::BOOLEAN THEN
+        v_out := v_out || format(E'\nGerado no nó %s de %s (multi-primário).%s\n',
+                                 v_doc#>>'{node,node_index}', v_doc#>>'{node,node_count}',
+                                 CASE WHEN NOT (v_doc#>>'{node,ids_interleaved}')::BOOLEAN
+                                      THEN ' Há sequências do motor fora do intercalamento: rode conduit.configure_node de novo.' ELSE '' END);
+    END IF;
     FOR s IN SELECT * FROM dag_engine.fn_diagnose_sections() ORDER BY ord LOOP
         v_out := v_out || format(E'\n## %s\n\n', s.title);
         IF s.section = 'mermaid' THEN
@@ -1695,6 +1837,64 @@ BEGIN
 END;
 $$;
 
+-- Cubo de ocupação (#94): argumentos de conduit.occupancy. Devolve o grão em segundos.
+CREATE OR REPLACE FUNCTION dag_engine.fn_occupancy_grain(p_from TIMESTAMP, p_to TIMESTAMP, p_grain INTERVAL)
+RETURNS NUMERIC LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    v_secs NUMERIC := EXTRACT(EPOCH FROM p_grain);
+BEGIN
+    IF p_from IS NULL OR p_to IS NULL OR p_to <= p_from THEN
+        RAISE EXCEPTION 'Janela inválida: to_ts (%) deve ser posterior a from_ts (%)', p_to, p_from;
+    END IF;
+    IF p_grain IS NULL OR v_secs < 60 OR v_secs % 60 <> 0
+       OR EXTRACT(MONTH FROM p_grain) <> 0 OR EXTRACT(YEAR FROM p_grain) <> 0 THEN
+        RAISE EXCEPTION 'grain inválido (%): use um múltiplo de 1 minuto, sem meses nem anos', p_grain
+            USING HINT = 'Ex.: ''1 minute'', ''15 minutes'', ''1 hour'', ''1 day''.';
+    END IF;
+    IF EXTRACT(EPOCH FROM p_to - p_from) / v_secs > 100000 THEN
+        RAISE EXCEPTION 'Janela com mais de 100000 intervalos de %: aumente o grain ou encurte a janela', p_grain;
+    END IF;
+    RETURN v_secs;
+END;
+$$;
+
+-- Ocupação do DAG e dos DAGs que ele dispara (dag_medallion.gold_occupancy_cube), por
+-- intervalo do grão (alinhado a 2000-01-01 00:00; o primeiro contém from_ts) até to_ts.
+-- Intervalo sem atividade aparece com zero. Médias: segundos-task / duração do intervalo;
+-- picos: o maior do intervalo; tempos com fila e sem slot livre: somados.
+CREATE OR REPLACE FUNCTION conduit.occupancy(dag_name TEXT, from_ts TIMESTAMP, to_ts TIMESTAMP,
+                                             grain INTERVAL DEFAULT INTERVAL '1 minute')
+RETURNS TABLE (dag_name TEXT, bucket_start TIMESTAMP, bucket_end TIMESTAMP,
+               running_avg NUMERIC, running_peak INT, queued_avg NUMERIC, queued_peak INT,
+               worker_slots INT, occupancy_pct NUMERIC, queued_seconds NUMERIC, saturated_seconds NUMERIC)
+LANGUAGE sql STABLE AS $$
+    WITH g AS (   -- valida os argumentos; o passo vem daqui, então é avaliado antes da série
+        SELECT s.secs, make_interval(secs => s.secs) AS step
+        FROM (SELECT dag_engine.fn_occupancy_grain(occupancy.from_ts, occupancy.to_ts, occupancy.grain) AS secs) s
+    ),
+    fam AS (SELECT f.dag_name, f.depth FROM dag_engine.fn_dag_family(occupancy.dag_name) f),
+    b AS (
+        SELECT bs AS bucket_start, bs + g.step AS bucket_end, g.secs
+        FROM g, generate_series(date_bin(g.step, occupancy.from_ts, TIMESTAMP '2000-01-01'),
+                                occupancy.to_ts - INTERVAL '1 microsecond', g.step) bs
+    )
+    SELECT fam.dag_name::TEXT, b.bucket_start, b.bucket_end,
+           round(COALESCE(sum(c.running_task_seconds), 0) / b.secs, 3),
+           COALESCE(max(c.running_peak), 0),
+           round(COALESCE(sum(c.queued_task_seconds), 0) / b.secs, 3),
+           COALESCE(max(c.queued_peak), 0),
+           max(c.worker_slots),
+           round(100 * COALESCE(sum(c.running_task_seconds / c.worker_slots), 0) / b.secs, 2),
+           COALESCE(sum(c.queued_seconds), 0),
+           COALESCE(sum(c.saturated_seconds), 0)
+    FROM fam CROSS JOIN b
+    LEFT JOIN dag_medallion.gold_occupancy_cube c
+           ON c.dag_name = fam.dag_name
+          AND c.bucket_start >= b.bucket_start AND c.bucket_start < b.bucket_end
+    GROUP BY fam.dag_name, fam.depth, b.bucket_start, b.bucket_end, b.secs
+    ORDER BY b.bucket_start, fam.depth, fam.dag_name;
+$$;
+
 -- ------------------------------------------------------------------------------
 -- Documentação (\dn+, \df+, \dv+ e ferramentas de catálogo leem estes comentários)
 -- ------------------------------------------------------------------------------
@@ -1704,7 +1904,7 @@ ALTER FUNCTION dag_engine.fn_dag_to_mermaid(TEXT, INT, BOOLEAN, BOOLEAN, BOOLEAN
 COMMENT ON SCHEMA conduit IS
     'API pública do pg_conduit (estável). Ações: deploy, run, catchup, clear_run, reset_dag. '
     'Consulta: dags, runs, versions, run_status(), validate_spec(), mermaid(), diff_versions(), lineage_check(). '
-    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), version_impact(), concurrency(), audit_trail(), throughput(), reliability(), health_history(), anomalies(), alerts(), check_alerts(), schedules(), diagnose(). '
+    'Diagnóstico por DAG: health(), run_profile(), version_performance(), task_performance(), diff_versions(dag), report(), version_impact(), concurrency(), audit_trail(), throughput(), reliability(), health_history(), anomalies(), alerts(), check_alerts(), schedules(), diagnose(), executions(), quality(). '
     'Data contracts: contracts, contract_results, check_contract().';
 COMMENT ON SCHEMA dag_engine IS
     'Interno do pg_conduit: metadados, execução e versionamento. Use o schema conduit; '
@@ -1835,7 +2035,7 @@ COMMENT ON FUNCTION conduit.health_history(TEXT) IS
 COMMENT ON FUNCTION conduit.anomalies(TEXT) IS
     'Duração fora do normal (z-score), volume fora do normal e incidentes classificados pela topologia.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT) IS
-    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, version_impact, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, mermaid.';
+    'Diagnóstico do DAG (e dos que ele dispara) num JSONB: dag, report, run_profile, health, version_performance, task_performance, diff, contracts, lineage, version_impact, concurrency, audit_trail, throughput, reliability, health_history, anomalies, alerts, remote_dags, mermaid, quality.';
 COMMENT ON FUNCTION conduit.diagnose(TEXT, TEXT) IS
     'O diagnóstico como texto: format ''json'' (indentado) ou ''markdown'' (uma tabela por seção e o Mermaid num bloco).';
 COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
@@ -1843,6 +2043,11 @@ COMMENT ON FUNCTION conduit.diff_versions(TEXT) IS
 COMMENT ON FUNCTION conduit.report(TEXT) IS
     'Resumo de plantão da última run do DAG e dos DAGs que ele dispara: status, falhas, retries, '
     'breaches de SLA e anomalias (dag_semantic.rpt_oncall_handoff).';
+COMMENT ON FUNCTION conduit.occupancy(TEXT, TIMESTAMP, TIMESTAMP, INTERVAL) IS
+    'Cubo de ocupação do DAG e dos DAGs que ele dispara, por intervalo do grain (padrão 1 minuto, múltiplo de '
+    '1 minuto): tasks rodando e na fila (média e pico), ocupação dos worker_slots, tempo com fila e tempo com fila '
+    'sem slot livre. Intervalo sem atividade aparece com zero. Lê dag_medallion.gold_occupancy_cube, carregado no '
+    'refresh global (só os minutos novos).';
 -- ------------------------------------------------------------------------------
 -- Camada das tabelas (#68): a camada de uma task no Mermaid é a da tabela que ela
 -- escreve. Propriedade da tabela, não do DAG (uma tabela Bronze serve a vários DAGs).
@@ -1860,6 +2065,7 @@ DECLARE
     v_dags  TEXT;
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.set_layer');
+    PERFORM dag_engine.fn_assert_control_node('conduit.set_layer');
     IF v_layer IS NULL OR v_layer NOT IN ('Bronze', 'Silver', 'Gold', 'Semantic') THEN
         RAISE EXCEPTION 'camada "%" inválida: use Bronze, Silver, Gold ou Semantic', set_layer.layer;
     END IF;
@@ -1901,6 +2107,7 @@ DECLARE
     v_n INT;
 BEGIN
     PERFORM dag_engine.fn_assert_primary('conduit.unset_layer');
+    PERFORM dag_engine.fn_assert_control_node('conduit.unset_layer');
     DELETE FROM dag_engine.table_layer_registry r
     USING pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE c.oid = ANY(tables) AND r.table_schema = n.nspname AND r.table_name = c.relname;
@@ -1972,6 +2179,16 @@ COMMENT ON FUNCTION conduit.unset_executor(TEXT) IS
 COMMENT ON FUNCTION conduit.install_executor(TEXT) IS
     'Instala no executor conduit_executor.run_task e, se ele não é um nó pg_conduit, as funções de contexto '
     '(conduit.run_date, conduit.in_chunk, conduit.report_rows...). Idempotente.';
+COMMENT ON FUNCTION conduit.set_control_node() IS
+    'Multi-primário (#102): faz deste nó (system_identifier) o nó de controle, o único onde deploy, reset_dag, '
+    'set_layer/unset_layer, set_executor/unset_executor, set_remote/unset_remote e check_alerts rodam e onde os '
+    'jobs do pg_cron (runs agendadas, dag_alert_check, dag_recover_runs) agem. Devolve o system_identifier.';
+COMMENT ON FUNCTION conduit.unset_control_node() IS
+    'Remove a designação do nó de controle: todo nó volta a agir como nó único. FALSE se não havia.';
+COMMENT ON VIEW conduit.control_node IS
+    'Nó de controle designado (#102): system_identifier, quando foi definido e se é este nó. Vazia = nó único.';
+COMMENT ON TABLE dag_engine.control_node IS
+    'Interno: o nó de controle (uma linha, replicada). Use conduit.set_control_node e conduit.control_node.';
 COMMENT ON VIEW conduit.coordinators IS
     'Lease de coordenador por run em andamento (#75): nó (system_identifier), timeline e pid de quem '
     'coordena, prazo e tempo restante. expired = coordenador morto ou travado; o lease pode ser assumido.';

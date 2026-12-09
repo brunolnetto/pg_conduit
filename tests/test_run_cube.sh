@@ -9,7 +9,7 @@
 #   rc_fail  : rc_bad falha em 2023-03-02, rc_after vira UPSTREAM_FAILED
 #   rc_orq   : dispara rc_kid (origem orchestrator, família em conduit.run_facts)
 #   rc_bf    : catchup (BACKFILL também carrega o cubo, origem catchup)
-#   rc_cr    : o caminho do job do pg_cron (dag_engine.proc_run_scheduled)
+#   rc_cr    : o caminho do job do pg_cron (dag_engine.proc_scheduled_run)
 #
 # A gravação de trigger_source pelo job do pg_cron, por conduit.recover_runs e pelo
 # trigger remoto também é verificada em test_cron.sh, test_failover_recovery.sh e
@@ -50,7 +50,7 @@ expect_value "o orquestrador é manual, a run que ele dispara é orchestrator" "
 expect_ok "conduit.catchup" "CALL conduit.catchup('rc_bf', '2023-03-01', '2023-03-03')"
 expect_value "conduit.catchup grava catchup" "catchup,catchup,catchup" \
     "SELECT string_agg(trigger_source, ',' ORDER BY run_date) FROM dag_engine.dag_runs WHERE dag_name = 'rc_bf'"
-expect_ok "o caminho do job do pg_cron" "CALL dag_engine.proc_run_scheduled('rc_cr', '2023-03-05')"
+expect_ok "o caminho do job do pg_cron" "CALL dag_engine.proc_scheduled_run('rc_cr', '2023-03-05')"
 expect_value "o job do pg_cron grava cron" "cron" "$(source_of rc_cr 2023-03-05)"
 expect_ok "proc_run_dag direto (compatibilidade)" "CALL dag_engine.proc_run_dag('rc_cr', '2023-03-06', FALSE)"
 expect_value "proc_run_dag direto, sem origem na sessão: manual" "manual" "$(source_of rc_cr 2023-03-06)"

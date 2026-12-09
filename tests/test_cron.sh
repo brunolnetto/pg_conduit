@@ -32,7 +32,8 @@ jobs_of() { echo "SELECT COALESCE(string_agg(schedule || '|' || active, ',' ORDE
 section "Registro e troca de schedule"
 deploy "$(spec cr_dag "$TASKS" "\"schedule\": \"$SCHED_A\"")"
 expect_value "deploy com schedule registra o job dag_run_<dag>" "$SCHED_A|true" "$(jobs_of cr_dag)"
-expect_value "o job chama proc_run_scheduled com D-1" "CALL dag_engine.proc_run_scheduled('cr_dag', CURRENT_DATE - 1)" \
+expect_value "o job chama proc_scheduled_run com D-1 (só age no nó de controle, #102)" \
+    "CALL dag_engine.proc_scheduled_run('cr_dag', CURRENT_DATE - 1)" \
     "SELECT command FROM cron.job WHERE jobname = 'dag_run_cr_dag'"
 expect_ok "o comando do job, executado como o pg_cron o executa" \
     "$(value "SELECT command FROM cron.job WHERE jobname = 'dag_run_cr_dag'")"

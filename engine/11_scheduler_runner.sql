@@ -45,8 +45,8 @@ BEGIN
 
     -- Agenda: schedule do manifest é literalmente a cron expression
     -- Convenção D-1: passa CURRENT_DATE - 1 para processar o dia anterior.
-    -- proc_run_scheduled marca a run com trigger_source = cron (#91).
-    v_sql := format('CALL dag_engine.proc_run_scheduled(%L, CURRENT_DATE - 1)', p_dag_name);
+    -- proc_scheduled_run (engine/13) só age no primário e no nó de controle (#102).
+    v_sql := format('CALL dag_engine.proc_scheduled_run(%L, CURRENT_DATE - 1)', p_dag_name);
 
     PERFORM cron.schedule(v_job_name, v_schedule, v_sql);
 
@@ -77,33 +77,6 @@ BEGIN
                          ELSE 'manual' END);
 END;
 $$;
-
--- proc_run_scheduled: o comando do job do pg_cron (proc_register_cron_job). Roda a run
--- como proc_run_dag fazia antes, marcada com trigger_source = cron.
-CREATE OR REPLACE PROCEDURE dag_engine.proc_run_scheduled(p_dag_name TEXT, p_data DATE)
-LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM set_config('conduit.trigger_source', 'cron', true);
-    CALL dag_engine.proc_run_dag(p_dag_name, p_data);
-END;
-$$;
-
--- Migração (#91): jobs registrados antes chamam proc_run_dag direto (a run ficaria com
--- trigger_source = manual); são registrados de novo com o comando atual.
-DO $$
-DECLARE
-    v_job RECORD;
-BEGIN
-    IF EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron') THEN
-        FOR v_job IN
-            SELECT substr(j.jobname, length('dag_run_') + 1) AS dag_name
-            FROM cron.job j
-            WHERE j.jobname LIKE 'dag\_run\_%' AND j.command LIKE 'CALL dag_engine.proc_run_dag(%'
-        LOOP
-            CALL dag_engine.proc_register_cron_job(v_job.dag_name);
-        END LOOP;
-    END IF;
-END $$;
 
 -- fn_worker_dsn: DSN das sessões de worker (dispatch de tasks e conduit.trigger_dag).
 -- Configurável: ALTER DATABASE ... SET dag_engine.worker_dsn = 'host=... dbname=... user=...';
@@ -1100,9 +1073,15 @@ BEGIN
     -- Fecha conexões dblink órfãs antes de deletar metadados
     CALL dag_engine.proc_cleanup_orphan_workers(v_run_id);
 
+    -- Cubo de ocupação (#94): carrega os minutos fechados antes que as transições sumam.
+    -- A ocupação passada fica: os workers estiveram ocupados, e uma nova execução da
+    -- data cai em outros minutos.
+    CALL dag_medallion.proc_upsert_occupancy_cube();
+
     DELETE FROM dag_medallion.brnz_state_transitions_snap WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.gold_execution_cube         WHERE run_id = v_run_id;
+    DELETE FROM dag_medallion.gold_quality_cube           WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.gold_run_cube               WHERE run_id = v_run_id;   -- #91
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = v_run_id;
     DELETE FROM dag_medallion.dim_run                     WHERE run_id = v_run_id;
@@ -1149,6 +1128,8 @@ BEGIN
     DELETE FROM dag_medallion.brnz_state_transitions_snap WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.brnz_task_instances_snap    WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.gold_execution_cube         WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_medallion.gold_quality_cube           WHERE run_id = ANY(v_runs);
+    DELETE FROM dag_medallion.gold_occupancy_cube         WHERE dag_name = p_dag_name;
     DELETE FROM dag_medallion.gold_run_cube               WHERE run_id = ANY(v_runs);   -- #91
     DELETE FROM dag_medallion.fato_task_exec              WHERE run_id = ANY(v_runs);
     DELETE FROM dag_medallion.dim_run                     WHERE dag_name = p_dag_name;
