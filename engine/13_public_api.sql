@@ -1556,7 +1556,10 @@ BEGIN
                                    'is_replica',     pg_is_in_recovery(),
                                    'last_replay_at', CASE WHEN pg_is_in_recovery() THEN pg_last_xact_replay_timestamp() END,
                                    'replay_lag_s',   CASE WHEN pg_is_in_recovery() THEN
-                                       round(extract(epoch FROM now() - pg_last_xact_replay_timestamp())::NUMERIC, 1) END),
+                                       round(extract(epoch FROM now() - pg_last_xact_replay_timestamp())::NUMERIC, 1) END)
+                               -- Multi-primário (#101): índice e quantidade de nós (0 de 1 sem
+                               -- configuração) e se as sequências do motor estão intercaladas
+                               || (SELECT to_jsonb(n) FROM dag_engine.fn_node_ids_status() n),
         'dag',                 (SELECT to_jsonb(d) FROM conduit.dags d WHERE d.dag_name = v_dag),
         'report',              (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.report(v_dag) x),
         'run_profile',         (SELECT COALESCE(jsonb_agg(to_jsonb(x)), '[]') FROM conduit.run_profile(v_dag) x),
@@ -1627,6 +1630,12 @@ BEGIN
     IF (v_doc#>>'{node,is_replica}')::BOOLEAN THEN
         v_out := v_out || format(E'\nGerado numa réplica: dados com %s s de defasagem de replicação.\n',
                                  COALESCE(v_doc#>>'{node,replay_lag_s}', '?'));
+    END IF;
+    IF (v_doc#>>'{node,node_count}')::INT > 1 OR NOT (v_doc#>>'{node,ids_interleaved}')::BOOLEAN THEN
+        v_out := v_out || format(E'\nGerado no nó %s de %s (multi-primário).%s\n',
+                                 v_doc#>>'{node,node_index}', v_doc#>>'{node,node_count}',
+                                 CASE WHEN NOT (v_doc#>>'{node,ids_interleaved}')::BOOLEAN
+                                      THEN ' Há sequências do motor fora do intercalamento: rode conduit.configure_node de novo.' ELSE '' END);
     END IF;
     FOR s IN SELECT * FROM dag_engine.fn_diagnose_sections() ORDER BY ord LOOP
         v_out := v_out || format(E'\n## %s\n\n', s.title);

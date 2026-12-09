@@ -26,3 +26,4 @@
 \ir engine/12_proactive_observability.sql
 \ir engine/13_public_api.sql
 \ir engine/14_data_contracts.sql
+\ir engine/15_node_ids.sql
