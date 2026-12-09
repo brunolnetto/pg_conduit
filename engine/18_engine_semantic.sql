@@ -24,43 +24,65 @@
 -- mudou. Uma definição que mude o tipo de uma coluna declarada por uma função por DAG é
 -- recusada na compilação (engine_queries.types), e o deploy inteiro é desfeito.
 --
--- Fontes. Cada cubo é um modelo (engine_executions, engine_runs, engine_quality,
--- engine_occupancy, engine_changes, engine_incidents). As funções por DAG leem hoje
--- fontes que os cubos não cobrem linha a linha (runs em andamento, task_instances,
--- fato_task_exec de antes dos cubos); para dar exatamente o mesmo resultado, elas usam
--- modelos sobre essas mesmas fontes:
+-- Fontes (#126). Cada cubo é um modelo (engine_executions, engine_runs, engine_quality,
+-- engine_occupancy, engine_changes, engine_incidents), e os cubos são a fonte canônica
+-- das funções por DAG: duráveis (LOGGED: sobrevivem a failover com o estado transitório
+-- UNLOGGED, que chega vazio ao primário novo) e completos (o histórico de antes deles
+-- entra na carga do motor, dag_medallion.proc_load_missing_cubes). A fonte viva só entra
+-- onde a função mostra o estado atual e o cubo ainda não tem a run:
+--   engine_task_runs       run × task lógica: do cubo de execução se a run já está nele,
+--                          de task_instances se não (is_open). A única fonte do wall da
+--                          task: task_performance vê as duas, version_impact só as fechadas.
+--   engine_executions      sucesso, p95, fila e chunks de version_impact
+--   engine_runs            runs e taxa de sucesso de reliability: só as runs terminadas
+--                          (uma run em andamento não é uma run sem sucesso)
 --   engine_run_log         dag_engine.dag_runs (todas as runs, inclusive em andamento)
---   engine_task_runs       run × task lógica, de task_instances (task_performance)
---   engine_task_executions execução final, de fato_task_exec (version_impact)
---   engine_task_run_execs  run × task lógica, de fato_task_exec (wall de version_impact)
+--   engine_task_executions, engine_task_run_execs: execução final e run × task lógica, do
+--                          cubo de execução; mantidos por compatibilidade (#98)
 -- ==============================================================================
 
 -- ------------------------------------------------------------------------------
 -- Fontes dos modelos que não são cubos
 -- ------------------------------------------------------------------------------
--- Run × task lógica (chunks somados), das task_instances vivas: wall = primeiro início
--- → último fim dos pedaços; trabalho = soma das durações; succeeded = todos em SUCCESS
+-- Run × task lógica (chunks somados): wall = primeiro início → último fim dos pedaços;
+-- trabalho = soma das durações; succeeded = todos em SUCCESS. A run já carregada no cubo
+-- de execução vem das execuções finais dele; a que ainda não está nele (em andamento, ou
+-- terminada e à espera da carga) vem de task_instances, com is_open (#126). Para a mesma
+-- run as duas dão o mesmo valor: a execução final do cubo é a linha de task_instances.
 CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_runs AS
+SELECT c.run_id, c.dag_name::TEXT AS dag_name, c.version_id, c.run_date, c.run_type::TEXT AS run_type,
+       c.logical_task_name::TEXT                                     AS task_name,
+       count(*)::INT                                                 AS pieces,
+       bool_and(c.outcome = 'SUCCESS')                               AS succeeded,
+       extract(epoch FROM (max(c.end_ts) - min(c.start_ts))) * 1000  AS wall_ms,
+       sum(c.duration_ms)                                            AS work_ms,
+       FALSE                                                         AS is_open
+FROM dag_medallion.gold_execution_cube c
+WHERE c.is_final_attempt
+GROUP BY c.run_id, c.dag_name, c.version_id, c.run_date, c.run_type, c.logical_task_name
+UNION ALL
 SELECT r.run_id, r.dag_name::TEXT AS dag_name, r.version_id, r.run_date, r.run_type::TEXT AS run_type,
        COALESCE(ti.parent_task, ti.task_name)::TEXT                    AS task_name,
        count(*)::INT                                                  AS pieces,
        bool_and(ti.status = 'SUCCESS')                                AS succeeded,
        extract(epoch FROM (max(ti.end_ts) - min(ti.start_ts))) * 1000 AS wall_ms,
-       sum(ti.duration_ms)                                            AS work_ms
+       sum(ti.duration_ms)                                            AS work_ms,
+       TRUE                                                           AS is_open
 FROM dag_engine.dag_runs r
 JOIN dag_engine.task_instances ti ON ti.run_id = r.run_id
+WHERE NOT EXISTS (SELECT 1 FROM dag_medallion.gold_execution_cube c WHERE c.run_id = r.run_id)
 GROUP BY r.run_id, r.dag_name, r.version_id, r.run_date, r.run_type, COALESCE(ti.parent_task, ti.task_name);
 
--- Execução final de cada task em cada run (Silver), com o DAG e a versão da run
+-- Execução final de cada task em cada run, do cubo de execução (#126; era o fato com
+-- dag_runs), com o DAG e a versão da run
 CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_executions AS
-SELECT f.run_id, dr.dag_name::TEXT AS dag_name, dr.version_id, f.run_date, f.run_type::TEXT AS run_type,
-       f.task_name::TEXT AS task_name, regexp_replace(f.task_name, '_chunk_\d+$', '') AS logical_task_name,
-       f.final_status::TEXT AS final_status, f.had_retry, f.duration_ms, f.queue_wait_ms, f.start_ts, f.end_ts
-FROM dag_medallion.fato_task_exec f
-JOIN dag_engine.dag_runs dr ON dr.run_id = f.run_id
-WHERE f.is_final_attempt;
+SELECT c.run_id, c.dag_name::TEXT AS dag_name, c.version_id, c.run_date, c.run_type::TEXT AS run_type,
+       c.task_name::TEXT AS task_name, c.logical_task_name::TEXT AS logical_task_name,
+       c.outcome::TEXT AS final_status, c.had_retry, c.duration_ms, c.queue_wait_ms, c.start_ts, c.end_ts
+FROM dag_medallion.gold_execution_cube c
+WHERE c.is_final_attempt;
 
--- Run × task lógica das execuções finais (Silver): wall, trabalho e succeeded (#62)
+-- Run × task lógica das execuções finais (cubo): wall, trabalho e succeeded (#62)
 CREATE OR REPLACE VIEW dag_semantic.vw_engine_task_run_execs AS
 SELECT run_id, dag_name, version_id, run_date, run_type, logical_task_name,
        bool_and(final_status = 'SUCCESS')                             AS succeeded,
@@ -84,7 +106,7 @@ BEGIN
                         "logical_task_name": {"expr": "logical_task_name::TEXT"}, "version": {"expr": "version_tag::TEXT"},
                         "run_type": {"expr": "run_type::TEXT"}, "outcome": {"expr": "outcome::TEXT"},
                         "error_class": {"expr": "error_class::TEXT"}, "attempt": {}, "is_final_attempt": {}, "had_retry": {},
-                        "is_chunk": {}, "topological_layer": {}, "run_date": {"type": "time"}}',
+                        "is_chunk": {}, "topological_layer": {}, "version_id": {}, "run_date": {"type": "time"}}',
         measures   => '{"engine_exec_final": {"agg": "sum_boolean", "expr": "is_final_attempt"},
                         "engine_exec_final_ok": {"agg": "sum_boolean", "expr": "is_final_attempt AND outcome = ''SUCCESS''"},
                         "engine_exec_final_retried": {"agg": "sum_boolean", "expr": "is_final_attempt AND had_retry"},
@@ -92,7 +114,10 @@ BEGIN
                                                "expr": "CASE WHEN is_final_attempt AND outcome = ''SUCCESS'' THEN duration_ms END"},
                         "engine_exec_ok_p95": {"agg": "percentile", "p": 0.95,
                                                "expr": "CASE WHEN is_final_attempt AND outcome = ''SUCCESS'' THEN duration_ms END"},
-                        "engine_exec_rows": {"agg": "sum", "expr": "rows_processed"}}',
+                        "engine_exec_rows": {"agg": "sum", "expr": "rows_processed"},
+                        "engine_exec_final_tasks": {"agg": "count_distinct", "expr": "CASE WHEN is_final_attempt THEN task_name END"},
+                        "engine_exec_ok_queue_avg": {"agg": "avg",
+                                                     "expr": "CASE WHEN is_final_attempt AND outcome = ''SUCCESS'' THEN queue_wait_ms END"}}',
         description => 'Telemetria do motor: cubo de execução (dag_medallion.gold_execution_cube), uma linha por run × task × tentativa.'),
     conduit.metric('engine_executions', measure => 'engine_exec_final',
         description => 'Execuções (tentativa final de cada task em cada run).'),
@@ -112,6 +137,10 @@ BEGIN
         description => 'p95 da duração das execuções bem-sucedidas (ms).'),
     conduit.metric('engine_rows_processed', measure => 'engine_exec_rows',
         description => 'Linhas processadas (conduit.report_rows).'),
+    conduit.metric('engine_execution_tasks', measure => 'engine_exec_final_tasks',
+        description => 'Tasks físicas (chunks) distintas executadas.'),
+    conduit.metric('engine_execution_queue_wait_ms', measure => 'engine_exec_ok_queue_avg',
+        description => 'Espera média na fila das execuções bem-sucedidas (ms).'),
 
     -- Cubo de run (#91)
     conduit.semantic_model('engine_runs', 'dag_medallion.gold_run_cube',
@@ -125,7 +154,9 @@ BEGIN
                         "engine_run_wall_p95": {"agg": "percentile", "p": 0.95, "expr": "wall_ms"},
                         "engine_run_parallelism_avg": {"agg": "avg", "expr": "avg_parallelism"},
                         "engine_run_critical_path_avg": {"agg": "avg", "expr": "critical_path_ms"},
-                        "engine_run_queue_avg": {"agg": "avg", "expr": "queue_ms"}}',
+                        "engine_run_queue_avg": {"agg": "avg", "expr": "queue_ms"},
+                        "engine_run_n": {"agg": "count"},
+                        "engine_run_ok": {"agg": "sum_boolean", "expr": "run_status = ''SUCCESS''"}}',
         description => 'Telemetria do motor: cubo de run (dag_medallion.gold_run_cube), uma linha por run processada.'),
     conduit.metric('engine_run_wall_ms', measure => 'engine_run_wall_avg',
         description => 'Wall médio da run, da criação ao fim (ms).'),
@@ -138,7 +169,8 @@ BEGIN
     conduit.metric('engine_run_queue_ms', measure => 'engine_run_queue_avg',
         description => 'Fila média por run: soma das esperas das execuções finais (ms).'),
 
-    -- Runs (dag_engine.dag_runs): todas, inclusive as em andamento (conduit.reliability)
+    -- Runs (dag_engine.dag_runs): todas, inclusive as em andamento. As métricas de runs
+    -- (conduit.reliability) leem o cubo de run: só as terminadas (#126)
     conduit.semantic_model('engine_run_log', 'dag_engine.dag_runs',
         entities   => '{"engine_run": {"type": "foreign", "expr": "run_id"}}',
         dimensions => '{"dag_name": {"expr": "dag_name::TEXT"}, "run_type": {"expr": "run_type::TEXT"},
@@ -146,23 +178,25 @@ BEGIN
         measures   => '{"engine_run_log_runs": {"agg": "count"},
                         "engine_run_log_ok": {"agg": "sum_boolean", "expr": "status = ''SUCCESS''"}}',
         description => 'Telemetria do motor: runs (dag_engine.dag_runs), inclusive as em andamento.'),
-    conduit.metric('engine_run_count', measure => 'engine_run_log_runs', description => 'Runs.'),
-    conduit.metric('engine_run_ok_count', measure => 'engine_run_log_ok', description => 'Runs que terminaram em SUCCESS.'),
+    conduit.metric('engine_run_count', measure => 'engine_run_n',
+        description => 'Runs terminadas (cubo de run: a run entra nele quando termina).'),
+    conduit.metric('engine_run_ok_count', measure => 'engine_run_ok', description => 'Runs que terminaram em SUCCESS.'),
     conduit.metric('engine_run_success_rate', type => 'derived', expr => '100.0 * ok / nullif(n, 0)',
         metrics => '[{"name": "engine_run_ok_count", "alias": "ok"}, {"name": "engine_run_count", "alias": "n"}]',
-        description => 'Taxa de sucesso das runs, em % (conduit.reliability).'),
+        description => 'Taxa de sucesso das runs terminadas, em % (conduit.reliability).'),
 
-    -- Run × task lógica, de task_instances (conduit.task_performance)
+    -- Run × task lógica: do cubo de execução, ou de task_instances se a run ainda não está
+    -- nele (is_open) (conduit.task_performance e o wall de conduit.version_impact)
     conduit.semantic_model('engine_task_runs', 'dag_semantic.vw_engine_task_runs',
         entities   => '{"engine_run": {"type": "foreign", "expr": "run_id"}}',
         dimensions => '{"dag_name": {}, "task_name": {}, "version_id": {}, "run_type": {}, "succeeded": {},
-                        "run_date": {"type": "time"}}',
+                        "is_open": {}, "run_date": {"type": "time"}}',
         measures   => '{"engine_task_runs_ok": {"agg": "sum_boolean", "expr": "succeeded"},
                         "engine_task_pieces_max": {"agg": "max", "expr": "pieces"},
                         "engine_task_wall_avg": {"agg": "avg", "expr": "wall_ms"},
                         "engine_task_wall_p50": {"agg": "percentile", "p": 0.5, "expr": "wall_ms"},
                         "engine_task_work_avg": {"agg": "avg", "expr": "work_ms"}}',
-        description => 'Telemetria do motor: run × task lógica (chunks somados), das task_instances.'),
+        description => 'Telemetria do motor: run × task lógica (chunks somados), do cubo de execução; a run que ainda não está nele vem de task_instances (is_open).'),
     conduit.metric('engine_task_chunks', measure => 'engine_task_pieces_max',
         description => 'Pedaços (chunks) da task lógica numa run.'),
     conduit.metric('engine_task_ok_runs', measure => 'engine_task_runs_ok',
@@ -174,7 +208,7 @@ BEGIN
     conduit.metric('engine_task_work_ms', measure => 'engine_task_work_avg', filter => 'succeeded = TRUE',
         description => 'Trabalho médio da task lógica (soma das durações dos pedaços), nas runs bem-sucedidas (ms).'),
 
-    -- Execução final, de fato_task_exec (conduit.version_impact)
+    -- Execução final, do cubo de execução (compatibilidade: version_impact usa engine_executions)
     conduit.semantic_model('engine_task_executions', 'dag_semantic.vw_engine_task_executions',
         entities   => '{"engine_run": {"type": "foreign", "expr": "run_id"}}',
         dimensions => '{"dag_name": {}, "task_name": {}, "logical_task_name": {}, "version_id": {}, "run_type": {},
@@ -184,12 +218,12 @@ BEGIN
                         "engine_texec_chunks": {"agg": "count_distinct", "expr": "task_name"},
                         "engine_texec_p95": {"agg": "percentile", "p": 0.95, "expr": "duration_ms"},
                         "engine_texec_queue_avg": {"agg": "avg", "expr": "queue_wait_ms"}}',
-        description => 'Telemetria do motor: execução final de cada task em cada run (dag_medallion.fato_task_exec).'),
+        description => 'Telemetria do motor: execução final de cada task em cada run, do cubo de execução (dag_medallion.gold_execution_cube).'),
     conduit.metric('engine_task_executions', measure => 'engine_texec_n', description => 'Execuções finais.'),
     conduit.metric('engine_task_ok_executions', measure => 'engine_texec_ok', description => 'Execuções finais em SUCCESS.'),
     conduit.metric('engine_task_success_rate', type => 'derived', expr => '100.0 * ok / nullif(n, 0)',
         metrics => '[{"name": "engine_task_ok_executions", "alias": "ok"}, {"name": "engine_task_executions", "alias": "n"}]',
-        description => 'Taxa de sucesso das execuções finais, em % (conduit.version_impact).'),
+        description => 'Taxa de sucesso das execuções finais, em %.'),
     conduit.metric('engine_task_chunk_count', measure => 'engine_texec_chunks',
         description => 'Tasks físicas (chunks) distintas.'),
     conduit.metric('engine_task_p95_ms', measure => 'engine_texec_p95', filter => 'final_status = ''SUCCESS''',
@@ -197,14 +231,15 @@ BEGIN
     conduit.metric('engine_task_queue_wait_ms', measure => 'engine_texec_queue_avg', filter => 'final_status = ''SUCCESS''',
         description => 'Espera média na fila das execuções bem-sucedidas (ms).'),
 
-    -- Run × task lógica, de fato_task_exec (wall de conduit.version_impact, #62)
+    -- Run × task lógica das execuções finais, do cubo de execução (compatibilidade: o wall de
+    -- version_impact é engine_task_wall_ms)
     conduit.semantic_model('engine_task_run_execs', 'dag_semantic.vw_engine_task_run_execs',
         entities   => '{"engine_run": {"type": "foreign", "expr": "run_id"}}',
         dimensions => '{"dag_name": {}, "logical_task_name": {}, "version_id": {}, "run_type": {}, "succeeded": {},
                         "run_date": {"type": "time"}}',
         measures   => '{"engine_trexec_wall_avg": {"agg": "avg", "expr": "wall_ms"},
                         "engine_trexec_work_avg": {"agg": "avg", "expr": "work_ms"}}',
-        description => 'Telemetria do motor: run × task lógica das execuções finais (dag_medallion.fato_task_exec).'),
+        description => 'Telemetria do motor: run × task lógica das execuções finais, do cubo de execução (dag_medallion.gold_execution_cube).'),
     conduit.metric('engine_task_exec_wall_ms', measure => 'engine_trexec_wall_avg', filter => 'succeeded = TRUE',
         description => 'Wall médio da task lógica nas runs bem-sucedidas, das execuções finais (ms).'),
     conduit.metric('engine_task_exec_work_ms', measure => 'engine_trexec_work_avg', filter => 'succeeded = TRUE',
@@ -501,16 +536,16 @@ INSERT INTO dag_semantic.engine_queries AS q (name, metrics, group_by, "where", 
      ARRAY['dag_name', 'task_name', 'version_id'], NULL, 'day',
      'conduit.task_performance', ARRAY['TEXT', 'TEXT', 'INT', 'INT', 'NUMERIC', 'NUMERIC', 'NUMERIC', 'NUMERIC']),
     ('version_impact',
-     ARRAY['engine_task_chunk_count', 'engine_task_executions', 'engine_task_success_rate'],
+     ARRAY['engine_execution_tasks', 'engine_executions', 'engine_execution_success_rate'],
      ARRAY['dag_name', 'logical_task_name', 'version_id'], 'run_type = ''INCREMENTAL''', 'day',
      'conduit.version_impact', ARRAY['TEXT', 'TEXT', 'INT', 'NUMERIC', 'NUMERIC', 'NUMERIC']),
     ('version_impact_chunks',
-     ARRAY['engine_task_p95_ms', 'engine_task_queue_wait_ms'],
+     ARRAY['engine_execution_p95_ms', 'engine_execution_queue_wait_ms'],
      ARRAY['dag_name', 'logical_task_name', 'version_id', 'task_name'], 'run_type = ''INCREMENTAL''', 'day',
      'conduit.version_impact', ARRAY['TEXT', 'TEXT', 'INT', 'TEXT', 'NUMERIC', 'NUMERIC']),
     ('version_impact_wall',
-     ARRAY['engine_task_exec_wall_ms'],
-     ARRAY['dag_name', 'logical_task_name', 'version_id'], 'run_type = ''INCREMENTAL''', 'day',
+     ARRAY['engine_task_wall_ms'],
+     ARRAY['dag_name', 'task_name', 'version_id'], 'run_type = ''INCREMENTAL'' AND is_open = FALSE', 'day',
      'conduit.version_impact', ARRAY['TEXT', 'TEXT', 'INT', 'NUMERIC']),
     ('reliability_weekly',
      ARRAY['engine_run_count', 'engine_run_ok_count', 'engine_run_success_rate'],
@@ -651,7 +686,8 @@ $$;
 -- antes da #98)
 -- ------------------------------------------------------------------------------
 -- Desempenho por task e versão do próprio DAG, com os chunks de uma task somados na task
--- lógica (#55), todas as runs: wall (engine_task_wall_ms, engine_task_wall_median_ms) e
+-- lógica (#55), todas as runs (as fechadas do cubo de execução e as em andamento de
+-- task_instances, #126): wall (engine_task_wall_ms, engine_task_wall_median_ms) e
 -- trabalho (engine_task_work_ms) das runs em que todos os pedaços terminaram em SUCCESS.
 CREATE OR REPLACE FUNCTION conduit.task_performance(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, task_name TEXT, version TEXT, chunks INT, runs BIGINT,
@@ -667,9 +703,10 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- Impacto de cada versão sobre cada task lógica, contra a versão anterior, só runs
--- INCREMENTAL: sucesso (engine_task_success_rate), wall da task lógica
--- (engine_task_exec_wall_ms, #62), p95 (engine_task_p95_ms: o do chunk mais lento) e
--- fila (engine_task_queue_wait_ms: média dos chunks).
+-- INCREMENTAL fechadas (cubo de execução, #126): sucesso (engine_execution_success_rate),
+-- wall da task lógica (engine_task_wall_ms com is_open = FALSE, #62), p95
+-- (engine_execution_p95_ms: o do chunk mais lento) e fila (engine_execution_queue_wait_ms:
+-- média dos chunks).
 CREATE OR REPLACE FUNCTION conduit.version_impact(dag_name TEXT)
 RETURNS TABLE (dag_name TEXT, task_name TEXT, version TEXT, prev_version TEXT, deployed_at TIMESTAMP,
                chunk_count BIGINT, executions NUMERIC, success_rate NUMERIC, success_rate_delta NUMERIC,
@@ -722,8 +759,8 @@ LANGUAGE sql STABLE AS $$
     ORDER BY c.dag_name, c.task_name, c.deployed_at DESC;
 $$;
 
--- Confiabilidade do DAG e dos que ele dispara, só runs INCREMENTAL
--- (engine_run_count, engine_run_ok_count, engine_run_success_rate):
+-- Confiabilidade do DAG e dos que ele dispara, só runs INCREMENTAL terminadas (cubo de
+-- run, #126) (engine_run_count, engine_run_ok_count, engine_run_success_rate):
 --   por semana: as semanas desde 55 dias antes da última run_date (de qualquer DAG), com o
 --     delta contra a média das 3 semanas anteriores;
 --   por mês: × SLA e health score (dag_semantic.rpt_monthly_sla_delivery).
@@ -811,19 +848,21 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 COMMENT ON VIEW dag_semantic.vw_engine_task_runs IS
-    'Run × task lógica (chunks somados), das task_instances: pedaços, todos em SUCCESS, wall e trabalho. Fonte do modelo engine_task_runs (#98).';
+    'Run × task lógica (chunks somados): pedaços, todos em SUCCESS, wall e trabalho; do cubo de execução, ou de '
+    'task_instances se a run ainda não está nele (is_open). Fonte do modelo engine_task_runs (#98, #126).';
 COMMENT ON VIEW dag_semantic.vw_engine_task_executions IS
-    'Execução final de cada task em cada run (fato_task_exec), com DAG e versão da run. Fonte do modelo engine_task_executions (#98).';
+    'Execução final de cada task em cada run, do cubo de execução, com DAG e versão da run. Fonte do modelo engine_task_executions (#98, #126).';
 COMMENT ON VIEW dag_semantic.vw_engine_task_run_execs IS
-    'Run × task lógica das execuções finais (fato_task_exec): wall, trabalho e todos em SUCCESS. Fonte do modelo engine_task_run_execs (#98).';
+    'Run × task lógica das execuções finais (cubo de execução): wall, trabalho e todos em SUCCESS. Fonte do modelo engine_task_run_execs (#98).';
 COMMENT ON FUNCTION conduit.task_performance(TEXT) IS
-    'Por task e versão, chunks somados na task lógica: wall (primeiro início → último fim) e trabalho (soma das durações). '
-    'Métricas engine_task_* da camada semântica.';
+    'Por task e versão, chunks somados na task lógica: wall (primeiro início → último fim) e trabalho (soma das durações), '
+    'das runs fechadas (cubo de execução) e das em andamento (task_instances). Métricas engine_task_* da camada semântica.';
 COMMENT ON FUNCTION conduit.version_impact(TEXT) IS
-    'Por task e versão, contra a anterior: sucesso, wall da task lógica, p95, fila e sinal de impacto (só runs INCREMENTAL). '
-    'Métricas engine_task_* da camada semântica.';
+    'Por task e versão, contra a anterior: sucesso, wall da task lógica, p95, fila e sinal de impacto (só runs INCREMENTAL '
+    'fechadas). Métricas engine_execution_* e engine_task_wall_ms da camada semântica.';
 COMMENT ON FUNCTION conduit.reliability(TEXT) IS
-    'Confiabilidade por semana (contra as 3 anteriores) e por mês (× SLA), só runs INCREMENTAL. Métricas engine_run_* da camada semântica.';
+    'Confiabilidade por semana (contra as 3 anteriores) e por mês (× SLA), só runs INCREMENTAL terminadas (cubo de run). '
+    'Métricas engine_run_* da camada semântica.';
 COMMENT ON FUNCTION conduit.dora(TEXT, TIMESTAMP, TIMESTAMP) IS
     'Métricas DORA do DAG e dos DAGs que ele dispara (#93), uma linha por DAG na janela [from_ts, to_ts) (padrão: '
     'os últimos dag_engine.analytics_window_days dias): deploys e deploys por semana, lead time (mediana e média), '

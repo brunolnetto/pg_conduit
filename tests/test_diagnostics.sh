@@ -150,13 +150,16 @@ expect_true "o trabalho da task lógica (engine_task_exec_work_ms) é o de task_
                                'dag_name = ''dg_tp'' AND run_type = ''INCREMENTAL''') AS m(task_name TEXT, version_id INT, work NUMERIC)
      JOIN dag_engine.dag_versions v ON v.version_id = m.version_id
      JOIN conduit.task_performance('dg_tp') p ON p.task_name = m.task_name AND p.version = v.version_tag"
-expect_value "version_impact: a versão nova contra a anterior, wall = engine_task_exec_wall_ms" "v1.2.0:v1.0.0:2|true" \
+# #126: uma métrica só para o wall da task lógica (engine_task_wall_ms, a de task_performance),
+# nas runs fechadas (is_open = FALSE)
+expect_value "version_impact: a versão nova contra a anterior, wall = engine_task_wall_ms" "v1.2.0:v1.0.0:2|true" \
     "SELECT (SELECT version || ':' || prev_version || ':' || chunk_count FROM conduit.version_impact('dg_tp') ORDER BY deployed_at DESC LIMIT 1)
          || '|' || (SELECT bool_and(i.wall_ms IS NOT DISTINCT FROM round(m.wall, 2)) AND count(*) = 2
                     FROM conduit.version_impact('dg_tp') i
                     JOIN dag_engine.dag_versions v ON v.dag_name = i.dag_name AND v.version_tag = i.version
-                    JOIN conduit.metrics_rows(ARRAY['engine_task_exec_wall_ms'], ARRAY['logical_task_name', 'version_id'],
-                             'dag_name = ''dg_tp'' AND run_type = ''INCREMENTAL''') AS m(task_name TEXT, version_id INT, wall NUMERIC)
+                    JOIN conduit.metrics_rows(ARRAY['engine_task_wall_ms'], ARRAY['task_name', 'version_id'],
+                             'dag_name = ''dg_tp'' AND run_type = ''INCREMENTAL'' AND is_open = FALSE')
+                         AS m(task_name TEXT, version_id INT, wall NUMERIC)
                       ON m.task_name = i.task_name AND m.version_id = v.version_id)"
 expect_error "conduit.version_impact('dg_nada')" 'DAG "dg_nada" não encontrado' "SELECT * FROM conduit.version_impact('dg_nada')"
 expect_value "orquestrador: só as tasks dele (a de um filho é a chamada trigger)" "dg_orch" \
