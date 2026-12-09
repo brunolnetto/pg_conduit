@@ -52,30 +52,6 @@ DO $$ BEGIN
     END IF;
 END $$;
 
--- Migração 3: UNLOGGED para tabelas de estado transitório
--- Reduz WAL em 60-80% para dados efêmeros por run (descartáveis em crash/catchup)
--- As tabelas analíticas finais mantêm logging: dag_runs, dag_versions, fato_task_exec
--- Cada ALTER é guardado: executa somente se a tabela ainda for LOGGED (p=permanent),
--- evitando o AccessExclusiveLock desnecessário quando já é UNLOGGED (u).
-DO $$
-DECLARE r RECORD;
-BEGIN
-    FOR r IN
-        SELECT schemaname, tablename FROM (VALUES
-            ('dag_engine',    'task_instances'),
-            ('dag_engine',    'state_transitions'),
-            ('dag_engine',    'async_workers'),
-            ('dag_medallion', 'brnz_task_instances_snap'),
-            ('dag_medallion', 'brnz_state_transitions_snap')
-        ) AS t(schemaname, tablename)
-        JOIN pg_class c ON c.relname = t.tablename
-        JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.schemaname
-        WHERE c.relpersistence = 'p'   -- somente se ainda LOGGED
-    LOOP
-        EXECUTE format('ALTER TABLE %I.%I SET UNLOGGED', r.schemaname, r.tablename);
-    END LOOP;
-END $$;
-
 -- Trigger de sincronização: mantém procedure_call derivada de call_fn/call_args
 -- para retrocompatibilidade com views e procedures que ainda a referenciam.
 CREATE OR REPLACE FUNCTION dag_engine.trg_sync_procedure_call()
