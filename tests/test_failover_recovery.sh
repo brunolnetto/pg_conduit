@@ -17,33 +17,58 @@ DROP SCHEMA IF EXISTS t_fr CASCADE;
 CREATE SCHEMA t_fr;
 CREATE TABLE t_fr.log (task TEXT, d DATE);
 CREATE PROCEDURE t_fr.step(p DATE, name TEXT) LANGUAGE sql AS $$ INSERT INTO t_fr.log VALUES (name, p) $$;
--- Task longa: o teste mata o coordenador e este worker enquanto ela dorme
-CREATE PROCEDURE t_fr.nap(p DATE) LANGUAGE sql AS $$ SELECT pg_sleep(1.5); INSERT INTO t_fr.log VALUES ('b', p) $$;
+-- Task b só termina quando o teste abre o portão do dia (#134): com um pg_sleep fixo, sob
+-- carga ela podia terminar antes de o teste matar o coordenador, e a run fechava SUCCESS.
+-- O teto de 60 s só evita um worker pendurado se o teste abortar.
+CREATE TABLE t_fr.gate (d DATE PRIMARY KEY);
+CREATE PROCEDURE t_fr.nap(p DATE) LANGUAGE plpgsql AS $$
+BEGIN
+    FOR i IN 1 .. 600 LOOP
+        EXIT WHEN EXISTS (SELECT 1 FROM t_fr.gate WHERE d = p);
+        IF i = 600 THEN RAISE EXCEPTION 'portão de % não abriu em 60 s', p; END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    INSERT INTO t_fr.log VALUES ('b', p);
+END $$;
 SQL
 deploy "$(spec fr_dag '[{"task_name":"a","call_fn":"t_fr.step","call_args":["$1",{"literal":"a"}]},
     {"task_name":"b","call_fn":"t_fr.nap","dependencies":["a"]},
     {"task_name":"c","call_fn":"t_fr.step","call_args":["$1",{"literal":"c"}],"dependencies":["b"]}]')"
 
 NAP="SELECT pid FROM pg_stat_activity WHERE query LIKE '%fn_bgw_task%' AND query LIKE '%t_fr.nap%' AND pid <> pg_backend_pid()"
-# start_run <data>: dispara a run em segundo plano e espera a task b começar
+open_gate() { sql "INSERT INTO t_fr.gate VALUES ('$1') ON CONFLICT DO NOTHING" >/dev/null; }
+# start_run <data>: dispara a run em segundo plano e espera a task b começar (b fica
+# esperando o portão do dia, fechado até open_gate)
 start_run() {
     $PSQL -X -q -c "CALL conduit.run('fr_dag', '$1')" >/dev/null 2>&1 &
     BG=$!
     for _ in $(seq 1 100); do [[ -n "$(value "$NAP")" ]] && return 0; sleep 0.1; done
     echo "    (b não começou em 10 s)"
 }
-# kill_mid_run <data>: a "queda do primário": morrem o coordenador e o worker de b
+# kill_mid_run <data>: a "queda do primário": morrem o coordenador e o worker de b, com b
+# ainda no portão; só depois de os dois processos sumirem o portão abre (para a retomada)
 kill_mid_run() {
+    local coord gone=""
     start_run "$1"
-    value "SELECT pg_terminate_backend(pid) FROM conduit.coordinators WHERE dag_name = 'fr_dag' AND run_date = '$1'" >/dev/null
+    coord=$(value "SELECT pid FROM conduit.coordinators WHERE dag_name = 'fr_dag' AND run_date = '$1'")
+    [[ "$coord" =~ ^[0-9]+$ ]] || echo "    (coordenador da run de $1 não encontrado: $coord)"
+    value "SELECT pg_terminate_backend($coord)" >/dev/null
     value "SELECT pg_terminate_backend(pid) FROM ($NAP) w" >/dev/null
     wait "$BG" 2>/dev/null
+    for _ in $(seq 1 100); do
+        [[ "$(value "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $coord) AND NOT EXISTS ($NAP)")" == "t" ]] \
+            && { gone=1; break; }
+        sleep 0.1
+    done
+    [[ -n "$gone" ]] || echo "    (coordenador $coord ou worker de b ainda vivos após 10 s)"
+    open_gate "$1"
 }
 RUN() { echo "(SELECT run_id FROM dag_engine.dag_runs WHERE dag_name = 'fr_dag' AND run_date = '$1')"; }
 logs() { echo "SELECT string_agg(task || '=' || n, ',' ORDER BY task) FROM (SELECT task, count(*) n FROM t_fr.log WHERE d = '$1' GROUP BY task) x"; }
 
 # ------------------------------------------------------------------------------
 section "identidade de quem executa"
+open_gate 2024-07-10
 expect_ok "run normal" "CALL conduit.run('fr_dag', '2024-07-10')"
 expect_true "dag_runs grava nó, timeline, endereço e pid do coordenador" \
     "SELECT coordinator_pid IS NOT NULL AND coordinator_timeline >= 1 AND coordinator_system_identifier IS NOT NULL
@@ -104,6 +129,7 @@ section "conduit.run recusa a run de um coordenador vivo"
 start_run 2024-07-04
 expect_error "a mesma run, com o coordenador vivo" "já está RUNNING em 2024-07-04, coordenada por" \
     "CALL conduit.run('fr_dag', '2024-07-04')"
+open_gate 2024-07-04
 wait "$BG"
 expect_value "a run original termina normalmente" "SUCCESS|a=1,b=1,c=1" \
     "SELECT (SELECT status FROM conduit.runs WHERE run_id = $(RUN 2024-07-04)) || '|' || ($(logs 2024-07-04))"
