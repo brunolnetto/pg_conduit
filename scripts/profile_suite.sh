@@ -6,7 +6,8 @@
 # instrumentação ligada só nele (ALTER DATABASE ... SET, via TEST_DB_SETUP_SQL):
 #   - track_functions = all (a suíte já liga): tempo próprio por rotina
 #   - pg_stat_statements, com pg_stat_statements.track = all (consultas aninhadas nas
-#     funções), se estiver em shared_preload_libraries; filtrado pelo dbid do banco
+#     funções), se estiver em shared_preload_libraries; filtrado pelo dbid do banco e
+#     zerado (só desse dbid) depois da carga do motor, para contar só os testes
 #   - auto_explain (session_preload_libraries), com log_analyze, log_nested_statements,
 #     log_verbose (Query Identifier, para casar o plano com pg_stat_statements) e
 #     log_format = json, para consultas acima de AUTO_EXPLAIN_MIN_MS
@@ -68,9 +69,12 @@ else
     else NOTES+=("auto_explain indisponível no servidor: sem planos"); fi
 fi
 
-SETUP=""
+SETUP=""; READY=""
 if [[ $PGSS -eq 1 ]]; then
     SETUP+="ALTER DATABASE $TEST_DB SET pg_stat_statements.track = 'all';"
+    # Depois da carga do motor e das fixtures: o relatório fica só com os testes
+    READY="CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+           SELECT pg_stat_statements_reset(0, oid, 0) FROM pg_database WHERE datname = current_database();"
 fi
 if [[ $AE -eq 1 ]]; then
     SETUP+="LOAD 'auto_explain';"
@@ -92,7 +96,7 @@ echo "==============================================="
 echo "   PROFILING DA SUÍTE (banco: $TEST_DB)"
 echo "   pg_stat_statements: $([[ $PGSS -eq 1 ]] && echo sim || echo não)   auto_explain: $([[ $AE -eq 1 ]] && echo "sim (>= ${AUTO_EXPLAIN_MIN_MS} ms)" || echo não)"
 echo "==============================================="
-TEST_DB_SETUP_SQL="$SETUP" KEEP_DB=1 TEST_DB="$TEST_DB" TIMINGS_JSON="$WORK/timings.json" \
+TEST_DB_SETUP_SQL="$SETUP" TEST_DB_READY_SQL="$READY" KEEP_DB=1 TEST_DB="$TEST_DB" TIMINGS_JSON="$WORK/timings.json" \
     PSQL="$BASE_PSQL" "$PROJECT_ROOT/tests/run.sh" "$@"
 SUITE_RC=$?
 [[ $SUITE_RC -ne 0 ]] && NOTES+=("a suíte terminou com falhas (código $SUITE_RC): os números valem só para o que rodou")
@@ -114,7 +118,6 @@ pdb -c "SELECT COALESCE(json_agg(r), '[]') FROM (
 # texto normalizado (sem os $n) procurado no corpo das rotinas
 echo "[]" > "$WORK/statements.json"
 if [[ $PGSS -eq 1 ]]; then
-    pdb -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements" >/dev/null
     pdb > "$WORK/statements.json" <<SQL
 WITH s AS (
     SELECT queryid, bool_and(toplevel) AS toplevel, bool_or(toplevel) AS some_toplevel, min(query) AS query, sum(calls) AS calls,

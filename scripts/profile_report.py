@@ -170,7 +170,7 @@ def main():
     md = [f"# Profiling da suíte de testes", "",
           f"- gerado em {datetime.datetime.now().isoformat(timespec='seconds')}, banco `{a.db}`",
           f"- servidor: PostgreSQL {timings.get('server_version', '?')}; instalação: {timings.get('install', '?')}",
-          f"- pg_stat_statements: {'sim (track = all)' if pgss else 'não'}; "
+          f"- pg_stat_statements: {'sim (track = all; zerado depois da carga do motor)' if pgss else 'não'}; "
           f"auto_explain: {'sim (>= ' + a.min_ms + ' ms, log_analyze)' if ae else 'não'}"
           + (f"; log lido de: {a.log_source}" if a.log_source else ""),
           "- com log_analyze ligado os tempos ficam inflados: compare-os entre si, não com o CI", ""]

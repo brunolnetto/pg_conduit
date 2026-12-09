@@ -7,7 +7,8 @@
 #      scripts/profile_suite.sh)
 #   2. Instala o motor (INSTALL=script: pg_conduit.sql; INSTALL=extension: CREATE
 #      EXTENSION pg_conduit, que exige `make install` antes; INSTALL=none: banco vazio,
-#      para testes da própria infraestrutura) e carrega tests/fixtures.sql
+#      para testes da própria infraestrutura), carrega tests/fixtures.sql e aplica
+#      TEST_DB_READY_SQL, se houver (profile_suite.sh zera ali o pg_stat_statements)
 #   3. Executa cada tests/test_*.sh (ou os passados como argumento) e grava o tempo de
 #      cada arquivo em TIMINGS_JSON (padrão test_timings.json na raiz; vazio desliga).
 #      O CI compara com o do main via scripts/compare_timings.py
@@ -36,6 +37,9 @@ CONTAINER_NAME="${CONTAINER_NAME:-conduit_postgres}"
 source "$PROJECT_ROOT/scripts/psql_cmd.sh"
 BASE_PSQL=$(direct_psql "${PSQL:-docker exec -i $CONTAINER_NAME psql -U conduit -d conduit}")
 TEST_DB="${TEST_DB:-conduit_test}"
+# Valem só para esta execução: os testes (que podem rodar tests/run.sh aninhado) não herdam
+KEEP_TEST_DB="${KEEP_DB:-0}"; TEST_DB_SETUP_SQL="${TEST_DB_SETUP_SQL:-}"; TEST_DB_READY_SQL="${TEST_DB_READY_SQL:-}"
+export -n KEEP_DB TEST_DB_SETUP_SQL TEST_DB_READY_SQL
 TIMINGS_JSON="${TIMINGS_JSON-$PROJECT_ROOT/test_timings.json}"
 # Relógio em microssegundos (EPOCHREALTIME, bash >= 5; o separador decimal segue o locale)
 now_us() {
@@ -61,7 +65,7 @@ IS_SUPER=$(tdb -At -c "SELECT rolsuper FROM pg_roles WHERE rolname = current_use
 if [[ "$IS_SUPER" == "t" ]]; then
     tdb -c "ALTER DATABASE $TEST_DB SET track_functions = 'all'" >/dev/null
 fi
-if [[ -n "${TEST_DB_SETUP_SQL:-}" ]]; then
+if [[ -n "$TEST_DB_SETUP_SQL" ]]; then
     tdb -c "$TEST_DB_SETUP_SQL" >/dev/null || { echo "❌ falha em TEST_DB_SETUP_SQL"; exit 1; }
 fi
 
@@ -79,6 +83,9 @@ fi
 rm -f "$TESTS_DIR/.engine_load.log"
 if [[ "$INSTALL" != none ]]; then
     tdb < "$TESTS_DIR/fixtures.sql" >/dev/null 2>&1 || { echo "❌ falha ao carregar fixtures"; exit 1; }
+fi
+if [[ -n "$TEST_DB_READY_SQL" ]]; then
+    tdb -c "$TEST_DB_READY_SQL" >/dev/null || { echo "❌ falha em TEST_DB_READY_SQL"; exit 1; }
 fi
 
 if [[ $# -gt 0 ]]; then FILES=("$@"); FULL_RUN=0
@@ -165,7 +172,7 @@ if [[ $FULL_RUN -eq 1 && "$INSTALL" == extension ]]; then
 fi
 
 SERVER_VERSION=$(admin -At -c "SHOW server_version" 2>/dev/null | cut -d' ' -f1)
-[[ "${KEEP_DB:-0}" == "1" ]] || admin -c "DROP DATABASE IF EXISTS $TEST_DB WITH (FORCE)" >/dev/null 2>&1
+[[ "$KEEP_TEST_DB" == "1" ]] || admin -c "DROP DATABASE IF EXISTS $TEST_DB WITH (FORCE)" >/dev/null 2>&1
 
 # Tempo por arquivo (orçamento de tempo no CI: scripts/compare_timings.py)
 if [[ -n "$TIMINGS_JSON" ]]; then

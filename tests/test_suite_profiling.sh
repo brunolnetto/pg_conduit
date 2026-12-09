@@ -88,7 +88,7 @@ expect_ok "run" "CALL conduit.run('pf_dag', '2024-01-01')"
 expect_ok "consulta lenta" "SELECT pg_sleep(0.2)"
 finish
 EOF
-out=$(TEST_DB="${DB}_prof" PROFILE_REPORT="$WORK/perfil.md" TOP_N=5 \
+out=$(TEST_DB="${DB}_prof" PROFILE_REPORT="$WORK/perfil.md" TOP_N=10 \
       "$ROOT/scripts/profile_suite.sh" "$WORK/amostra/test_motor.sh" 2>&1); rc=$?
 [[ $rc -eq 0 && -s "$WORK/perfil.md" ]] && pass "gera o relatório" || fail "gera o relatório (rc=$rc)" "$out"
 grep -q '^## Rotinas por tempo próprio' "$WORK/perfil.md" 2>/dev/null \
