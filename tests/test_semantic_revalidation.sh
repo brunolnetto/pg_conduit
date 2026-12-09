@@ -175,7 +175,7 @@ CREATE TEMP TABLE antes AS SELECT name, compiled_at FROM dag_semantic.engine_que
 -- Um modelo do motor mudado (pelo caminho interno): só as consultas sobre ele recompilam
 SELECT count(*) FROM dag_semantic.fn_deploy_semantic(
     (SELECT jsonb_set(e, '{description}', '"teste #128"') FROM jsonb_array_elements(dag_semantic.fn_engine_semantic_spec()) e
-     WHERE e->>'name' = 'engine_run_log'), 'teste #128', FALSE);
+     WHERE e->>'name' = 'engine_runs'), 'teste #128', FALSE);
 SELECT 'recompiladas:' || string_agg(q.name, ',' ORDER BY q.name) FROM dag_semantic.engine_queries q JOIN antes a USING (name)
 WHERE q.compiled_at IS DISTINCT FROM a.compiled_at;
 SELECT 'em_dia:' || count(*) FILTER (WHERE catalog_state = dag_semantic.fn_semantic_state()
@@ -185,7 +185,7 @@ FROM dag_semantic.engine_queries q;
 UPDATE dag_semantic.engine_queries SET catalog_state = 'x';
 SELECT count(*) FROM dag_semantic.fn_deploy_semantic(
     (SELECT jsonb_set(e, '{description}', '"teste #128 b"') FROM jsonb_array_elements(dag_semantic.fn_engine_semantic_spec()) e
-     WHERE e->>'name' = 'engine_run_log'), 'teste #128', FALSE);
+     WHERE e->>'name' = 'engine_runs'), 'teste #128', FALSE);
 SELECT 'todas:' || count(*) FILTER (WHERE catalog_state = dag_semantic.fn_semantic_state()) FROM dag_semantic.engine_queries;
 ROLLBACK;
 SQL
