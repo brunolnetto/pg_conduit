@@ -781,6 +781,23 @@ BEGIN
 END;
 $$;
 
+-- fn_lease_guard: fn_lease_check no loop do coordenador. Quem perdeu o lease (ou a
+-- timeline, ou a reivindicação) cancela os próprios workers e para sem tocar no estado
+-- da run, que agora é do outro coordenador. Devolve TRUE quando renovou o prazo.
+CREATE OR REPLACE FUNCTION dag_engine.fn_lease_guard(p_run_id INT)
+RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE
+    v_error TEXT;
+    v_hint  TEXT;
+BEGIN
+    RETURN dag_engine.fn_lease_check(p_run_id);
+EXCEPTION WHEN lock_not_available THEN
+    GET STACKED DIAGNOSTICS v_error = MESSAGE_TEXT, v_hint = PG_EXCEPTION_HINT;
+    PERFORM dag_engine.fn_pool_close(p_run_id);
+    RAISE EXCEPTION '%', v_error USING ERRCODE = 'lock_not_available', HINT = v_hint;
+END;
+$$;
+
 -- 9.10e Runs órfãs e recuperação após failover (#73)
 -- Num failover as sessões do primário antigo morrem com ele, e as runs que estavam em
 -- andamento chegam RUNNING ao primário novo sem ninguém que as avance. Uma run RUNNING
@@ -1146,14 +1163,7 @@ BEGIN
         -- FASE 0 (#75): a run só avança enquanto o lease for deste coordenador e a
         -- timeline do nó não mudar. Quem perde o lease cancela os próprios workers e
         -- para sem tocar no estado da run, que agora é do outro coordenador.
-        v_renewed := FALSE;
-        BEGIN
-            v_renewed := dag_engine.fn_lease_check(v_run_id);
-        EXCEPTION WHEN lock_not_available THEN
-            GET STACKED DIAGNOSTICS v_error = MESSAGE_TEXT, v_hint = PG_EXCEPTION_HINT;
-            PERFORM dag_engine.fn_pool_close(v_run_id);
-            RAISE EXCEPTION '%', v_error USING ERRCODE = 'lock_not_available', HINT = v_hint;
-        END;
+        v_renewed := dag_engine.fn_lease_guard(v_run_id);
         IF v_renewed THEN COMMIT; END IF;
 
         -- FASE 1: Coleta workers dblink que terminaram (dblink_is_busy = FALSE) e devolve
@@ -1203,6 +1213,12 @@ BEGIN
 
         -- FASE 3: Despacha todas as tasks elegíveis da wave atual
         -- (deps são SUCCESS pois workers terminados foram coletados na FASE 1)
+        -- Uma task que terminou depois da FASE 0 pode ter sido a que tirou o lease
+        -- deste coordenador (ou ele pode ter mudado de dono no meio): antes de
+        -- despachar as dependentes que ela liberou, o lease é conferido de novo.
+        IF v_collected > 0 THEN
+            PERFORM dag_engine.fn_lease_guard(v_run_id);
+        END IF;
         v_dispatched := 0;
         FOR v_task IN
             SELECT ti.task_name, ti.call_fn, ti.call_args, ti.chunk_config, ti.chunk_index, ti.executor
